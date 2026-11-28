@@ -1,0 +1,188 @@
+{
+  "schema": "devws.app-window-group.contract-v1",
+  "status": "proposed-not-implemented",
+  "policy": "externalSession",
+  "legacyDefault": "single",
+  "suite": [
+    {
+      "id": "C01",
+      "area": "compatibility",
+      "case": "Absent windowHandling property",
+      "expected": "legacy-single-unchanged"
+    },
+    {
+      "id": "C02",
+      "area": "compatibility",
+      "case": "Single dedicated two unowned matching windows",
+      "expected": "ambiguous-refusal"
+    },
+    {
+      "id": "C03",
+      "area": "compatibility",
+      "case": "Single shared two eligible matching windows",
+      "expected": "ambiguous-refusal"
+    },
+    {
+      "id": "C04",
+      "area": "validation",
+      "case": "externalSession plus dedicated",
+      "expected": "invalid-config-no-write"
+    },
+    {
+      "id": "C05",
+      "area": "validation",
+      "case": "Unknown windowHandling value",
+      "expected": "invalid-config-no-write"
+    },
+    {
+      "id": "C06",
+      "area": "validation",
+      "case": "Cross-set shared same app ID different windowHandling",
+      "expected": "invalid-config-no-write"
+    },
+    {
+      "id": "C07",
+      "area": "group",
+      "case": "Two visible Firefox windows same PID unowned",
+      "expected": "present-count-2-no-ownership-write"
+    },
+    {
+      "id": "C08",
+      "area": "group",
+      "case": "Two visible same executable windows different PIDs unowned",
+      "expected": "present-count-2-no-ownership-write"
+    },
+    {
+      "id": "C09",
+      "area": "group",
+      "case": "Two visible, one invisible helper",
+      "expected": "present-count-2-hidden-excluded"
+    },
+    {
+      "id": "C10",
+      "area": "group",
+      "case": "No visible eligible matching windows",
+      "expected": "missing"
+    },
+    {
+      "id": "C11",
+      "area": "group",
+      "case": "Matching HWND owned by another dedicated app",
+      "expected": "conflict-refusal"
+    },
+    {
+      "id": "C12",
+      "area": "group",
+      "case": "Matching candidate reports corrupted ownership",
+      "expected": "error-no-fallback"
+    },
+    {
+      "id": "C13",
+      "area": "group",
+      "case": "Duplicate HWND records or window disappears mid-probe",
+      "expected": "dedupe-or-refusal-not-false-count"
+    },
+    {
+      "id": "C14",
+      "area": "launch",
+      "case": "Group present with two windows",
+      "expected": "no-launch-no-move-no-focus"
+    },
+    {
+      "id": "C15",
+      "area": "launch",
+      "case": "Group absent, single external launch produces two windows",
+      "expected": "launch-once-accept-bounded-two"
+    },
+    {
+      "id": "C16",
+      "area": "launch",
+      "case": "Absent and launch yields no verified window by deadline",
+      "expected": "bounded-failure-no-retry"
+    },
+    {
+      "id": "C17",
+      "area": "capture",
+      "case": "Group present with two windows and managed terminal present",
+      "expected": "capture-terminal-only-preserve-group-layout"
+    },
+    {
+      "id": "C18",
+      "area": "capture",
+      "case": "Group absent and managed terminal present",
+      "expected": "capture-terminal-only-no-firefox-requirement"
+    },
+    {
+      "id": "C19",
+      "area": "capture",
+      "case": "Only externalSession groups in enabled set",
+      "expected": "explicit-no-op-no-profile-or-write"
+    },
+    {
+      "id": "C20",
+      "area": "capture",
+      "case": "Managed terminal inaccessible plus external group present",
+      "expected": "all-or-nothing-refusal"
+    },
+    {
+      "id": "C21",
+      "area": "capture",
+      "case": "Topology changes during managed capture",
+      "expected": "refuse-no-config-mutation"
+    },
+    {
+      "id": "C22",
+      "area": "focus",
+      "case": "Two-window external session group",
+      "expected": "no-op-with-diagnostic"
+    },
+    {
+      "id": "C23",
+      "area": "ui",
+      "case": "Editor paints externalSession item",
+      "expected": "non-draggable-session-controlled-annotation"
+    },
+    {
+      "id": "C24",
+      "area": "desktop-preview",
+      "case": "Arbitrary Windows Terminal and OpenCode are open",
+      "expected": "read-only-discovery-no-implicit-adoption"
+    },
+    {
+      "id": "C25",
+      "area": "desktop-preview",
+      "case": "Captured preview is stale before save",
+      "expected": "revision-or-topology-refusal-no-write"
+    },
+    {
+      "id": "C26",
+      "area": "hotkey",
+      "case": "Owner's managed Startup AHK disabled; set-default changed",
+      "expected": "original-owner-shortcut-remains-sole-handler"
+    },
+    {
+      "id": "C27",
+      "area": "hotkey",
+      "case": "ws bind would reload disabled managed AHK script",
+      "expected": "refuse-or-reconcile-before-using-on-production"
+    },
+    {
+      "id": "C28",
+      "area": "regression",
+      "case": "Old schema v3 configurations",
+      "expected": "parse-and-roundtrip-unchanged"
+    },
+    {
+      "id": "C29",
+      "area": "regression",
+      "case": "Package update and repair with new optional field",
+      "expected": "config-preserved-no-duplicate-handler"
+    },
+    {
+      "id": "C30",
+      "area": "regression",
+      "case": "Three physical monitors with portable display",
+      "expected": "not-qualified-until-real-evidence"
+    }
+  ]
+}
