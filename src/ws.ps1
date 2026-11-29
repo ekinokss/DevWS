@@ -194,7 +194,79 @@ function Get-DevWSEnabledItems {
         $Set
     )
 
+    if ([string]::IsNullOrWhiteSpace($Type)) {
+        return @(Get-DevWSWindows -Config $Config -EnabledOnly -Set $Set)
+    }
+
     return @(Get-DevWSWindows -Config $Config -Type $Type -EnabledOnly -Set $Set)
+}
+
+function Get-DevWSGeometryTargetGroups {
+    # Pure split of enabled items into DevWS-managed geometry targets
+    # (terminals plus single-window apps) and external-session app groups.
+    # External-session groups are excluded from geometry capture by policy and
+    # need no window observation for a save. An item with an unreadable window
+    # policy is treated as managed so a later validation/mode error is never
+    # hidden by silent exclusion.
+    param(
+        [AllowEmptyCollection()]
+        [object[]]$Items = @()
+    )
+
+    $managed = [System.Collections.Generic.List[object]]::new()
+    $groups  = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($item in @($Items)) {
+        if ($null -eq $item) {
+            continue
+        }
+
+        if ([string]$item.type -eq "terminal") {
+            $managed.Add($item) | Out-Null
+            continue
+        }
+
+        if ([string]$item.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $item) -eq "externalSession") {
+            $groups.Add($item) | Out-Null
+            continue
+        }
+
+        $managed.Add($item) | Out-Null
+    }
+
+    return [pscustomobject]@{
+        Managed          = @($managed.ToArray())
+        ExternalSessions = @($groups.ToArray())
+    }
+}
+
+function Get-DevWSLayoutSaveNoManagedTargetState {
+    # Group-only save policy. When every enabled item is an external-session
+    # app there is no DevWS-managed geometry target: the save must be an
+    # explicit no-op that samples no topology, observes no window and writes
+    # nothing. An empty enabled set keeps its established "no items" path.
+    param(
+        $Context,
+        $Target
+    )
+
+    $enabled = @(Get-DevWSEnabledItems -Config $Context.Config -Set $Target.Set)
+
+    if ($enabled.Count -eq 0) {
+        return $null
+    }
+
+    $groups = Get-DevWSGeometryTargetGroups -Items $enabled
+
+    if (@($groups.Managed).Count -gt 0) {
+        return $null
+    }
+
+    return [pscustomobject]@{
+        SetId                 = [string]$Target.SetId
+        EnabledCount          = $enabled.Count
+        ExternalSessionCount  = @($groups.ExternalSessions).Count
+    }
 }
 
 function Assert-DevWSNoRemainingArguments {
@@ -329,6 +401,9 @@ function Get-DevWSLiveLayoutCapture {
 
     $terminals = @(Get-DevWSEnabledItems -Config $context.Config -Set $target.Set -Type "terminal")
     $apps      = @(Get-DevWSEnabledItems -Config $context.Config -Set $target.Set -Type "app")
+    $split     = Get-DevWSGeometryTargetGroups -Items @($terminals + $apps)
+    $geometryApps = @($split.Managed | Where-Object { [string]$_.type -eq "app" })
+    $windowGroups = @($split.ExternalSessions)
 
     $runtimeRoot  = Get-DevWSRuntimeRoot
     $appOut       = Join-Path $runtimeRoot "capture-normal.txt"
@@ -338,6 +413,8 @@ function Get-DevWSLiveLayoutCapture {
         Target               = $target
         Terminals            = $terminals
         Apps                 = $apps
+        GeometryApps         = $geometryApps
+        WindowGroups         = $windowGroups
         AppGeometry          = @{}
         TerminalGeometry     = @{}
         TerminalTabSnapshots = $null
@@ -351,21 +428,31 @@ function Get-DevWSLiveLayoutCapture {
 
     Assert-DevWSElevatedTerminals -Terminals $terminals
 
+    # An external-session group is excluded from geometry capture by policy.
+    # No app enumeration is needed when every enabled app is such a group: the
+    # save writes no group rectangle, so an absent/duplicated browser window
+    # must not block terminal geometry (and no stale snapshot is consumed).
+    if (($terminals.Count + $geometryApps.Count) -eq 0) {
+        return $capture
+    }
+
     Remove-Item $appOut -Force -ErrorAction SilentlyContinue
 
     # Capture desktop applications (target set only) from exact resolved HWNDs.
-    # All-or-nothing: any unresolved or invalid app fails before config changes.
+    # All-or-nothing for managed single-window apps: any unresolved or invalid
+    # app fails before config changes. External-session groups never enter this
+    # loop and are never resolved to one HWND.
     $appGeometry = @{}
 
-    if ($apps.Count -gt 0) {
+    if ($geometryApps.Count -gt 0) {
         Assert-DevWSAppInstanceModeExplicit -Apps $apps -SetId $target.SetId
 
-        # One shared steady-state probe per capture invocation: every app is
-        # resolved from one coherent snapshot instead of re-enumerating all
-        # live windows per app.
+        # One shared steady-state probe per capture invocation: every managed
+        # app is resolved from one coherent snapshot instead of re-enumerating
+        # all live windows per app.
         $initialAppProbe = @(Get-DevWSAppWindowProbe -Config $context.Config)
 
-        foreach ($app in $apps) {
+        foreach ($app in $geometryApps) {
             $appRef = "$($target.SetId)/$($app.id)"
             $hwnd   = Resolve-DevWSAppLifecycleWindow `
                 -Config $context.Config `
@@ -432,7 +519,7 @@ function Get-DevWSLiveLayoutCapture {
 
     Assert-DevWSCaptureComplete `
         -Captured $appGeometry `
-        -RequiredIds @($apps | ForEach-Object { $_.id }) `
+        -RequiredIds @($geometryApps | ForEach-Object { $_.id }) `
         -SourceLabel "Application"
 
     Assert-DevWSCaptureComplete `
@@ -888,6 +975,11 @@ function Test-DevWSLayoutSetHasEnabledRelativeItems {
         if ($null -eq $item -or $item -isnot [System.Management.Automation.PSCustomObject]) { continue }
         if (-not [bool](Get-DevWSProperty -Object $item -Name "enabled")) { continue }
 
+        if ([string](Get-DevWSProperty -Object $item -Name "type") -eq "app" -and
+            (Get-DevWSAppWindowHandling -Item $item) -eq "externalSession") {
+            continue
+        }
+
         if ([string](Get-DevWSProperty -Object $item -Name "layoutMode") -ceq "relative") {
             return $true
         }
@@ -910,7 +1002,18 @@ function Get-DevWSLayoutSaveEntries {
     param($Plan, $Capture)
 
     $entries = [System.Collections.Generic.List[object]]::new()
-    $items = @(@($Capture.Apps) + @($Capture.Terminals))
+
+    $geometryApps = @()
+    if (Test-DevWSProperty -Object $Capture -Name "GeometryApps") {
+        $geometryApps = @($Capture.GeometryApps)
+    }
+    else {
+        # Compatibility with capture objects produced before the group policy:
+        # every app in such a snapshot was a managed single-window app.
+        $geometryApps = @($Capture.Apps)
+    }
+
+    $items = @($geometryApps + @($Capture.Terminals))
 
     foreach ($item in $items) {
         if ($null -eq $item) { continue }
@@ -1309,6 +1412,14 @@ function Save-DevWSLayout {
     Assert-DevWSConfigWritable -Location $context.Location
     $target = Resolve-DevWSLifecycleTarget -Config $context.Config -SetId $SetId
 
+    $noTargetState = Get-DevWSLayoutSaveNoManagedTargetState -Context $context -Target $target
+
+    if ($null -ne $noTargetState) {
+        Write-Host ("No managed geometry targets for set '{0}': {1} external-session application(s) are controlled by the application. Nothing was saved." -f `
+            $noTargetState.SetId, $noTargetState.ExternalSessionCount) -ForegroundColor DarkGray
+        return
+    }
+
     $plan = Get-DevWSLayoutSavePlan -Context $context -Target $target -ProfileId $ProfileId -Layout $Layout
 
     if (-not $plan.Ok) { throw $plan.Refusal }
@@ -1352,6 +1463,12 @@ function Save-DevWSLayout {
             continue
         }
 
+        if ($item.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $item) -eq "externalSession") {
+            Write-Host ("  {0,-14} " -f $item.id) -ForegroundColor Yellow -NoNewline
+            Write-Host "external session — positions controlled by application"
+            continue
+        }
+
         $rect = Get-DevWSLayoutSaveEffectiveRect -Plan $plan -Item $item
 
         Write-Host ("  {0,-14} " -f $item.id) -ForegroundColor Yellow -NoNewline
@@ -1382,6 +1499,14 @@ function Save-DevWSWorkspace {
     $context = Get-DevWSContext
     Assert-DevWSConfigWritable -Location $context.Location
     $target = Resolve-DevWSLifecycleTarget -Config $context.Config -SetId $SetId
+
+    $noTargetState = Get-DevWSLayoutSaveNoManagedTargetState -Context $context -Target $target
+
+    if ($null -ne $noTargetState) {
+        Write-Host ("No managed geometry targets for set '{0}': {1} external-session application(s) are controlled by the application. Nothing was saved." -f `
+            $noTargetState.SetId, $noTargetState.ExternalSessionCount) -ForegroundColor DarkGray
+        return
+    }
 
     $plan = Get-DevWSLayoutSavePlan -Context $context -Target $target -ProfileId $ProfileId -Layout $Layout
 
@@ -1498,6 +1623,12 @@ function Save-DevWSWorkspace {
 
     foreach ($item in @(Get-DevWSWindows -Config $capture.Context.Config -Set $capture.Target.Set)) {
         if (-not $item.enabled) {
+            continue
+        }
+
+        if ($item.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $item) -eq "externalSession") {
+            Write-Host ("  {0,-14} " -f $item.id) -ForegroundColor Yellow -NoNewline
+            Write-Host "external session — positions controlled by application"
             continue
         }
 

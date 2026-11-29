@@ -445,15 +445,28 @@ function Get-DevWSEffectiveLayout {
     # not advertise a refusal that ordinary launch would never reach. Disabled
     # items remain fully visible below for inspection and targeted operations.
     $enabledItemCount = 0
+    $managedGeometryItemCount = 0
     $hasDisabledItems = $false
+    $hasExternalSessionItems = $false
 
     foreach ($window in @($Set.windows)) {
         if ($null -eq $window -or $window -isnot [System.Management.Automation.PSCustomObject]) {
             continue
         }
 
+        $windowHandling = if ([string]$window.type -eq "app") { Get-DevWSAppWindowHandling -Item $window } else { $null }
+        $isExternalGroup = ($windowHandling -eq "externalSession")
+
+        if ($isExternalGroup) {
+            $hasExternalSessionItems = $true
+        }
+
         if ([bool]$window.enabled) {
             $enabledItemCount++
+
+            if (-not $isExternalGroup) {
+                $managedGeometryItemCount++
+            }
         }
         else {
             $hasDisabledItems = $true
@@ -462,7 +475,7 @@ function Get-DevWSEffectiveLayout {
 
     $profileRefusalReason = $null
 
-    if ($profileAware -and $enabledItemCount -gt 0) {
+    if ($profileAware -and $managedGeometryItemCount -gt 0) {
         $eligibility = Test-DevWSLayoutTopologyMatchable -Topology $Topology
 
         if (-not $eligibility.Eligible) {
@@ -483,6 +496,43 @@ function Get-DevWSEffectiveLayout {
         }
 
         $itemId       = [string]$item.id
+        $windowHandling = if ([string]$item.type -eq "app") { Get-DevWSAppWindowHandling -Item $item } else { $null }
+
+        if ($windowHandling -eq "externalSession") {
+            # External-session groups are not placed by DevWS. Their stored
+            # fallback/profile rectangles are compatibility state only and are
+            # never presented as an effective live position.
+            $items.Add([pscustomobject]@{
+                ItemId                    = $itemId
+                Type                      = [string]$item.type
+                Enabled                   = [bool]$item.enabled
+                WindowHandling            = "externalSession"
+                LayoutMode                = "external"
+                Rect                      = $null
+                Source                    = "external-session"
+                ProfileId                 = $null
+                ProfileMatched            = $false
+                ProfileOverridesRelative  = $false
+                RelativeLayout            = $null
+                RelativeStatus            = "not-applicable"
+                RelativeReason            = $null
+                RelativeMessage           = $null
+                RelativeRect              = $null
+                RelativeReachable         = $null
+                FallbackRect              = $item.layout
+                FallbackReachable         = $null
+                FallbackUsed              = $false
+                ApplyGeometry             = $false
+                PlacementStatus           = "external-session"
+                PlacementReason           = "application-controlled"
+                Reachable                 = $null
+                VisibleRatio              = $null
+                VisibleWidth              = $null
+                VisibleHeight             = $null
+            }) | Out-Null
+            continue
+        }
+
         $layoutMode   = if ((Get-DevWSProperty -Object $item -Name "layoutMode") -ceq "relative") { "relative" } else { "absolute" }
         $relativeLayout = $null
         $profileMatched = ($selection.Status -eq "matched")
@@ -612,6 +662,7 @@ function Get-DevWSEffectiveLayout {
             ItemId                    = $itemId
             Type                      = [string]$item.type
             Enabled                   = [bool]$item.enabled
+            WindowHandling            = "single"
             LayoutMode                = $layoutMode
             Rect                      = $effective
             Source                    = $itemSource
@@ -652,6 +703,8 @@ function Get-DevWSEffectiveLayout {
         ProfileAware            = $profileAware
         ProfileLifecycleRefusal = $profileRefusalReason
         EnabledItemCount        = $enabledItemCount
+        ManagedGeometryItemCount = $managedGeometryItemCount
+        HasExternalSessionItems = $hasExternalSessionItems
         HasDisabledItems        = $hasDisabledItems
         TopologyAvailable       = ($null -ne $Topology -and [bool](Get-DevWSProperty -Object $Topology -Name "Available"))
         TopologySignature       = $signature

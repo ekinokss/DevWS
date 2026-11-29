@@ -25,10 +25,15 @@ function Get-DevWSAppStatusObservation {
     #   ambiguous      -> ambiguous
     #   missing        -> missing
     #
+    # For windowHandling 'externalSession' the pure GROUP classifier is the
+    # ONLY source of truth: present carries an exact window count and no
+    # primary HWND, missing is genuinely absent, conflict/error are explicit.
+    #
     # Tolerant ownership errors on matching candidates become item-level
     # `error`/`ownership-corrupt`; unrelated windows never affect this app.
     param(
         [Parameter(Mandatory)]
+        [AllowNull()]
         [AllowEmptyCollection()]
         [object[]]$Probed,
         [Parameter(Mandatory)][string]$SetId,
@@ -36,8 +41,71 @@ function Get-DevWSAppStatusObservation {
         [Parameter(Mandatory)]$Match,
         [Parameter(Mandatory)]
         [ValidateSet("dedicated", "shared")]
-        [string]$Mode
+        [string]$Mode,
+        [ValidateSet("single", "externalSession")]
+        [string]$WindowHandling = "single"
     )
+
+    if ($WindowHandling -eq "externalSession") {
+        $group = Resolve-DevWSAppWindowGroup `
+            -Probed $Probed `
+            -SetId $SetId `
+            -ItemId $ItemId `
+            -Match $Match `
+            -WindowHandling "externalSession"
+
+        $observation = [ordered]@{
+            State          = "error"
+            Reason         = "group-observation-error"
+            Hwnd           = [long]0
+            CandidateHwnds = @()
+            OwnerKey       = $null
+            Diagnostic     = $null
+            WindowHandling = "externalSession"
+            WindowCount    = 0
+        }
+
+        switch ([string]$group.Status) {
+            "present" {
+                $observation.State = "present"
+                $observation.Reason = $null
+                $observation.WindowCount = [int]$group.WindowCount
+                $observation.CandidateHwnds = @($group.Hwnds)
+            }
+
+            "missing" {
+                $observation.State = "missing"
+                $observation.Reason = $null
+            }
+
+            "conflict" {
+                $observation.State = "conflict"
+                $observation.Reason = "ownership-conflict"
+                $observation.CandidateHwnds = @($group.Conflicts | ForEach-Object { [long]$_.Hwnd })
+            }
+
+            "error" {
+                $observation.State = "error"
+                $observation.Reason = if ([string]$group.Message -match "ownership is unreadable") {
+                    "ownership-corrupt"
+                }
+                else {
+                    "group-observation-error"
+                }
+            }
+
+            default {
+                $observation.State = "error"
+                $observation.Reason = "unexpected group status '$($group.Status)'"
+            }
+        }
+
+        if ($null -ne $group.Message -and -not [string]::IsNullOrWhiteSpace([string]$group.Message)) {
+            $observation.Diagnostic = [string]$group.Message
+        }
+
+        return [pscustomobject]$observation
+    }
 
     $selection = Resolve-DevWSAppWindowSelection -Probed $Probed -SetId $SetId -ItemId $ItemId -Match $Match -Mode $Mode
 
@@ -51,12 +119,15 @@ function Get-DevWSAppStatusObservation {
         CandidateHwnds = @()
         OwnerKey       = $null
         Diagnostic     = $null
+        WindowHandling = "single"
+        WindowCount    = 0
     }
 
     switch ([string]$selection.Status) {
         "resolved" {
             $observation.State = "present"
             $observation.Hwnd = [long]$selection.Hwnd
+            $observation.WindowCount = 1
         }
 
         "adopt" {
@@ -218,9 +289,11 @@ function Get-DevWSStatusModel {
                 ScopedId       = $scopedId
                 Enabled        = $false
                 InstanceMode   = (Get-DevWSAppInstanceMode -Item $item)
+                WindowHandling = (Get-DevWSAppWindowHandling -Item $item)
                 State          = "disabled"
                 Reason         = $null
                 Hwnd           = [long]0
+                WindowCount    = 0
                 CandidateHwnds = @()
                 OwnerKey       = $null
                 MatchKind      = $matchKind
@@ -231,16 +304,19 @@ function Get-DevWSStatusModel {
         }
 
         $mode = Get-DevWSAppInstanceMode -Item $item
+        $windowHandling = Get-DevWSAppWindowHandling -Item $item
 
-        if ($mode -notin @("dedicated", "shared")) {
+        if ($mode -notin @("dedicated", "shared") -or $windowHandling -notin @("single", "externalSession")) {
             $apps.Add([pscustomobject]@{
                 ItemId         = [string]$item.id
                 ScopedId       = $scopedId
                 Enabled        = $true
-                InstanceMode   = $null
+                InstanceMode   = if ($mode -in @("dedicated", "shared")) { $mode } else { $null }
+                WindowHandling = $windowHandling
                 State          = "error"
-                Reason         = "no-instanceMode"
+                Reason         = if ($mode -notin @("dedicated", "shared")) { "no-instanceMode" } else { "invalid-windowHandling" }
                 Hwnd           = [long]0
+                WindowCount    = 0
                 CandidateHwnds = @()
                 OwnerKey       = $null
                 MatchKind      = $matchKind
@@ -250,16 +326,18 @@ function Get-DevWSStatusModel {
             continue
         }
 
-        $observation = Get-DevWSAppStatusObservation -Probed $probe -SetId $target.SetId -ItemId ([string]$item.id) -Match $item.match -Mode $mode
+        $observation = Get-DevWSAppStatusObservation -Probed $probe -SetId $target.SetId -ItemId ([string]$item.id) -Match $item.match -Mode $mode -WindowHandling $windowHandling
 
         $apps.Add([pscustomobject]@{
             ItemId         = [string]$item.id
             ScopedId       = $scopedId
             Enabled        = $true
             InstanceMode   = $mode
+            WindowHandling = $windowHandling
             State          = [string]$observation.State
             Reason         = [string]$observation.Reason
             Hwnd           = [long]$observation.Hwnd
+            WindowCount    = [int]$observation.WindowCount
             CandidateHwnds = @($observation.CandidateHwnds)
             OwnerKey       = [string]$observation.OwnerKey
             MatchKind      = $matchKind
@@ -282,6 +360,7 @@ function Get-DevWSStatusModel {
         Unowned      = 0
         Disabled     = 0
         Error        = 0
+        Conflict     = 0
     }
 
     foreach ($row in @($terminals) + @($apps)) {

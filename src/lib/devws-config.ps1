@@ -646,7 +646,7 @@ function Get-DevWSAppWindowHandling {
         return $null
     }
 
-    return $value.ToLowerInvariant()
+    return $value
 }
 
 function Resolve-DevWSInstanceModeValue {

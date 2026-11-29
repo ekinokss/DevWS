@@ -65,6 +65,7 @@ $script:TestGroupCatalog = [ordered]@{
     'validation'          = 'Validation failures'
     'selection'           = 'Selection and references'
     'window-groups'       = 'External-session app window groups (R2-A/B)'
+    'window-group-integration' = 'External-session status and geometry capture (R2-C1)'
     'app-dispatch'        = 'App dispatch'
     'terminal-dispatch'   = 'Terminal dispatch'
     'runtime-state'       = 'Runtime state'
@@ -3943,6 +3944,561 @@ try {
         }
 
         Assert-Equal 2 $probe.Count "classification did not add or remove snapshot records"
+    }
+
+    Write-Host ""
+    Start-TestGroup -Name 'window-group-integration' -Title 'External-session status and geometry capture (R2-C1)'
+
+    function New-WindowGroupConfigFile {
+        param(
+            [Parameter(Mandatory)][string]$Name,
+            [Parameter(Mandatory)][object[]]$Windows,
+            [object[]]$Profiles = @()
+        )
+
+        $dir = Join-Path $TestRoot "window-group-integration\$Name"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $path = Join-Path $dir "workspace.json"
+
+        $set = New-TestSet -Id "main" -Windows @($Windows)
+
+        if (@($Profiles).Count -gt 0) {
+            $set["layoutProfiles"] = @($Profiles)
+        }
+
+        ConvertTo-TestConfig -Sets @($set) -DefaultSet "main" |
+            ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $path -Encoding UTF8
+
+        return $path
+    }
+
+    function New-WindowGroupFirefoxApp {
+        param(
+            [string]$Id = "browser",
+            [int]$X = 777,
+            [int]$Y = 888,
+            [int]$W = 300,
+            [int]$H = 400,
+            [string]$Handling = "externalSession",
+            [string]$InstanceMode = "shared"
+        )
+
+        $app = New-TestMatchedAppDefinition -Id $Id -MatchKind "exe" -MatchValue "firefox.exe" -InstanceMode $InstanceMode
+
+        if (-not [string]::IsNullOrWhiteSpace($Handling)) {
+            $app["windowHandling"] = $Handling
+        }
+
+        $app["layout"] = [ordered]@{ x = $X; y = $Y; w = $W; h = $H }
+        return $app
+    }
+
+    function New-WindowGroupProfile {
+        param(
+            [string]$Id = "dock",
+            [string]$Monitor = "path:AAA/1@0,0,1000x1000",
+            [int]$TermX = 1,
+            [int]$BrowserX = 900
+        )
+
+        return [ordered]@{
+            id      = $Id
+            match   = [ordered]@{ mode = "exact"; monitors = @($Monitor) }
+            layouts = [ordered]@{
+                term    = [ordered]@{ x = $TermX; y = 2; w = 100; h = 101 }
+                browser = [ordered]@{ x = $BrowserX; y = 901; w = 300; h = 400 }
+            }
+        }
+    }
+
+    function New-WindowGroupTopology {
+        param(
+            [string]$Signature = "path:AAA/1@0,0,1000x1000",
+            [string]$Fingerprint = "FINGERPRINT-A"
+        )
+
+        return [pscustomobject]@{
+            Available           = $true
+            Signature           = $Signature
+            Fingerprint         = $Fingerprint
+            IdentityComplete    = $true
+            CorrelationComplete = $true
+            IdentityAmbiguous   = $false
+            Monitors            = @()
+        }
+    }
+
+    function New-WindowGroupStateRoot {
+        param([Parameter(Mandatory)][string]$Name)
+
+        $dir = Join-Path $TestRoot "window-group-state\$Name"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        return $dir
+    }
+
+    function Invoke-WindowGroupFixture {
+        param(
+            [Parameter(Mandatory)][string]$ConfigPath,
+            [Parameter(Mandatory)][scriptblock]$Body
+        )
+
+        $saved = $env:DEVWS_CONFIG
+        $env:DEVWS_CONFIG = $ConfigPath
+
+        try {
+            & $Body
+        }
+        finally {
+            if ($null -ne $saved) {
+                $env:DEVWS_CONFIG = $saved
+            }
+            else {
+                Remove-Item Env:\DEVWS_CONFIG -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    Test-Case "status reports external-session presence with an exact count and no primary hwnd" {
+        $configPath = New-WindowGroupConfigFile -Name "status-present" -Windows @((New-WindowGroupFirefoxApp))
+        $config = Read-DevWSConfigFile -Path $configPath
+
+        $savedRoot = $env:DEVWS_STATE_ROOT
+        $env:DEVWS_STATE_ROOT = New-WindowGroupStateRoot "status-present"
+        $script:wgStatusRows = @(
+            (New-TestGroupWindow -Hwnd 101 -ProcessId 4242),
+            (New-TestGroupWindow -Hwnd 102 -ProcessId 4242)
+        )
+
+        try {
+            function Get-DevWSAppWindowCandidates { param([switch]$IncludeInvisible) return @() }
+            function Get-DevWSAppWindowProbe { param($Config, [object[]]$Candidates, [switch]$TolerantOwnership) return @($script:wgStatusRows) }
+            function Set-DevWSAppOwnership { throw "status must never write app ownership" }
+            function Set-DevWSProbedWindowOwnership { throw "status must never write probe ownership" }
+
+            $model = Get-DevWSStatusModel -Config $config -SetId "main"
+            $row = @($model.Apps)[0]
+
+            Assert-Equal "present" $row.State "group is present"
+            Assert-Equal "externalSession" $row.WindowHandling "group policy is reported"
+            Assert-Equal 2 $row.WindowCount "exact visible-window count"
+            Assert-Equal 0 ([long]$row.Hwnd) "no primary hwnd is fabricated"
+            Assert-Equal "101,102" ((@($row.CandidateHwnds) | Sort-Object) -join ",") "both eligible hwnds are reported"
+            Assert-Equal 1 $model.Summary.Present "summary present count"
+            Assert-Equal 0 $model.Summary.Conflict "summary conflict count"
+
+            $text = (@(Get-DevWSStatusLines -Model $model) -join "`n")
+            Assert-Contains $text "external session · 2 windows" "status renders the group count"
+            Assert-Contains $text "positions are controlled by the application, not by DevWS" "status states who controls positions"
+            Assert-NotContains $text "hwnd 0x" "status never renders a primary hwnd for a group"
+        }
+        finally {
+            $env:DEVWS_STATE_ROOT = $savedRoot
+        }
+    }
+
+    Test-Case "status distinguishes external-session missing, hidden, conflict and error states" {
+        $configPath = New-WindowGroupConfigFile -Name "status-outcomes" -Windows @((New-WindowGroupFirefoxApp))
+        $config = Read-DevWSConfigFile -Path $configPath
+
+        $savedRoot = $env:DEVWS_STATE_ROOT
+        $env:DEVWS_STATE_ROOT = New-WindowGroupStateRoot "status-outcomes"
+
+        try {
+            function Get-DevWSAppWindowCandidates { param([switch]$IncludeInvisible) return @() }
+            function Get-DevWSAppWindowProbe { param($Config, [object[]]$Candidates, [switch]$TolerantOwnership) return @($script:wgStatusRows) }
+
+            $cases = @(
+                @{ Name = "missing"; Rows = @(); State = "missing"; Count = 0; Reason = $null; Summary = $null; Needle = "no visible windows" }
+                @{ Name = "hidden helper"; Rows = @((New-TestGroupWindow -Hwnd 111 -ProcessId 4242 -Visible $false), (New-TestGroupWindow -Hwnd 112 -ProcessId 4242)); State = "present"; Count = 1; Reason = $null; Summary = $null; Needle = "1 window" }
+                @{ Name = "conflict"; Rows = @((New-TestGroupWindow -Hwnd 121 -ProcessId 4242 -OwnerKey "main/editor")); State = "conflict"; Count = 0; Reason = "ownership-conflict"; Summary = "Conflict"; Needle = "ownership conflict" }
+                @{ Name = "ownership error"; Rows = @((New-TestGroupWindow -Hwnd 131 -ProcessId 4242 -OwnerError "multiple DevWS ownership properties")); State = "error"; Count = 0; Reason = "ownership-corrupt"; Summary = "Error"; Needle = "ownership-corrupt" }
+                @{ Name = "malformed snapshot"; Rows = @($null, (New-TestGroupWindow -Hwnd 141 -ProcessId 4242)); State = "error"; Count = 0; Reason = "group-observation-error"; Summary = "Error"; Needle = "group-observation-error" }
+            )
+
+            foreach ($case in $cases) {
+                $script:wgStatusRows = @($case.Rows)
+
+                $model = Get-DevWSStatusModel -Config $config -SetId "main"
+                $row = @($model.Apps)[0]
+                $text = (@(Get-DevWSStatusLines -Model $model) -join "`n")
+
+                Assert-Equal $case.State $row.State "state: $($case.Name)"
+                Assert-Equal $case.Count $row.WindowCount "count: $($case.Name)"
+                Assert-Equal ([string]$case.Reason) ([string]$row.Reason) "reason: $($case.Name)"
+                Assert-Contains $text $case.Needle "rendering: $($case.Name)"
+
+                if ($null -ne $case.Summary) {
+                    Assert-Equal 1 ([int](Get-DevWSProperty -Object $model.Summary -Name $case.Summary)) "summary $($case.Summary): $($case.Name)"
+                }
+            }
+        }
+        finally {
+            $env:DEVWS_STATE_ROOT = $savedRoot
+        }
+    }
+
+    Test-Case "status preserves single-window app behavior beside an external-session group" {
+        $shared = New-TestMatchedAppDefinition -Id "notes" -MatchKind "exe" -MatchValue "notes.exe" -InstanceMode "shared"
+        $configPath = New-WindowGroupConfigFile -Name "status-mixed" -Windows @($shared, (New-WindowGroupFirefoxApp))
+        $config = Read-DevWSConfigFile -Path $configPath
+
+        $savedRoot = $env:DEVWS_STATE_ROOT
+        $env:DEVWS_STATE_ROOT = New-WindowGroupStateRoot "status-mixed"
+        $script:wgStatusRows = @(
+            (New-TestProbedWindow -Hwnd 151 -ProcessName "notes.exe" -ProcessPath "C:\Status\notes.exe"),
+            (New-TestGroupWindow -Hwnd 152 -ProcessId 4242),
+            (New-TestGroupWindow -Hwnd 153 -ProcessId 4242)
+        )
+
+        try {
+            function Get-DevWSAppWindowCandidates { param([switch]$IncludeInvisible) return @() }
+            function Get-DevWSAppWindowProbe { param($Config, [object[]]$Candidates, [switch]$TolerantOwnership) return @($script:wgStatusRows) }
+
+            $model = Get-DevWSStatusModel -Config $config -SetId "main"
+            $rows = @{}
+            foreach ($row in $model.Apps) { $rows[[string]$row.ItemId] = $row }
+
+            Assert-Equal "present" $rows["notes"].State "single shared app still resolves"
+            Assert-Equal 151 ([long]$rows["notes"].Hwnd) "single app keeps its selected hwnd"
+            Assert-Equal "single" $rows["notes"].WindowHandling "single policy is reported"
+            Assert-Equal "present" $rows["browser"].State "group is present"
+            Assert-Equal 2 $rows["browser"].WindowCount "group count is independent of the single app"
+            Assert-Equal 0 ([long]$rows["browser"].Hwnd) "group has no primary hwnd"
+        }
+        finally {
+            $env:DEVWS_STATE_ROOT = $savedRoot
+        }
+    }
+
+    Test-Case "status fails closed when external-session app enumeration fails" {
+        $configPath = New-WindowGroupConfigFile -Name "status-enumeration-failure" -Windows @((New-WindowGroupFirefoxApp))
+        $config = Read-DevWSConfigFile -Path $configPath
+
+        $savedRoot = $env:DEVWS_STATE_ROOT
+        $env:DEVWS_STATE_ROOT = New-WindowGroupStateRoot "status-enumeration-failure"
+
+        try {
+            function Get-DevWSAppWindowCandidates { param([switch]$IncludeInvisible) return @() }
+            function Get-DevWSAppWindowProbe {
+                param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+                throw "window enumeration failed"
+            }
+
+            $message = Get-ThrownMessage { Get-DevWSStatusModel -Config $config -SetId "main" }
+
+            Assert-Contains $message "window enumeration failed" "enumeration failure is not converted into a false state"
+        }
+        finally {
+            $env:DEVWS_STATE_ROOT = $savedRoot
+        }
+    }
+
+    Test-Case "show-layout annotates external-session items without advertising a rectangle" {
+        $terminal = New-TerminalDefinition -Id "term" -Path $TestRoot
+        $browser  = New-WindowGroupFirefoxApp
+        $config   = ConvertTo-TestConfig -Sets @((New-TestSet -Id "main" -Windows @($terminal, $browser)))
+
+        $model = Get-DevWSEffectiveLayout -SetId "main" -Set $config.sets[0] -Topology $null
+        $rows = @{}
+        foreach ($item in $model.Items) { $rows[[string]$item.ItemId] = $item }
+
+        Assert-Equal "externalSession" $rows["browser"].WindowHandling "group policy is modeled"
+        Assert-Equal $null $rows["browser"].Rect "group has no effective rectangle"
+        Assert-Equal $false ([bool]$rows["browser"].ApplyGeometry) "group geometry is never applied"
+        Assert-Equal "external-session" $rows["browser"].Source "group source is explicit"
+        Assert-Equal 1 $model.ManagedGeometryItemCount "only the terminal is a managed geometry target"
+        Assert-Equal $true $model.HasExternalSessionItems "group presence is modeled"
+
+        $text = (@(Get-DevWSEffectiveLayoutLines -Model $model) -join "`n")
+        Assert-Contains $text "external session — positions controlled by the application" "group annotation is explicit"
+        Assert-NotContains $text "browser        app       x=" "no rectangle is advertised for the group"
+        Assert-Contains $text "External-session items are not placed by DevWS" "layout note explains the policy"
+
+        $listText = (@(Get-DevWSLayoutLines -Config $config -Set $config.sets[0]) -join "`n")
+        Assert-Contains $listText "external session — positions controlled by the application" "layout listing annotates the group"
+        Assert-NotContains $listText "browser        app       x=" "layout listing never shows the group fallback as a position"
+
+        $groupOnly = ConvertTo-TestConfig -Sets @((New-TestSet -Id "main" -Windows @($browser)))
+        $groupModel = Get-DevWSEffectiveLayout -SetId "main" -Set $groupOnly.sets[0] -Topology $null
+        $groupText = (@(Get-DevWSEffectiveLayoutLines -Model $groupModel) -join "`n")
+        Assert-Contains $groupText "No DevWS-managed geometry targets" "group-only layout has an explicit no-target note"
+    }
+
+    Test-Case "C17/C18 group-aware capture never observes the browser and still captures terminals" {
+        $terminal = New-TerminalDefinition -Id "term" -Path $TestRoot
+        $browser  = New-WindowGroupFirefoxApp
+        $configPath = New-WindowGroupConfigFile -Name "capture-terminal-only" -Windows @($terminal, $browser)
+
+        Invoke-WindowGroupFixture -ConfigPath $configPath -Body {
+            $script:wgProbeCalls = 0
+            $script:wgProbeRows = @(
+                (New-TestGroupWindow -Hwnd 201 -ProcessId 4242),
+                (New-TestGroupWindow -Hwnd 202 -ProcessId 4242)
+            )
+
+            function Get-DevWSAppWindowProbe {
+                param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+                $script:wgProbeCalls++
+                return @($script:wgProbeRows)
+            }
+
+            function Invoke-DevWSWorkerRequest {
+                param([string]$Kind, [string]$TaskName, $Payload, [int]$TimeoutSeconds = 60)
+                return (New-DevWSTestWorkerCaptureResult -Lines @("term|11|12|13|14"))
+            }
+
+            # C17: two browser windows are present in the modelled world, but
+            # the group is never enumerated for geometry capture.
+            $capture = Get-DevWSLiveLayoutCapture -SetId "main"
+
+            Assert-Equal 0 $script:wgProbeCalls "the group is never observed for capture"
+            Assert-Equal 0 @($capture.AppGeometry.Keys).Count "no app geometry is captured"
+            Assert-Equal 0 @($capture.GeometryApps).Count "the group is not a geometry target"
+            Assert-Equal 1 @($capture.WindowGroups).Count "the group is modeled explicitly"
+            Assert-Equal 11 ([int]$capture.TerminalGeometry["term"].x) "terminal geometry is captured"
+            Assert-Equal 14 ([int]$capture.TerminalGeometry["term"].h) "terminal geometry is complete"
+
+            # C18: the same policy holds when the group is absent. The capture
+            # path needs no group snapshot at all, so absence cannot block it.
+            $script:wgProbeRows = @()
+            $captureAgain = Get-DevWSLiveLayoutCapture -SetId "main"
+            Assert-Equal 0 $script:wgProbeCalls "absence of the group is never probed either"
+            Assert-Equal 11 ([int]$captureAgain.TerminalGeometry["term"].x) "terminal capture still succeeds"
+        }
+    }
+
+    Test-Case "C17 mixed save updates terminal geometry only and preserves the group fallback" {
+        $terminal = New-TerminalDefinition -Id "term" -Path $TestRoot
+        $browser  = New-WindowGroupFirefoxApp
+        $configPath = New-WindowGroupConfigFile -Name "save-terminal-only" -Windows @($terminal, $browser)
+
+        Invoke-WindowGroupFixture -ConfigPath $configPath -Body {
+            $script:wgProbeCalls = 0
+            $script:wgProbeRows = @(
+                (New-TestGroupWindow -Hwnd 211 -ProcessId 4242),
+                (New-TestGroupWindow -Hwnd 212 -ProcessId 4242)
+            )
+
+            function Get-DevWSAppWindowProbe {
+                param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+                $script:wgProbeCalls++
+                return @($script:wgProbeRows)
+            }
+
+            function Invoke-DevWSWorkerRequest {
+                param([string]$Kind, [string]$TaskName, $Payload, [int]$TimeoutSeconds = 60)
+                return (New-DevWSTestWorkerCaptureResult -Lines @("term|21|22|23|24"))
+            }
+
+            $output = (& { Save-DevWSLayout -SetId "main" } 6>&1 | Out-String)
+
+            Assert-Equal 0 $script:wgProbeCalls "save never observes the group"
+            Assert-Contains $output "positions controlled by application" "save output distinguishes the group"
+            Assert-Contains $output "Layout saved for set 'main'" "the managed item was saved"
+
+            $saved = Read-DevWSConfigFile -Path $configPath
+            $rows = @{}
+            foreach ($item in @($saved.sets[0].windows)) { $rows[[string]$item.id] = $item }
+
+            Assert-Equal 21 ([int]$rows["term"].layout.x) "terminal fallback geometry updated"
+            Assert-Equal 24 ([int]$rows["term"].layout.h) "terminal geometry complete"
+            Assert-Equal 777 ([int]$rows["browser"].layout.x) "group fallback geometry preserved"
+            Assert-Equal 300 ([int]$rows["browser"].layout.w) "group fallback geometry unchanged"
+            Assert-Equal "externalSession" ([string]$rows["browser"].windowHandling) "group policy preserved"
+            Assert-True (-not (Test-DevWSProperty -Object $saved.sets[0] -Name "layoutProfiles")) "no empty profile was created"
+        }
+    }
+
+    Test-Case "C19 external-session-only save is an explicit no-op with no observation or write" {
+        $browser = New-WindowGroupFirefoxApp
+        $configPath = New-WindowGroupConfigFile -Name "save-group-only" -Windows @($browser)
+        $before = Get-FileBase64 -Path $configPath
+
+        Invoke-WindowGroupFixture -ConfigPath $configPath -Body {
+            function Get-DevWSLayoutSavePlan { throw "group-only save must not plan geometry" }
+            function Get-DevWSMonitorTopology { throw "group-only save must not sample topology" }
+            function Get-DevWSLiveLayoutCapture { throw "group-only save must not observe windows" }
+            function Save-DevWSConfig { throw "group-only save must not write config" }
+
+            $layoutOutput = (& { Save-DevWSLayout -SetId "main" } 6>&1 | Out-String)
+            Assert-Contains $layoutOutput "No managed geometry targets" "save-layout reports the explicit no-op"
+            Assert-Contains $layoutOutput "Nothing was saved" "save-layout states no write occurred"
+
+            $workspaceOutput = (& { Save-DevWSWorkspace -SetId "main" } 6>&1 | Out-String)
+            Assert-Contains $workspaceOutput "No managed geometry targets" "save reports the explicit no-op"
+            Assert-Contains $workspaceOutput "Nothing was saved" "save states no write occurred"
+        }
+
+        Assert-Equal $before (Get-FileBase64 -Path $configPath) "group-only save left the canonical file untouched"
+    }
+
+    Test-Case "C20 inaccessible managed terminal still refuses when a group is present" {
+        $terminal = New-TerminalDefinition -Id "term" -Path $TestRoot
+        $browser  = New-WindowGroupFirefoxApp
+        $configPath = New-WindowGroupConfigFile -Name "capture-terminal-missing" -Windows @($terminal, $browser)
+        $before = Get-FileBase64 -Path $configPath
+
+        Invoke-WindowGroupFixture -ConfigPath $configPath -Body {
+            $script:wgProbeCalls = 0
+            $script:wgProbeRows = @(
+                (New-TestGroupWindow -Hwnd 211 -ProcessId 4242),
+                (New-TestGroupWindow -Hwnd 212 -ProcessId 4242)
+            )
+
+            function Get-DevWSAppWindowProbe {
+                param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+                $script:wgProbeCalls++
+                return @($script:wgProbeRows)
+            }
+
+            function Invoke-DevWSWorkerRequest {
+                param([string]$Kind, [string]$TaskName, $Payload, [int]$TimeoutSeconds = 60)
+                # Geometry for a different id models a completed publication
+                # whose managed terminal is inaccessible/missing.
+                return (New-DevWSTestWorkerCaptureResult -Lines @("other|1|2|3|4"))
+            }
+
+            $message = Get-ThrownMessage { Save-DevWSLayout -SetId "main" }
+
+            Assert-Contains $message "Terminal geometry was not captured for: term" "missing terminal geometry is refused"
+            Assert-Equal 0 $script:wgProbeCalls "the group policy did not mask the terminal failure"
+        }
+
+        Assert-Equal $before (Get-FileBase64 -Path $configPath) "failed save left the canonical file untouched"
+    }
+
+    Test-Case "C21 topology change during a group-aware save aborts without a write" {
+        $terminal = New-TerminalDefinition -Id "term" -Path $TestRoot
+        $browser  = New-WindowGroupFirefoxApp
+        $profile  = New-WindowGroupProfile
+        $configPath = New-WindowGroupConfigFile -Name "save-topology-change" -Windows @($terminal, $browser) -Profiles @($profile)
+        $before = Get-FileBase64 -Path $configPath
+
+        Invoke-WindowGroupFixture -ConfigPath $configPath -Body {
+            $script:wgTopologyCalls = 0
+            $script:wgSaves = 0
+
+            function Get-DevWSLiveLayoutCapture {
+                param([string]$SetId, $Context)
+                if ($null -eq $Context) { $Context = Get-DevWSContext }
+                $target = Resolve-DevWSLifecycleTarget -Config $Context.Config -SetId $SetId
+                $terminals = @($target.Set.windows | Where-Object { $_.type -eq "terminal" -and $_.enabled })
+                $apps = @($target.Set.windows | Where-Object { $_.type -eq "app" -and $_.enabled })
+
+                return [pscustomobject]@{
+                    Context          = $Context
+                    Target           = $target
+                    Terminals        = $terminals
+                    Apps             = $apps
+                    GeometryApps     = @()
+                    WindowGroups     = $apps
+                    AppGeometry      = @{}
+                    TerminalGeometry = @{ term = [pscustomobject]@{ x = 31; y = 32; w = 33; h = 34 } }
+                    CaptureFiles     = @()
+                }
+            }
+
+            function Get-DevWSMonitorTopology {
+                $script:wgTopologyCalls++
+
+                if ($script:wgTopologyCalls -eq 1) {
+                    return (New-WindowGroupTopology -Signature "path:AAA/1@0,0,1000x1000" -Fingerprint "FP-A")
+                }
+
+                return (New-WindowGroupTopology -Signature "path:BBB/2@0,0,1000x1000" -Fingerprint "FP-B")
+            }
+
+            function Save-DevWSConfig { param($Config, $Location) $script:wgSaves++ }
+
+            $message = Get-ThrownMessage { Save-DevWSLayout -SetId "main" -ProfileId "dock" }
+
+            Assert-Contains $message "topology changed" "topology instability is refused"
+            Assert-Contains $message "nothing was saved" "refusal is explicit"
+            Assert-Equal 0 $script:wgSaves "no canonical save occurred"
+        }
+
+        Assert-Equal $before (Get-FileBase64 -Path $configPath) "topology refusal preserved the canonical file"
+    }
+
+    Test-Case "mixed profile save preserves external-session fallback and profile geometry" {
+        $terminal = New-TerminalDefinition -Id "term" -Path $TestRoot
+        $browser  = New-WindowGroupFirefoxApp
+        $profile  = New-WindowGroupProfile
+        $configPath = New-WindowGroupConfigFile -Name "save-profile-preserve" -Windows @($terminal, $browser) -Profiles @($profile)
+
+        Invoke-WindowGroupFixture -ConfigPath $configPath -Body {
+            function Get-DevWSMonitorTopology {
+                return (New-WindowGroupTopology -Signature "path:AAA/1@0,0,1000x1000" -Fingerprint "FP-A")
+            }
+
+            $beforeConfig = Read-DevWSConfigFile -Path $configPath
+            $beforeTerm = @($beforeConfig.sets[0].windows | Where-Object { $_.id -eq "term" })[0].layout
+
+            function Get-DevWSLiveLayoutCapture {
+                param([string]$SetId, $Context)
+                if ($null -eq $Context) { $Context = Get-DevWSContext }
+                $target = Resolve-DevWSLifecycleTarget -Config $Context.Config -SetId $SetId
+                $terminals = @($target.Set.windows | Where-Object { $_.type -eq "terminal" -and $_.enabled })
+                $apps = @($target.Set.windows | Where-Object { $_.type -eq "app" -and $_.enabled })
+
+                return [pscustomobject]@{
+                    Context          = $Context
+                    Target           = $target
+                    Terminals        = $terminals
+                    Apps             = $apps
+                    GeometryApps     = @()
+                    WindowGroups     = $apps
+                    AppGeometry      = @{}
+                    TerminalGeometry = @{ term = [pscustomobject]@{ x = 41; y = 42; w = 43; h = 44 } }
+                    CaptureFiles     = @()
+                }
+            }
+
+            $null = Save-DevWSLayout -SetId "main" -ProfileId "dock"
+
+            $saved = Read-DevWSConfigFile -Path $configPath
+            $rows = @{}
+            foreach ($item in @($saved.sets[0].windows)) { $rows[[string]$item.id] = $item }
+
+            Assert-Equal 41 ([int]$saved.sets[0].layoutProfiles[0].layouts.term.x) "terminal profile entry updated"
+            Assert-Equal 44 ([int]$saved.sets[0].layoutProfiles[0].layouts.term.h) "terminal profile entry complete"
+
+            Assert-Equal 900 ([int]$saved.sets[0].layoutProfiles[0].layouts.browser.x) "group profile entry unchanged"
+            Assert-Equal 300 ([int]$saved.sets[0].layoutProfiles[0].layouts.browser.w) "group profile entry width unchanged"
+            Assert-Equal 777 ([int]$rows["browser"].layout.x) "group fallback x unchanged"
+            Assert-Equal 400 ([int]$rows["browser"].layout.h) "group fallback h unchanged"
+            Assert-Equal ([int]$beforeTerm.x) ([int]$rows["term"].layout.x) "terminal fallback is untouched by a profile save"
+            Assert-Equal ([int]$beforeTerm.h) ([int]$rows["term"].layout.h) "terminal fallback height is untouched by a profile save"
+            Assert-Equal "externalSession" ([string]$rows["browser"].windowHandling) "group policy preserved"
+        }
+    }
+
+    Test-Case "single-window app ambiguity still refuses a group-aware capture" {
+        $terminal = New-TerminalDefinition -Id "term" -Path $TestRoot
+        $browser  = New-WindowGroupFirefoxApp
+        $notes    = New-TestMatchedAppDefinition -Id "notes" -MatchKind "exe" -MatchValue "notes.exe" -InstanceMode "shared"
+        $configPath = New-WindowGroupConfigFile -Name "capture-single-ambiguous" -Windows @($terminal, $browser, $notes)
+        $before = Get-FileBase64 -Path $configPath
+
+        Invoke-WindowGroupFixture -ConfigPath $configPath -Body {
+            $script:wgProbeCalls = 0
+
+            function Get-DevWSAppWindowProbe {
+                param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+                $script:wgProbeCalls++
+                return @(
+                    (New-TestProbedWindow -Hwnd 161 -ProcessName "notes.exe" -ProcessPath "C:\Status\notes.exe"),
+                    (New-TestProbedWindow -Hwnd 162 -ProcessName "notes.exe" -ProcessPath "C:\Status\notes.exe")
+                )
+            }
+
+            $message = Get-ThrownMessage { Save-DevWSLayout -SetId "main" }
+
+            Assert-Contains $message "configured shared but 2 eligible matching windows exist" "single-window ambiguity is unchanged"
+            Assert-Equal 1 $script:wgProbeCalls "one shared probe still serves the managed app"
+        }
+
+        Assert-Equal $before (Get-FileBase64 -Path $configPath) "ambiguous managed app left the canonical file untouched"
     }
 
     Write-Host ""
@@ -23509,7 +24065,7 @@ Invoke-DevWSWithLifecycleLock -MutexName $MutexName -TimeoutSeconds $TimeoutSeco
         $captureRegion = Get-SfpRegion $ws "Get-DevWSLiveLayoutCapture" "Get-DevWSTerminalSaveDecisions"
         Assert-Equal 1 ([regex]::Matches($captureRegion, "Get-DevWSAppWindowProbe").Count) "exactly one capture probe call site"
         Assert-Equal 1 ([regex]::Matches($captureRegion, "-InitialProbe").Count) "capture passes the shared probe to app resolution"
-        Assert-True ($captureRegion.IndexOf("Get-DevWSAppWindowProbe") -lt $captureRegion.IndexOf('foreach ($app in $apps)')) "capture probes before its app loop"
+        Assert-True ($captureRegion.IndexOf("Get-DevWSAppWindowProbe") -lt $captureRegion.IndexOf('foreach ($app in $geometryApps)')) "capture probes before its managed app loop"
 
         $launchRegion = Get-SfpRegion $ws "Invoke-DevWSLaunch" "Invoke-DevWSFocus"
         Assert-Equal 0 ([regex]::Matches($launchRegion, "Get-DevWSAppWindowProbe").Count) "the CLI wrapper owns no probe; the canonical batch does"
@@ -42551,8 +43107,8 @@ exit 0
     }
 
     Test-Case "test group catalog is complete, ordered, and fully registered" {
-        Assert-Equal 70 $script:TestGroupCatalog.Count "catalog covers every section group including the harness"
-        Assert-Equal 70 $script:TestGroupsStarted.Count "every catalog group was started exactly once"
+        Assert-Equal 71 $script:TestGroupCatalog.Count "catalog covers every section group including the harness"
+        Assert-Equal 71 $script:TestGroupsStarted.Count "every catalog group was started exactly once"
         Assert-Equal (($script:TestGroupCatalog.Keys) -join ",") ($script:TestGroupsStarted -join ",") "group execution order matches the catalog"
     }
 

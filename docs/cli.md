@@ -119,6 +119,7 @@ ws show secondary
 Show the current configured and live state of a workspace set.
 
 - Reports terminals and apps with live presence, ambiguity and ownership observations, plus tracked cwd where available.
+- Reports an `externalSession` app as `present` with its exact visible-window count, `missing`, `conflict` (a member carries DevWS ownership) or `error` (ownership/snapshot integrity). It never reports a primary HWND for a group.
 - Reports `inaccessible` when a live terminal exists but its tab identity cannot be verified. This is distinct from `missing` and is counted separately; a cached HWND alone is never reported as present.
 - Reports broker/coordinator liveness and deployed-generation currency; a stale host is reported, never restarted.
 - Strictly observational: never launches, focuses, repairs, or writes anything.
@@ -130,7 +131,7 @@ ws status secondary
 
 ### `ws save-layout [set] [--profile <id>] [--layout fallback]`
 
-Capture and persist geometry for all enabled items (all-or-nothing).
+Capture and persist geometry for all enabled DevWS-managed items (all-or-nothing; external-session groups are excluded by policy).
 
 - Geometry only; terminal cwd and the activeTab are not saved.
 - With no profiles the captured geometry updates the fallback item.layout.
@@ -139,6 +140,8 @@ Capture and persist geometry for all enabled items (all-or-nothing).
 - `--layout fallback` forces fallback scope even when a profile matches. Relative items are re-anchored and dual-written to `layoutRelative` and `item.layout`; profile entries remain untouched.
 - A profile-targeted save writes absolute profile entries only and never changes `layoutRelative` or `item.layout`, even for relative items.
 - Fails without changing config if any enabled item cannot be captured, a relative anchor is ambiguous or unpersistable, or the topology changes during capture.
+- An `externalSession` app is excluded from geometry capture and all layout writes, visible or absent. Its stored fallback and profile entries are preserved unchanged; no group profile entry is created.
+- A set containing only `externalSession` apps reports `No managed geometry targets` and writes nothing.
 
 ```powershell
 ws save-layout
@@ -152,6 +155,7 @@ ws save-layout --layout fallback
 Save geometry plus reliable tracked per-tab cwd and the configured activeTab.
 
 - Geometry is required and follows the same profile storage routing as ws save-layout.
+- `externalSession` apps are excluded from geometry capture and all layout writes; their fallback and profile geometry is preserved. A group-only set is an explicit no-op with no canonical write.
 - Every configured terminal tab resolves its own tracked cwd independently; reliable cwd is opportunistic and always global (terminal.path for tab 0, per-tab overrides only when required), never per profile.
 - Unavailable cwd keeps the existing effective path for that tab.
 - The configured activeTab is saved only from a reliable managed-tab observation; anything else keeps the existing value.
@@ -171,6 +175,7 @@ ws save --layout fallback
 Show the effective operational geometry for configured items (read-only).
 
 - Shows the current topology fingerprint, the profile/relative/fallback routing, and effective rectangles.
+- An `externalSession` item is annotated `external session — positions controlled by the application`; no effective rectangle is shown and the stored fallback is never claimed as its live position.
 - A sparse matched profile marks the items it omits; their relative intent or absolute fallback still applies. Unreachable rectangles are marked too.
 - Relative items also show their mode, monitor identity/instance, basis, normalized rectangle, resolved placement, and any fallback or missing/ambiguous/unavailable reason.
 - Relative placement is operational for targeted items. Ordinary set launch targets enabled items; explicit targeted resets follow their own target selection. Skipped placements are marked. There is no live monitor watcher or automatic retile.

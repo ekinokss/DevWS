@@ -263,12 +263,18 @@ unreadable ownership is an error, never a false `missing`; an invisible window i
 candidate. The group count is exact and contains no duplicated handle. See
 [architecture.md](architecture.md) §5 for the classifier contract.
 
-> **Implementation status (R2-A/B).** This round implements the validated property and the
-> pure group classifier only. Launch, focus, layout capture, editor annotations and CLI
-> status presentation for external-session groups are not integrated yet: until the follow-up
-> round lands, ordinary lifecycle and capture commands still evaluate such an app through the
-> legacy single-window path. Do not rely on `externalSession` for automatic window
-> restoration or geometry capture.
+`ws status` reports a group as `present` with its exact window count, `missing`, `conflict` or
+`error` without fabricating a primary HWND. `ws save` / `ws save-layout` exclude the group from
+geometry capture and layout writes, so a two-window or absent browser never blocks the managed
+terminals and single-window apps. A set containing only external-session apps reports
+`No managed geometry targets` and writes nothing. Stored fallback and profile rectangles for
+the group are preserved unchanged.
+
+> **Implementation status (R2-C1).** Status and geometry capture are integrated for
+> external-session groups. Launch, focus, editor annotations and current-desktop capture are
+> not integrated yet. `ws launch` and `ws focus` still evaluate such an app through the legacy
+> single-window path, and `ws show-layout` is read-only, so do not rely on `externalSession`
+> for automatic window restoration. Firefox remains responsible for its own tabs and session.
 
 ## 8. Layout
 

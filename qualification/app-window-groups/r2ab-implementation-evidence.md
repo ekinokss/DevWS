@@ -1,5 +1,9 @@
 # R2-A/B implementation evidence — external-session application groups
 
+> **Historical round evidence.** This document records R2-A/B (configuration contract and
+> pure classifier). Status and geometry capture were subsequently integrated in R2-C1; see
+> `r2c1-implementation-evidence.md` for the current behavior.
+
 **Status:** offline implementation only. No production host deployment, packaging, release or
 `main` merge is authorized or was performed by this round.
 

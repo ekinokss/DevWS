@@ -48,6 +48,14 @@ function Get-DevWSLayoutLines {
             $suffix = "  [disabled]"
         }
 
+        if ($item.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $item) -eq "externalSession") {
+            # The stored layout is a compatibility fallback, never the live
+            # position of an application-managed group.
+            $lines += ("  {0,-14} {1,-9} external session — positions controlled by the application{2}" -f `
+                $item.id, $item.type, $suffix)
+            continue
+        }
+
         $lines += ("  {0,-14} {1,-9} x={2,5} y={3,5} w={4,5} h={5,5}{6}" -f `
             $item.id, $item.type, $layout.x, $layout.y, $layout.w, $layout.h, $suffix)
     }
@@ -186,6 +194,51 @@ function Get-DevWSStatusLines {
     foreach ($a in @($Model.Apps)) {
         $detail = ""
 
+        if ([string]$a.WindowHandling -eq "externalSession") {
+            $windowCount = if (Test-DevWSProperty -Object $a -Name "WindowCount") { [int]$a.WindowCount } else { 0 }
+
+            switch ([string]$a.State) {
+                "present" {
+                    $noun = if ($windowCount -eq 1) { "window" } else { "windows" }
+                    $detail = "external session · $windowCount $noun"
+                }
+
+                "missing" {
+                    $detail = "external session · no visible windows"
+                }
+
+                "conflict" {
+                    $hwnds = @($a.CandidateHwnds | ForEach-Object { '0x{0:X}' -f [long]$_ })
+                    $detail = "external session · ownership conflict"
+
+                    if ($hwnds.Count -gt 0) {
+                        $detail += " ($($hwnds -join ', '))"
+                    }
+                }
+
+                "error" {
+                    $reason = [string]$a.Reason
+
+                    if ([string]::IsNullOrWhiteSpace($reason)) {
+                        $reason = "observation error"
+                    }
+
+                    $detail = "external session · $reason"
+                }
+
+                "disabled" {
+                    $detail = "external session"
+                }
+
+                default {
+                    $detail = "external session · $([string]$a.State)"
+                }
+            }
+
+            $lines += ("  {0,-10}{1,-15}{2,-11}{3}" -f "app", [string]$a.ItemId, [string]$a.State, $detail)
+            continue
+        }
+
         switch ([string]$a.State) {
             "present" {
                 $detail = "$($a.InstanceMode) · hwnd $(('0x{0:X}' -f [long]$a.Hwnd))"
@@ -218,6 +271,12 @@ function Get-DevWSStatusLines {
     }
 
     # ---- hosts (compact; stale facts are explicit) ----
+    $hasExternalSessionApps = @($Model.Apps | Where-Object { [string]$_.WindowHandling -eq "externalSession" }).Count -gt 0
+
+    if ($hasExternalSessionApps) {
+        $lines += "  note        External-session app positions are controlled by the application, not by DevWS."
+    }
+
     $hostParts = @()
 
     foreach ($pair in @(
@@ -254,8 +313,17 @@ function Get-DevWSStatusLines {
     $lines += ("  {0,-10}{1}" -f "hosts", ($hostParts -join " · "))
 
     $summary = $Model.Summary
-    $lines += ("  {0} present · {1} missing · {2} inaccessible · {3} ambiguous · {4} mismatch · {5} unowned · {6} disabled · {7} error" -f `
+    $summaryText = ("  {0} present · {1} missing · {2} inaccessible · {3} ambiguous · {4} mismatch · {5} unowned · {6} disabled · {7} error" -f `
         $summary.Present, $summary.Missing, $summary.Inaccessible, $summary.Ambiguous, $summary.Mismatch, $summary.Unowned, $summary.Disabled, $summary.Error)
+
+    $conflictCount = if (Test-DevWSProperty -Object $summary -Name "Conflict") { [int]$summary.Conflict } else { 0 }
+
+    if ($conflictCount -gt 0) {
+        # Legacy output is preserved exactly when no group conflict exists.
+        $summaryText += " · $conflictCount conflict"
+    }
+
+    $lines += $summaryText
     $lines += ""
 
     return $lines
@@ -545,6 +613,12 @@ function Get-DevWSEffectiveLayoutLines {
             $suffix += "  [disabled]"
         }
 
+        if ([string]$item.WindowHandling -eq "externalSession") {
+            $lines += ("  {0,-14} {1,-9} external session — positions controlled by the application{2}" -f `
+                $item.ItemId, $item.Type, $suffix)
+            continue
+        }
+
         if ([string]$item.Source -eq "fallback" -and [string]$Model.Status -eq "matched") {
             $suffix += "  [fallback]"
         }
@@ -635,8 +709,25 @@ function Get-DevWSEffectiveLayoutLines {
         @($Model.Items | Where-Object { -not [bool]$_.Enabled }).Count -gt 0
     }
 
+    $hasExternalSessionItems = if (Test-DevWSProperty -Object $Model -Name "HasExternalSessionItems") {
+        [bool]$Model.HasExternalSessionItems
+    }
+    else {
+        @($Model.Items | Where-Object { [string]$_.WindowHandling -eq "externalSession" }).Count -gt 0
+    }
+
+    $managedGeometryItemCount = if (Test-DevWSProperty -Object $Model -Name "ManagedGeometryItemCount") {
+        [int]$Model.ManagedGeometryItemCount
+    }
+    else {
+        @($Model.Items | Where-Object {
+            [bool]$_.Enabled -and [string]$_.WindowHandling -ne "externalSession"
+        }).Count
+    }
+
     $skippedItemCount = @($Model.Items | Where-Object {
         [bool]$_.Enabled -and
+        -not ((Test-DevWSProperty -Object $_ -Name "WindowHandling") -and ([string]$_.WindowHandling -eq "externalSession")) -and
         (Test-DevWSProperty -Object $_ -Name "ApplyGeometry") -and
         -not [bool]$_.ApplyGeometry
     }).Count
@@ -649,8 +740,15 @@ function Get-DevWSEffectiveLayoutLines {
     elseif ($enabledItemCount -eq 0) {
         $notes += "No enabled items for ordinary set launch; disabled items are shown for inspection. Explicit targeted resets follow their own target selection."
     }
+    elseif ($managedGeometryItemCount -eq 0) {
+        $notes += "No DevWS-managed geometry targets; external-session items are controlled by the application."
+    }
     elseif ($hasDisabledItems) {
         $notes += "Ordinary set launch targets enabled items only; explicit targeted resets may include disabled items."
+    }
+
+    if ($hasExternalSessionItems -and $managedGeometryItemCount -gt 0) {
+        $notes += "External-session items are not placed by DevWS; their positions are controlled by the application."
     }
 
     if ([bool]$Model.HasRelativeItems) {

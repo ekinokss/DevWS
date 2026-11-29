@@ -180,8 +180,36 @@ eligible visible windows as a group:
 
 The classifier is pure: it never tags ownership, moves, resizes, hides or closes a window, and
 never launches anything. Single-window dedicated/shared resolution is a separate function and
-is unchanged. Group launch, focus and capture integration belongs to a later round; see
+is unchanged.
+
+Read-only status uses the group classifier for these apps: a group is `present` with its exact
+visible-window count, `missing` when genuinely absent, `conflict` when a member carries a DevWS
+ownership property, and `error` when ownership or the snapshot cannot be trusted. Status never
+fabricates a primary HWND, tags ownership or selects the first window.
+
+Geometry capture treats an external-session group as a declared policy exception:
+`ws save` / `ws save-layout` exclude it from required geometry, writes and topology-profile
+entries, whether the group is visible or absent. No group window needs to be observed for a
+save, so an absent or multi-window browser cannot block terminal geometry. Stored fallback and
+profile rectangles for the group are preserved without reinterpretation. All other enabled
+items retain the existing all-or-nothing capture, ownership, ambiguity and topology-stability
+rules. A group-only set reports an explicit `no managed geometry targets` no-op and performs
+no canonical write or profile creation.
+
+`ws show-layout` annotates the group as `external session — positions controlled by the
+application` and displays no effective rectangle for it; it never presents the stored fallback
+as a live Firefox position. Launch and focus integration remains a later round; see
 [configuration.md](configuration.md) for the current implementation status.
+
+Freshness is operation-specific. `ws status` takes one fresh tolerant window enumeration per
+invocation because presence and count are its output; a failed or corrupt observation is
+reported as `error`/`conflict`, never as a false success. `ws save` and `ws save-layout` need
+no group snapshot at all: the group is excluded by policy before app enumeration, so a
+disappearing or multi-window browser cannot turn terminal capture into a false failure or a
+false success. Managed single-window apps and terminals still require the existing fresh
+capture and all-or-nothing gates. `ws show-layout` is configuration-only and reads no live
+windows. A future launch/focus transaction will need a fresh group snapshot; no stale status
+or layout model may be reused for it.
 
 ## 6. Lifecycle semantics
 
@@ -197,6 +225,11 @@ The lifecycle commands are deliberately asymmetric:
 `launch` preserves existing terminal sessions: only genuinely missing items are created.
 `focus` brings existing items forward and never launches, moves or resizes anything.
 Reset commands close and recreate the targeted terminals from current configuration.
+
+External-session applications are excluded from geometry capture: `ws save` and `ws
+save-layout` save their managed terminals and single-window apps but never write a rectangle
+for the group, never add a group profile entry and never reinterpret its stored fallback.
+This is a declared policy exception; every other enabled item remains all-or-nothing.
 
 Configuration-only commands (`enable`, `disable`, `remove`, the `set-*` family, `rename`,
 the `clone-*` family, `add-*`, `set-geometry`, `reset-layout`, `edit`) never launch, close,
