@@ -64,6 +64,7 @@ $script:TestGroupCatalog = [ordered]@{
     'default-config'      = 'Default config'
     'validation'          = 'Validation failures'
     'selection'           = 'Selection and references'
+    'window-groups'       = 'External-session app window groups (R2-A/B)'
     'app-dispatch'        = 'App dispatch'
     'terminal-dispatch'   = 'Terminal dispatch'
     'runtime-state'       = 'Runtime state'
@@ -3507,6 +3508,441 @@ try {
         $renamed = Rename-DevWSItem -Config $config -Reference "slot" -NewId "slot2" -Set "secondary"
         Assert-Equal "slot2" $renamed.NewId "rename targets the resolved set"
         Assert-Equal "DevWS-secondary-slot" $renamed.Item.windowId "terminal windowId preserved by rename"
+    }
+
+    Write-Host ""
+    Start-TestGroup -Name 'window-groups' -Title 'External-session app window groups (R2-A/B)'
+
+    function New-TestGroupWindow {
+        # Synthetic probed candidate for the pure group classifier. Defaults
+        # model one Firefox-family window; pid is explicit so same-PID and
+        # distinct-PID matrices are both expressible.
+        param(
+            [long]$Hwnd = 1001,
+            [uint32]$ProcessId = 4242,
+            [string]$ProcessPath = "C:\Program Files\Mozilla Firefox\firefox.exe",
+            [bool]$Visible = $true,
+            [string]$OwnerKey = $null,
+            [string]$OwnerError = $null
+        )
+
+        return [pscustomobject]@{
+            hwnd        = [long]$Hwnd
+            pid         = [uint32]$ProcessId
+            processName = "firefox.exe"
+            processPath = $ProcessPath
+            visible     = [bool]$Visible
+            class       = "MozillaWindowClass"
+            title       = "Mozilla Firefox"
+            ownerKey    = $OwnerKey
+            ownerError  = $OwnerError
+        }
+    }
+
+    function New-TestWindowHandlingApp {
+        param(
+            [string]$Id = "browser",
+            [string]$InstanceMode = "shared",
+            [string]$WindowHandling = "externalSession",
+            [string]$MatchValue = "firefox.exe"
+        )
+
+        $app = New-TestMatchedAppDefinition -Id $Id -MatchKind "exe" -MatchValue $MatchValue -InstanceMode $InstanceMode
+
+        if (-not [string]::IsNullOrWhiteSpace($WindowHandling)) {
+            $app["windowHandling"] = $WindowHandling
+        }
+
+        return $app
+    }
+
+    Test-Case "windowHandling defaults to single, accepts explicit modes and round-trips" {
+        $absent = ConvertTo-TestConfig -Windows @((New-TestMatchedAppDefinition -Id "browser" -MatchKind "exe" -MatchValue "firefox.exe" -InstanceMode "shared"))
+        Assert-Equal "single" (Get-DevWSAppWindowHandling -Item $absent.sets[0].windows[0]) "absent windowHandling defaults to single"
+        Assert-DevWSConfig -Config $absent -Source "test"
+
+        $single = New-TestWindowHandlingApp -WindowHandling "single"
+        $singleConfig = ConvertTo-TestConfig -Windows @($single)
+        Assert-DevWSConfig -Config $singleConfig -Source "test"
+        Assert-Equal "single" (Get-DevWSAppWindowHandling -Item $singleConfig.sets[0].windows[0]) "explicit single is read back"
+
+        $external = New-TestWindowHandlingApp
+        $externalConfig = ConvertTo-TestConfig -Windows @($external)
+        Assert-DevWSConfig -Config $externalConfig -Source "test"
+        Assert-Equal "externalSession" (Get-DevWSAppWindowHandling -Item $externalConfig.sets[0].windows[0]) "externalSession is read back"
+
+        # A full serialize/parse round trip preserves the explicit value; the
+        # absence of the property is never rewritten as an implicit value.
+        $roundTrip = ($externalConfig | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+        Assert-Equal "externalSession" ([string]$roundTrip.sets[0].windows[0].windowHandling) "value survives a JSON round trip"
+        Assert-True (-not (Test-DevWSProperty -Object $absent.sets[0].windows[0] -Name "windowHandling")) "default is not materialized into the document"
+
+        # Terminals never participate in the app window-handling vocabulary.
+        Assert-True ($null -eq (Get-DevWSAppWindowHandling -Item (New-TerminalDefinition -Id "term"))) "terminals have no window handling"
+    }
+
+    Test-Case "externalSession requires shared and malformed values are rejected before any write" {
+        $dedicated = New-TestWindowHandlingApp -InstanceMode "dedicated"
+        $message = Get-ThrownMessage { Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($dedicated)) -Source "test" }
+        Assert-Contains $message "requires 'instanceMode' 'shared'" "externalSession plus dedicated is rejected"
+
+        # A missing mode is transitional for historical configs, but it can
+        # never satisfy externalSession even on the installer's relaxed path.
+        $missingMode = New-TestWindowHandlingApp -InstanceMode ""
+        Assert-Throws {
+            Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($missingMode)) -Source "test"
+        } "requires an explicit 'instanceMode' of 'shared'" "externalSession without a mode is rejected"
+        Assert-Throws {
+            Assert-DevWSPreInstanceModeV3Config -Config (ConvertTo-TestConfig -Windows @($missingMode)) -Source "test"
+        } "requires an explicit 'instanceMode' of 'shared'" "relaxed recognition still rejects externalSession without a mode"
+
+        foreach ($bad in @("ExternalSession", "external-session", "both", " externalSession", "externalSession ")) {
+            $app = New-TestWindowHandlingApp
+            $app["windowHandling"] = $bad
+            Assert-Throws {
+                Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($app)) -Source "test"
+            } "windowHandling" "non-canonical windowHandling '$bad' is rejected"
+        }
+
+        $nullHandling = New-TestWindowHandlingApp
+        $nullHandling["windowHandling"] = $null
+        Assert-Throws {
+            Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($nullHandling)) -Source "test"
+        } "non-string" "null windowHandling is rejected"
+
+        $numberHandling = New-TestWindowHandlingApp
+        $numberHandling["windowHandling"] = 1
+        Assert-Throws {
+            Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($numberHandling)) -Source "test"
+        } "non-string" "non-string windowHandling is rejected"
+
+        # Save path: the invalid document is rejected by the serialized-result
+        # gate and the canonical bytes are untouched.
+        $path = New-WritableConfigCopy -Name "r2-window-handling-invalid"
+        $config = Read-DevWSConfigFile -Path $path
+        $firefox = @($config.sets[0].windows | Where-Object { $_.type -eq "app" })[0]
+        $firefox.instanceMode = "dedicated"
+        $firefox | Add-Member -NotePropertyName "windowHandling" -NotePropertyValue "externalSession" -Force
+
+        $before = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        $location = [pscustomobject]@{
+            Path             = $path
+            Source           = "test"
+            IsBundledDefault = $false
+            IsWritable       = $true
+            Warning          = $null
+        }
+
+        Assert-Throws { Save-DevWSConfig -Config $config -Location $location } "windowHandling" "save refuses the invalid document"
+        Assert-Equal $before (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash "invalid config was not written"
+        Assert-True (-not (Test-Path -LiteralPath "$path.tmp")) "no temporary file was left behind"
+    }
+
+    Test-Case "windowHandling is app-only and cross-set consistency covers it" {
+        $terminal = New-TerminalDefinition -Id "term"
+        $terminal["windowHandling"] = "single"
+        Assert-Throws {
+            Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($terminal)) -Source "test"
+        } "windowHandling" "a terminal must not define windowHandling"
+
+        $external = New-TestWindowHandlingApp -Id "browser" -InstanceMode "shared" -WindowHandling "externalSession"
+        $single   = New-TestWindowHandlingApp -Id "browser" -InstanceMode "shared" -WindowHandling "single"
+
+        $mismatch = ConvertTo-TestConfig -Sets @(
+            (New-TestSet -Id "main" -Windows @($external)),
+            (New-TestSet -Id "secondary" -Windows @($single))
+        )
+        $message = Get-ThrownMessage { Assert-DevWSConfig -Config $mismatch -Source "test" }
+        Assert-Contains $message "differ on 'windowHandling'" "shared definitions must agree on windowHandling"
+
+        # Absent is equivalent to explicit single, so these definitions are
+        # consistent and must validate.
+        $implicitSingle = New-TestWindowHandlingApp -Id "browser" -InstanceMode "shared" -WindowHandling ""
+        $equivalent = ConvertTo-TestConfig -Sets @(
+            (New-TestSet -Id "main" -Windows @($single)),
+            (New-TestSet -Id "secondary" -Windows @($implicitSingle))
+        )
+        Assert-DevWSConfig -Config $equivalent -Source "test"
+
+        # The pre-existing shared-definition rules still apply independently.
+        $differentMatch = New-TestWindowHandlingApp -Id "browser" -InstanceMode "shared" -MatchValue "other.exe"
+        $matchMismatch = ConvertTo-TestConfig -Sets @(
+            (New-TestSet -Id "main" -Windows @($external)),
+            (New-TestSet -Id "secondary" -Windows @($differentMatch))
+        )
+        Assert-Throws { Assert-DevWSConfig -Config $matchMismatch -Source "test" } "match.value" "match differences are still rejected"
+    }
+
+    Test-Case "legacy schema v3 documents without windowHandling parse and round-trip unchanged" {
+        $config = Get-TestWorkspaceConfig
+
+        foreach ($set in @($config.sets)) {
+            foreach ($item in @($set.windows)) {
+                Assert-True (-not (Test-DevWSProperty -Object $item -Name "windowHandling")) "fixture item '$($item.id)' carries no windowHandling"
+            }
+        }
+
+        Assert-DevWSConfig -Config $config -Source "test"
+
+        # Semantic round trip: parsing and serializing the legacy document adds
+        # no property and changes no value.
+        $before = $config | ConvertTo-Json -Depth 20 -Compress
+        $after  = ($before | ConvertFrom-Json) | ConvertTo-Json -Depth 20 -Compress
+        Assert-Equal $before $after "legacy v3 document round-trips unchanged"
+        Assert-NotContains $after "windowHandling" "no implicit property is introduced"
+    }
+
+    Test-Case "legacy single-window dedicated and shared selection is unchanged" {
+        $match = [pscustomobject]@{ kind = "exe"; value = "firefox.exe" }
+
+        $twoForDedicated = Resolve-DevWSAppWindowSelection `
+            -Probed @((New-TestProbedWindow -Hwnd 101 -ProcessPath "C:\Program Files\Mozilla Firefox\firefox.exe" -ProcessName "firefox.exe"), (New-TestProbedWindow -Hwnd 102 -ProcessPath "C:\Program Files\Mozilla Firefox\firefox.exe" -ProcessName "firefox.exe")) `
+            -SetId "main" -ItemId "firefox" -Match $match -Mode dedicated
+        Assert-Equal "ambiguous" $twoForDedicated.Status "dedicated still refuses two unowned matches"
+        Assert-Contains $twoForDedicated.Message "never chooses arbitrarily" "dedicated refusal states the policy"
+
+        $twoForShared = Resolve-DevWSAppWindowSelection `
+            -Probed @((New-TestProbedWindow -Hwnd 103 -ProcessPath "C:\Program Files\Mozilla Firefox\firefox.exe" -ProcessName "firefox.exe"), (New-TestProbedWindow -Hwnd 104 -ProcessPath "C:\Program Files\Mozilla Firefox\firefox.exe" -ProcessName "firefox.exe")) `
+            -SetId "main" -ItemId "firefox" -Match $match -Mode shared
+        Assert-Equal "ambiguous" $twoForShared.Status "shared still refuses two eligible matches"
+        Assert-Contains $twoForShared.Message "configured shared" "shared refusal is unchanged"
+
+        $oneForDedicated = Resolve-DevWSAppWindowSelection `
+            -Probed @((New-TestProbedWindow -Hwnd 105 -ProcessPath "C:\Program Files\Mozilla Firefox\firefox.exe" -ProcessName "firefox.exe")) `
+            -SetId "main" -ItemId "firefox" -Match $match -Mode dedicated
+        Assert-Equal "adopt" $oneForDedicated.Status "one unowned match is still adopted by dedicated"
+
+        $oneForShared = Resolve-DevWSAppWindowSelection `
+            -Probed @((New-TestProbedWindow -Hwnd 106 -ProcessPath "C:\Program Files\Mozilla Firefox\firefox.exe" -ProcessName "firefox.exe")) `
+            -SetId "main" -ItemId "firefox" -Match $match -Mode shared
+        Assert-Equal "resolved" $oneForShared.Status "one eligible match still resolves for shared"
+
+        $ownedByOther = Resolve-DevWSAppWindowSelection `
+            -Probed @((New-TestProbedWindow -Hwnd 107 -ProcessPath "C:\Program Files\Mozilla Firefox\firefox.exe" -ProcessName "firefox.exe" -OwnerKey "main/editor")) `
+            -SetId "main" -ItemId "firefox" -Match $match -Mode shared
+        Assert-Equal "missing" $ownedByOther.Status "another app's owned window is still ineligible"
+
+        $hidden = Resolve-DevWSAppWindowSelection `
+            -Probed @((New-TestProbedWindow -Hwnd 108 -ProcessPath "C:\Program Files\Mozilla Firefox\firefox.exe" -ProcessName "firefox.exe" -Visible $false)) `
+            -SetId "main" -ItemId "firefox" -Match $match -Mode shared
+        Assert-Equal "missing" $hidden.Status "hidden windows are still ineligible"
+    }
+
+    Test-Case "group classifier reports present with an exact count and no primary window" {
+        $match = [pscustomobject]@{ kind = "exe"; value = "firefox.exe" }
+
+        $two = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 201 -ProcessId 4242), (New-TestGroupWindow -Hwnd 202 -ProcessId 4242)) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "present" $two.Status "two same-PID windows form a present group"
+        Assert-Equal 2 $two.WindowCount "exact window count"
+        Assert-Equal "201,202" ($two.Hwnds -join ",") "all eligible HWNDs are returned in probe order"
+        Assert-Equal "main/browser" $two.TargetKey "scoped target identity"
+        Assert-Equal "externalSession" $two.WindowHandling "policy is reported"
+        Assert-Equal 0 @($two.Conflicts).Count "no ownership conflicts"
+        Assert-Equal 0 @($two.DisappearedHwnds).Count "nothing disappeared"
+        Assert-True ($null -eq $two.Message) "present group carries no diagnostic"
+        Assert-True ($null -eq $two.PSObject.Properties["Hwnd"]) "the classifier never forges a single primary Hwnd"
+
+        $one = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 203 -ProcessId 4242)) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "present" $one.Status "one eligible window is the documented single case"
+        Assert-Equal 1 $one.WindowCount "one window is counted as one"
+
+        $none = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 204 -ProcessId 4242 -Visible $false), (New-TestGroupWindow -Hwnd 205 -ProcessId 4242 -ProcessPath "C:\Other\other.exe")) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "missing" $none.Status "zero eligible windows is missing"
+        Assert-Equal 0 $none.WindowCount "missing group has no count"
+        Assert-Equal 0 @($none.Hwnds).Count "missing group has no handles"
+    }
+
+    Test-Case "group classifier accepts distinct PIDs with the same executable" {
+        $match = [pscustomobject]@{ kind = "exe"; value = "firefox.exe" }
+
+        $result = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 211 -ProcessId 4242), (New-TestGroupWindow -Hwnd 212 -ProcessId 5353)) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+
+        Assert-Equal "present" $result.Status "distinct PIDs do not split or invalidate the group"
+        Assert-Equal 2 $result.WindowCount "both executable matches are counted"
+        Assert-Equal "211,212" ($result.Hwnds -join ",") "both handles are returned"
+    }
+
+    Test-Case "group classifier excludes hidden helper windows" {
+        $match = [pscustomobject]@{ kind = "exe"; value = "firefox.exe" }
+
+        $result = Resolve-DevWSAppWindowGroup `
+            -Probed @(
+                (New-TestGroupWindow -Hwnd 221 -ProcessId 4242),
+                (New-TestGroupWindow -Hwnd 222 -ProcessId 4242),
+                (New-TestGroupWindow -Hwnd 223 -ProcessId 4242 -Visible $false)
+            ) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+
+        Assert-Equal "present" $result.Status "visible windows still form a group"
+        Assert-Equal 2 $result.WindowCount "the invisible helper is excluded from the count"
+        Assert-Equal "221,222" ($result.Hwnds -join ",") "the invisible handle is not returned"
+    }
+
+    Test-Case "group classifier refuses ownership conflicts instead of ignoring them" {
+        $match = [pscustomobject]@{ kind = "exe"; value = "firefox.exe" }
+
+        $otherOwner = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 231 -ProcessId 4242 -OwnerKey "main/editor")) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "conflict" $otherOwner.Status "a window owned by another dedicated app is a conflict"
+        Assert-Equal 0 $otherOwner.WindowCount "a conflict never produces a present count"
+        Assert-Equal 1 @($otherOwner.Conflicts).Count "the conflict is structured"
+        Assert-Equal 231 $otherOwner.Conflicts[0].Hwnd "conflicting handle is reported"
+        Assert-Equal "main/editor" $otherOwner.Conflicts[0].OwnerKey "conflicting owner is reported"
+        Assert-Contains $otherOwner.Message "never owns or claims windows" "conflict policy is stated"
+
+        # A stale tag of the group's own scoped id is equally invalid: groups
+        # never own windows.
+        $staleOwn = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 232 -ProcessId 4242 -OwnerKey "main/browser")) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "conflict" $staleOwn.Status "stale self-ownership is a conflict"
+        Assert-Equal 0 $staleOwn.WindowCount "stale self-ownership is never counted as present"
+
+        # Clean windows plus one conflicting window still refuse: a group never
+        # reports a partial count that hides the conflict.
+        $mixed = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 233 -ProcessId 4242), (New-TestGroupWindow -Hwnd 234 -ProcessId 4242 -OwnerKey "secondary/notes")) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "conflict" $mixed.Status "a conflict is not hidden by clean windows"
+        Assert-Equal 0 $mixed.WindowCount "mixed clean/conflicting set yields no count"
+    }
+
+    Test-Case "group classifier reports corrupted ownership as an error, never missing" {
+        $match = [pscustomobject]@{ kind = "exe"; value = "firefox.exe" }
+
+        $corrupt = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 241 -ProcessId 4242 -OwnerError "HWND 241 carries multiple DevWS ownership properties.")) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "error" $corrupt.Status "unreadable ownership is an error"
+        Assert-Equal 0 $corrupt.WindowCount "an error is not a present count"
+        Assert-Contains $corrupt.Message "ownership is unreadable" "corruption is named"
+        Assert-NotContains $corrupt.Message "no visible eligible" "an error is not explained as missing"
+        Assert-Contains $corrupt.Message "not reported as missing" "the no-fallback policy is stated"
+
+        # Corrupt ownership is never masked by other clean candidates.
+        $mixed = Resolve-DevWSAppWindowGroup `
+            -Probed @(
+                (New-TestGroupWindow -Hwnd 242 -ProcessId 4242),
+                (New-TestGroupWindow -Hwnd 243 -ProcessId 4242 -OwnerError "multiple DevWS ownership properties")
+            ) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "error" $mixed.Status "a corrupt candidate poisons the whole classification"
+        Assert-Equal 0 $mixed.WindowCount "no partial count is reported"
+    }
+
+    Test-Case "group classifier deduplicates identical records and refuses incoherent duplicates" {
+        $match = [pscustomobject]@{ kind = "exe"; value = "firefox.exe" }
+
+        $duplicate = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 251 -ProcessId 4242), (New-TestGroupWindow -Hwnd 251 -ProcessId 4242)) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "present" $duplicate.Status "an identical duplicate record is not a second window"
+        Assert-Equal 1 $duplicate.WindowCount "the duplicate handle is counted once"
+        Assert-Equal "251" ($duplicate.Hwnds -join ",") "the handle appears once"
+
+        $ownerConflict = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 252 -ProcessId 4242), (New-TestGroupWindow -Hwnd 252 -ProcessId 4242 -OwnerKey "main/editor")) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "error" $ownerConflict.Status "conflicting duplicate ownership is incoherent"
+        Assert-Equal 0 $ownerConflict.WindowCount "an incoherent duplicate is never counted"
+        Assert-Contains $ownerConflict.Message "more than once" "the duplicate handle is named"
+
+        $pidConflict = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 253 -ProcessId 4242), (New-TestGroupWindow -Hwnd 253 -ProcessId 5353)) `
+            -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "error" $pidConflict.Status "the same handle with a different PID is incoherent"
+        Assert-Equal 0 $pidConflict.WindowCount "an incoherent duplicate is never counted"
+    }
+
+    Test-Case "group classifier excludes disappearing candidates and reports them" {
+        $match = [pscustomobject]@{ kind = "exe"; value = "firefox.exe" }
+        $probe = @((New-TestGroupWindow -Hwnd 261 -ProcessId 4242), (New-TestGroupWindow -Hwnd 262 -ProcessId 4242))
+
+        $oneGone = Resolve-DevWSAppWindowGroup `
+            -Probed $probe -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession" `
+            -VerifyCandidate { param($window) return ([long]$window.hwnd -ne 262) }
+        Assert-Equal "present" $oneGone.Status "one surviving candidate is present"
+        Assert-Equal 1 $oneGone.WindowCount "the disappeared candidate is not counted"
+        Assert-Equal "261" ($oneGone.Hwnds -join ",") "only the surviving handle is returned"
+        Assert-Equal "262" ($oneGone.DisappearedHwnds -join ",") "the disappeared handle is reported"
+
+        $allGone = Resolve-DevWSAppWindowGroup `
+            -Probed $probe -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession" `
+            -VerifyCandidate { param($window) return $false }
+        Assert-Equal "missing" $allGone.Status "all candidates gone is missing, not a stale present"
+        Assert-Equal 0 $allGone.WindowCount "no stale count is reported"
+        Assert-Equal "261,262" ($allGone.DisappearedHwnds -join ",") "every disappeared handle is reported"
+
+        $verificationFailure = Resolve-DevWSAppWindowGroup `
+            -Probed $probe -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession" `
+            -VerifyCandidate { param($window) throw "access denied while re-verifying" }
+        Assert-Equal "error" $verificationFailure.Status "a failed re-verification is an error"
+        Assert-Equal 0 $verificationFailure.WindowCount "a failed re-verification yields no count"
+        Assert-Contains $verificationFailure.Message "re-verifying HWND 261 failed" "the inaccessible handle is named"
+    }
+
+    Test-Case "group classifier refuses malformed snapshots and non-group policies" {
+        $match = [pscustomobject]@{ kind = "exe"; value = "firefox.exe" }
+
+        $empty = Resolve-DevWSAppWindowGroup -Probed @() -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "missing" $empty.Status "an empty snapshot is missing"
+
+        $nullProbe = [object[]]::new(1)
+        $nullRecord = Resolve-DevWSAppWindowGroup `
+            -Probed $nullProbe -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "error" $nullRecord.Status "a null candidate is an incoherent snapshot"
+        Assert-Contains $nullRecord.Message "null candidate" "the null record is named"
+
+        $zeroHwnd = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 0)) -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+        Assert-Equal "error" $zeroHwnd.Status "an invalid HWND is an incoherent snapshot"
+        Assert-Contains $zeroHwnd.Message "invalid window handle" "the invalid handle is named"
+
+        $singlePolicy = Resolve-DevWSAppWindowGroup `
+            -Probed @((New-TestGroupWindow -Hwnd 271)) -SetId "main" -ItemId "browser" -Match $match -WindowHandling "single"
+        Assert-Equal "error" $singlePolicy.Status "the group primitive refuses a single-window policy"
+        Assert-Contains $singlePolicy.Message "only be classified for 'externalSession'" "the misuse is explained"
+        Assert-Equal 0 $singlePolicy.WindowCount "a refused policy yields no count"
+    }
+
+    Test-Case "group classification is pure and never mutates ownership or geometry" {
+        $source = Get-SourceOf "src\lib\devws-app-window.ps1"
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+        Assert-Equal 0 @($parseErrors).Count "app-window source parses"
+
+        $definitions = @($ast.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Resolve-DevWSAppWindowGroup"
+        }, $true))
+        Assert-Equal 1 $definitions.Count "the group classifier has exactly one definition"
+        $body = $definitions[0].Extent.Text
+
+        foreach ($forbidden in @("Set-DevWSAppOwnership", "Remove-DevWSAppOwnership", "SetWindowPos", "MoveWindow", "ShowWindow", "Invoke-DevWSAppLaunchCommand", "Start-Process")) {
+            Assert-NotContains $body $forbidden "the pure classifier must not reference '$forbidden'"
+        }
+
+        # Observable purity: the supplied snapshot is not modified by a call.
+        $match = [pscustomobject]@{ kind = "exe"; value = "firefox.exe" }
+        $probe = @((New-TestGroupWindow -Hwnd 281 -ProcessId 4242), (New-TestGroupWindow -Hwnd 282 -ProcessId 4242))
+        $null = Resolve-DevWSAppWindowGroup -Probed $probe -SetId "main" -ItemId "browser" -Match $match -WindowHandling "externalSession"
+
+        foreach ($window in $probe) {
+            Assert-True ([string]::IsNullOrEmpty([string]$window.ownerKey)) "classification did not tag ownership on HWND $($window.hwnd)"
+            Assert-True ([string]::IsNullOrEmpty([string]$window.ownerError)) "classification did not write ownership state on HWND $($window.hwnd)"
+        }
+
+        Assert-Equal 2 $probe.Count "classification did not add or remove snapshot records"
     }
 
     Write-Host ""
@@ -42115,8 +42551,8 @@ exit 0
     }
 
     Test-Case "test group catalog is complete, ordered, and fully registered" {
-        Assert-Equal 69 $script:TestGroupCatalog.Count "catalog covers every section group including the harness"
-        Assert-Equal 69 $script:TestGroupsStarted.Count "every catalog group was started exactly once"
+        Assert-Equal 70 $script:TestGroupCatalog.Count "catalog covers every section group including the harness"
+        Assert-Equal 70 $script:TestGroupsStarted.Count "every catalog group was started exactly once"
         Assert-Equal (($script:TestGroupCatalog.Keys) -join ",") ($script:TestGroupsStarted -join ",") "group execution order matches the catalog"
     }
 

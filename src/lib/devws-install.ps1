@@ -1795,7 +1795,7 @@ function ConvertTo-DevWSConfigWithExplicitInstanceModes {
                     $difference = Get-DevWSSharedAppDefinitionDifference -First $reference.Item -Second $entry.Item
 
                     if ($difference) {
-                        throw "Cannot add instance modes for app id '$appId': the explicit 'shared' definition in set '$($reference.SetId)' is not equivalent to the definition in set '$($entry.SetId)' (differs on '$difference'). Shared definitions must match on match/launch fields."
+                        throw "Cannot add instance modes for app id '$appId': the explicit 'shared' definition in set '$($reference.SetId)' is not equivalent to the definition in set '$($entry.SetId)' (differs on '$difference'). Shared definitions must match on match/launch/windowHandling fields."
                     }
                 }
             }

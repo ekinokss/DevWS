@@ -620,6 +620,35 @@ function Get-DevWSAppInstanceMode {
     return ([string](Get-DevWSProperty -Object $Item -Name "instanceMode")).ToLowerInvariant()
 }
 
+function Get-DevWSAppWindowHandling {
+    param(
+        [Parameter(Mandatory)]
+        $Item
+    )
+
+    # Optional app window-handling policy. Absent means the legacy 'single'
+    # behavior, which is why this helper returns 'single' instead of $null:
+    # 'single' is a real default, not a transitional unknown. An explicit value
+    # is validated as exactly 'single' or 'externalSession'; a non-string value
+    # returns $null so callers refuse instead of guessing. Terminals never carry
+    # a window-handling policy.
+    if ((Get-DevWSProperty -Object $Item -Name "type") -ne "app") {
+        return $null
+    }
+
+    if (-not (Test-DevWSProperty -Object $Item -Name "windowHandling")) {
+        return "single"
+    }
+
+    $value = Get-DevWSProperty -Object $Item -Name "windowHandling"
+
+    if ($value -isnot [string]) {
+        return $null
+    }
+
+    return $value.ToLowerInvariant()
+}
+
 function Resolve-DevWSInstanceModeValue {
     param(
         [Parameter(Mandatory)]
@@ -650,10 +679,11 @@ function Get-DevWSSharedAppDefinitionDifference {
         $Second
     )
 
-    # Deterministic strict equivalence for same-id shared apps: identity and
-    # launch fields must match exactly (case-sensitive, order-sensitive). Layout
-    # and enabled state are set-local and deliberately not compared. Returns the
-    # first differing field name, or $null when equivalent.
+    # Deterministic strict equivalence for same-id shared apps: identity,
+    # launch and window-handling fields must match exactly (case-sensitive,
+    # order-sensitive). Layout and enabled state are set-local and deliberately
+    # not compared. An absent windowHandling is equivalent to 'single'. Returns
+    # the first differing field name, or $null when equivalent.
     foreach ($field in @("match.kind", "match.value", "launch.kind", "launch.value")) {
         $parts = $field -split "\."
 
@@ -682,6 +712,13 @@ function Get-DevWSSharedAppDefinitionDifference {
 
     if ($leftJson -cne $rightJson) {
         return "launch.args"
+    }
+
+    $leftHandling  = Get-DevWSAppWindowHandling -Item $First
+    $rightHandling = Get-DevWSAppWindowHandling -Item $Second
+
+    if ([string]$leftHandling -cne [string]$rightHandling) {
+        return "windowHandling"
     }
 
     return $null
@@ -1128,6 +1165,10 @@ function Add-DevWSWindowValidationErrors {
                 $Errors.Add("$label is a terminal and must not define 'instanceMode'; app instance modes apply to apps only.")
             }
 
+            if ($RuleSet -eq "v3" -and (Test-DevWSProperty -Object $item -Name "windowHandling")) {
+                $Errors.Add("$label is a terminal and must not define 'windowHandling'; app window handling applies to apps only.")
+            }
+
             $tabs = Get-DevWSProperty -Object $item -Name "tabs"
 
             if (-not (Test-DevWSProperty -Object $item -Name "tabs") -or $tabs -isnot [array] -or @($tabs).Count -lt 1) {
@@ -1268,6 +1309,41 @@ function Add-DevWSWindowValidationErrors {
                     }
                     elseif ($instanceMode -cne "dedicated" -and $instanceMode -cne "shared") {
                         $Errors.Add("$label 'instanceMode' must be exactly 'dedicated' or 'shared' (got '$instanceMode'). Use lower case.")
+                    }
+                }
+
+                # Optional window-handling policy. Omitted means 'single'; an
+                # explicit value is strictly validated and externalSession is
+                # only meaningful when the app is shared, because an owned
+                # dedicated window can never be a multi-window external group.
+                $windowHandling = $null
+
+                if (Test-DevWSProperty -Object $item -Name "windowHandling") {
+                    $rawHandling = Get-DevWSProperty -Object $item -Name "windowHandling"
+
+                    if ($rawHandling -isnot [string]) {
+                        $Errors.Add("$label 'windowHandling' must be the string 'single' or 'externalSession' (got a non-string value).")
+                    }
+                    elseif ($rawHandling -cne "single" -and $rawHandling -cne "externalSession") {
+                        $Errors.Add("$label 'windowHandling' must be exactly 'single' or 'externalSession' (got '$rawHandling'). Use lower case, or omit the property for 'single'.")
+                    }
+                    else {
+                        $windowHandling = $rawHandling
+                    }
+                }
+
+                if ($windowHandling -ceq "externalSession") {
+                    $explicitMode = $null
+
+                    if (Test-DevWSProperty -Object $item -Name "instanceMode") {
+                        $explicitMode = [string]$item.instanceMode
+                    }
+
+                    if ([string]::IsNullOrEmpty($explicitMode)) {
+                        $Errors.Add("$label 'windowHandling' 'externalSession' requires an explicit 'instanceMode' of 'shared'.")
+                    }
+                    elseif ($explicitMode -cne "shared") {
+                        $Errors.Add("$label 'windowHandling' 'externalSession' requires 'instanceMode' 'shared' (got '$explicitMode').")
                     }
                 }
             }
@@ -1805,7 +1881,7 @@ function Assert-DevWSConfig {
                     $difference = Get-DevWSSharedAppDefinitionDifference -First $first.App -Second $item
 
                     if ($difference) {
-                        $Errors.Add("App id '$itemId' is explicitly shared in $($first.Label) and in $setLabel, but the definitions differ on '$difference'. Shared definitions with the same app id must match on match/launch fields (layout and enabled state may differ).")
+                        $Errors.Add("App id '$itemId' is explicitly shared in $($first.Label) and in $setLabel, but the definitions differ on '$difference'. Shared definitions with the same app id must match on match/launch/windowHandling fields (layout and enabled state may differ).")
                     }
                 }
             }

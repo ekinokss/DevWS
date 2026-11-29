@@ -35,4 +35,4 @@ Write-Output "PASS invisible helper excluded"
 $owned = Resolve-DevWSAppWindowSelection -Probed @((New-Probe 101 $true "main/firefox"),(New-Probe 102)) -SetId "main" -ItemId "firefox" -Match $match -Mode dedicated
 if ($owned.Status -cne "resolved" -or [long]$owned.Hwnd -ne 101) { throw "Existing dedicated owner must beat unowned match" }
 Write-Output "PASS exact owner retained when unowned other matching window exists"
-Write-Output "LEGACY SMOKE PASS. New externalSession behavior NOT IMPLEMENTED / NOT TESTED."
+Write-Output "LEGACY SMOKE PASS. External-session group configuration and pure classification are covered by tests\run-tests.ps1 -Group window-groups."

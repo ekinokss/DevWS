@@ -187,6 +187,7 @@ tabs.
 | `match` | object | yes | `kind` and `value`. |
 | `launch` | object | yes | `kind`, `value`, optional `args`. |
 | `instanceMode` | string | yes | Exactly `dedicated` or `shared`, lower case. |
+| `windowHandling` | string | no | Exactly `single` or `externalSession`, lower case. Absent means `single`. `externalSession` requires `instanceMode: "shared"`. |
 
 ### Match kinds
 
@@ -219,10 +220,55 @@ silently falls back from one mode to the other.
 
 - every occurrence of the same id must use the **same** mode. One mode per application id,
   configuration-wide;
-- if that mode is `shared`, all occurrences must agree on the `match` and `launch` fields
-  (layout and enabled state may differ).
+- if that mode is `shared`, all occurrences must agree on the `match`, `launch` and
+  `windowHandling` fields (layout and enabled state may differ).
 
 These rules are validated, so a configuration cannot express contradictory intent.
+
+### Window handling
+
+`windowHandling` declares whether DevWS resolves one managed window for the application or
+treats the application as managing a group of windows itself. It is optional, and omitting it
+is equivalent to `"single"`.
+
+```json
+{
+  "id": "browser",
+  "type": "app",
+  "enabled": true,
+  "match": { "kind": "exe", "value": "firefox.exe" },
+  "launch": {
+    "kind": "exe",
+    "value": "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+    "args": []
+  },
+  "instanceMode": "shared",
+  "windowHandling": "externalSession",
+  "layout": { "x": 633, "y": 0, "w": 1294, "h": 1407 }
+}
+```
+
+- `single` (default) — the application has one managed window. Dedicated/shared selection,
+  ownership tagging and ambiguity refusal are exactly as described above.
+- `externalSession` — the application manages its own window arrangement and session. DevWS
+  treats the matching visible windows as a **group**: it does not choose a primary window and
+  does not tag or claim any member. `externalSession` is valid only with
+  `instanceMode: "shared"`, because a dedicated app owns exactly one window. Validation
+  rejects `externalSession` with `dedicated` (or with a missing mode) before any
+  configuration write.
+
+Group classification is observational and fail-closed: zero eligible visible windows is
+`missing`; any visible matching window that carries a DevWS ownership property is a conflict;
+unreadable ownership is an error, never a false `missing`; an invisible window is not a
+candidate. The group count is exact and contains no duplicated handle. See
+[architecture.md](architecture.md) §5 for the classifier contract.
+
+> **Implementation status (R2-A/B).** This round implements the validated property and the
+> pure group classifier only. Launch, focus, layout capture, editor annotations and CLI
+> status presentation for external-session groups are not integrated yet: until the follow-up
+> round lands, ordinary lifecycle and capture commands still evaluate such an app through the
+> legacy single-window path. Do not rely on `externalSession` for automatic window
+> restoration or geometry capture.
 
 ## 8. Layout
 

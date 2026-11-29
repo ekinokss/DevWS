@@ -161,6 +161,28 @@ windows.
 Applications are rediscovered from their match rules on every operation. There is no
 persistent application-to-window map to go stale.
 
+### External-session window groups
+
+An app may declare `windowHandling: "externalSession"` (only with `instanceMode: "shared"`).
+Such an app delegates window arrangement and session management to itself, so DevWS cannot
+use a single-window ownership identity for it. `Resolve-DevWSAppWindowGroup` classifies its
+eligible visible windows as a group:
+
+- it returns the exact HWND collection and count, in probe order, and never designates a
+  primary window;
+- hidden windows are not candidates, and identical duplicate HWND records are collapsed;
+- one HWND reported with conflicting facts is an error, never a double count;
+- a visible candidate carrying any DevWS ownership property is a conflict (external groups
+  never own windows), and unreadable ownership is an error;
+- a conflict or ownership error is never downgraded to `missing`;
+- an optional live re-check may exclude a window that disappeared, reporting the handle in
+  `DisappearedHwnds`, so a stale handle is never counted.
+
+The classifier is pure: it never tags ownership, moves, resizes, hides or closes a window, and
+never launches anything. Single-window dedicated/shared resolution is a separate function and
+is unchanged. Group launch, focus and capture integration belongs to a later round; see
+[configuration.md](configuration.md) for the current implementation status.
+
 ## 6. Lifecycle semantics
 
 The lifecycle commands are deliberately asymmetric:

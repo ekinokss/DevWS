@@ -11,8 +11,12 @@
 #                  unowned window, otherwise fail ambiguity;
 #       shared:    exactly one eligible (unowned by any dedicated item) match,
 #                  otherwise fail ambiguity;
+#   - pure external-session GROUP classification (windowHandling
+#     'externalSession'): exact eligible visible-window collection and count,
+#     never a primary HWND, fail-closed on ownership conflict/corruption;
 #   - ownership tagging for adopted/created dedicated windows only (shared
-#     windows never receive a DevWS ownership property).
+#     windows and external-session groups never receive a DevWS ownership
+#     property).
 #
 # Required libraries (dot-source first): devws-config.ps1 (config helpers),
 # devws-app-ownership.ps1 (Win32 ownership primitives) and devws-native.ps1
@@ -527,6 +531,189 @@ function Resolve-DevWSAppWindowSelection {
     }
 
     return [pscustomobject]@{ Status = "missing"; Hwnd = 0; Message = $null }
+}
+
+function Resolve-DevWSAppWindowGroup {
+    param(
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [object[]]$Probed,
+        [Parameter(Mandatory)]
+        [string]$SetId,
+        [Parameter(Mandatory)]
+        [string]$ItemId,
+        [Parameter(Mandatory)]
+        $Match,
+        [Parameter(Mandatory)]
+        [ValidateSet("single", "externalSession")]
+        [string]$WindowHandling,
+        [scriptblock]$VerifyCandidate = $null
+    )
+
+    # Pure external-session group classification (R2-B).
+    #
+    # An external-session app delegates its window arrangement and session to
+    # the application itself. Its windows are therefore a GROUP, not one owned
+    # window: this primitive returns every eligible HWND plus an exact count and
+    # never designates a primary window. It is deliberately separate from
+    # Resolve-DevWSAppWindowSelection, whose dedicated/shared behavior is
+    # unchanged.
+    #
+    # Status vocabulary:
+    #   present  - at least one eligible visible matching window; WindowCount and
+    #              Hwnds are exact and Hwnds preserve probe order;
+    #   missing  - zero eligible matching windows;
+    #   conflict - an eligible matching window carries a DevWS ownership
+    #              property (another app's, or a stale tag of this scoped id);
+    #              external groups never own windows and never ignore the tag;
+    #   error    - the snapshot or ownership facts are not trustworthy
+    #              (corrupted ownership, an incoherent duplicate HWND, an
+    #              invalid record, or a failed live re-verification). An error
+    #              is NEVER downgraded to 'missing'.
+    #
+    # -VerifyCandidate is an optional deterministic seam for the caller's live
+    # re-check: it receives one matching record and returns $true only while the
+    # HWND is still present, visible and matching. A false result excludes the
+    # window from the count (it is reported in DisappearedHwnds); a throw is an
+    # error. Without it the classifier is purely a function of the snapshot.
+    $targetKey = "$SetId/$ItemId"
+    $result = [ordered]@{
+        TargetKey        = $targetKey
+        WindowHandling   = $WindowHandling
+        Status           = "error"
+        WindowCount      = 0
+        Hwnds            = @()
+        Conflicts        = @()
+        DisappearedHwnds = @()
+        Message          = $null
+    }
+
+    if ($WindowHandling -cne "externalSession") {
+        $result.Message = "App '$targetKey' uses windowHandling '$WindowHandling'; an external-session window group can only be classified for 'externalSession' apps."
+        return [pscustomobject]$result
+    }
+
+    $matching = [System.Collections.Generic.List[object]]::new()
+    $byHwnd   = [System.Collections.Generic.Dictionary[long, object]]::new()
+
+    foreach ($candidate in @($Probed)) {
+        if ($null -eq $candidate) {
+            $result.Message = "App '$targetKey' window group cannot be classified: the probe snapshot contains a null candidate record."
+            return [pscustomobject]$result
+        }
+
+        if (-not (Test-DevWSAppWindowMatch -Candidate $candidate -Match $Match)) {
+            continue
+        }
+
+        $hwndValue = Get-DevWSProperty -Object $candidate -Name "hwnd"
+        $hwnd      = [long]0
+
+        if ($hwndValue -is [bool] -or -not [long]::TryParse([string]$hwndValue, [ref]$hwnd) -or $hwnd -le 0) {
+            $result.Message = "App '$targetKey' window group cannot be classified: the probe snapshot contains a matching record with an invalid window handle ('$hwndValue')."
+            return [pscustomobject]$result
+        }
+
+        if ($byHwnd.ContainsKey($hwnd)) {
+            # One HWND can never be two windows. Identical duplicate records
+            # collapse; records that disagree about the same handle make the
+            # snapshot incoherent, so no count is reported at all.
+            $existing        = $byHwnd[$hwnd]
+            $differentFields = [System.Collections.Generic.List[string]]::new()
+
+            foreach ($field in @("pid", "processPath", "visible", "ownerKey", "ownerError")) {
+                $left  = [string](Get-DevWSProperty -Object $existing  -Name $field)
+                $right = [string](Get-DevWSProperty -Object $candidate -Name $field)
+
+                if ($left -cne $right) {
+                    $differentFields.Add($field) | Out-Null
+                }
+            }
+
+            if ($differentFields.Count -gt 0) {
+                $result.Message = "App '$targetKey' window group cannot be classified: the probe snapshot lists HWND $hwnd more than once with conflicting facts ($($differentFields -join ', ')). A duplicated handle is never counted twice."
+                return [pscustomobject]$result
+            }
+
+            continue
+        }
+
+        $byHwnd[$hwnd] = $candidate
+        $matching.Add($candidate) | Out-Null
+    }
+
+    $eligible    = [System.Collections.Generic.List[object]]::new()
+    $disappeared = [System.Collections.Generic.List[long]]::new()
+
+    foreach ($record in $matching) {
+        if ($null -ne $VerifyCandidate) {
+            try {
+                $stillEligible = & $VerifyCandidate $record
+            }
+            catch {
+                $result.DisappearedHwnds = @($disappeared.ToArray())
+                $result.Message = "App '$targetKey' window group cannot be classified: re-verifying HWND $($record.hwnd) failed ($($_.Exception.Message)). No window was changed."
+                return [pscustomobject]$result
+            }
+
+            if (-not [bool]$stillEligible) {
+                $disappeared.Add([long]$record.hwnd) | Out-Null
+                continue
+            }
+        }
+
+        $eligible.Add($record) | Out-Null
+    }
+
+    $result.DisappearedHwnds = @($disappeared.ToArray())
+
+    $conflicts   = [System.Collections.Generic.List[object]]::new()
+    $ownerErrors = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($record in $eligible) {
+        $ownerError = [string](Get-DevWSProperty -Object $record -Name "ownerError")
+
+        if (-not [string]::IsNullOrWhiteSpace($ownerError)) {
+            $ownerErrors.Add([pscustomobject]@{
+                Hwnd  = [long]$record.hwnd
+                Error = $ownerError
+            }) | Out-Null
+            continue
+        }
+
+        if (Test-DevWSProbedWindowOwned -Probed $record) {
+            $conflicts.Add([pscustomobject]@{
+                Hwnd     = [long]$record.hwnd
+                OwnerKey = [string]$record.ownerKey
+            }) | Out-Null
+        }
+    }
+
+    if ($ownerErrors.Count -gt 0) {
+        $details = @($ownerErrors | ForEach-Object { "HWND $($_.Hwnd): $($_.Error)" }) -join "; "
+        $result.Message = "App '$targetKey' window group cannot be classified: ownership is unreadable ($details). The group is not reported as missing and no fallback window is chosen."
+        return [pscustomobject]$result
+    }
+
+    if ($conflicts.Count -gt 0) {
+        $details = @($conflicts | ForEach-Object { "HWND $($_.Hwnd) carries '$($_.OwnerKey)'" }) -join "; "
+        $result.Status    = "conflict"
+        $result.Conflicts = @($conflicts.ToArray())
+        $result.Message   = "App '$targetKey' window group cannot be classified: $details. An external-session group never owns or claims windows; close the conflicting window or remove the stale DevWS ownership before retrying. No window was changed."
+        return [pscustomobject]$result
+    }
+
+    if ($eligible.Count -eq 0) {
+        $result.Status = "missing"
+        return [pscustomobject]$result
+    }
+
+    $result.Status      = "present"
+    $result.WindowCount = $eligible.Count
+    $result.Hwnds       = @($eligible | ForEach-Object { [long]$_.hwnd })
+
+    return [pscustomobject]$result
 }
 
 function Resolve-DevWSAppLaunchOutcome {

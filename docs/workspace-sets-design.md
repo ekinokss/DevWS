@@ -32,7 +32,7 @@ holds several of them side by side, and you choose which one to bring up.
 A set owns:
 
 - an ordered list of **items** — terminals and applications;
-- each item's enabled state, match/launch configuration and instance mode;
+- each item's enabled state, match/launch configuration, instance mode and window handling;
 - each item's saved **fallback geometry** (`item.layout`);
 - optional **topology layout profiles** for specific monitor arrangements.
 
