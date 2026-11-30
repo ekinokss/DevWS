@@ -167,6 +167,64 @@ public partial class MainWindow : Window
         UpdateStatus();
     }
 
+    private async void CaptureDesktopButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_viewModel.IsDraftDirty || _viewModel.HasDraftConflict)
+        {
+            MessageBox.Show(
+                this,
+                "Save or discard the current draft before capturing the desktop.",
+                "Capture unavailable",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return;
+        }
+
+        if (!_viewModel.Writable)
+        {
+            MessageBox.Show(
+                this,
+                "The effective configuration is not writable. Capture needs a writable canonical configuration.",
+                "Capture unavailable",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return;
+        }
+
+        try
+        {
+            var runner = new CaptureRunner(
+                PwshLocator.Resolve(),
+                WorkspaceScriptLocator.Resolve(),
+                _viewModel.ConfigEffectivePath);
+            var dialog = new CaptureCurrentDesktopWindow(runner)
+            {
+                Owner = this
+            };
+
+            if (dialog.ShowDialog() != true || string.IsNullOrWhiteSpace(dialog.SavedSetId))
+            {
+                return;
+            }
+
+            await _viewModel.LoadAsync(dialog.SavedSetId);
+            UpdateCanvasFromViewModel(resetView: true);
+            SyncSelectionFromViewModel();
+            SyncScopeSelection();
+            _viewModel.RefreshEditFields();
+            UpdateStatus();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                this,
+                ex.Message,
+                "Capture failed",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+    }
+
     private async void SaveButton_Click(object sender, RoutedEventArgs e)
     {
         if (!_viewModel.CanSave || _viewModel.Draft is null)
@@ -179,7 +237,6 @@ public partial class MainWindow : Window
                 MessageBoxImage.Information);
             return;
         }
-
         var setId = _viewModel.Draft.SetId;
         var path = string.IsNullOrWhiteSpace(_viewModel.ConfigEffectivePath)
             ? _viewModel.CanonicalPath

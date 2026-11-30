@@ -35,6 +35,7 @@ $LibDir = Join-Path $PSScriptRoot "lib"
 . (Join-Path $LibDir "devws-identity.ps1")
 . (Join-Path $LibDir "devws-app.ps1")
 . (Join-Path $LibDir "devws-capture.ps1")
+. (Join-Path $LibDir "devws-desktop-capture.ps1")
 . (Join-Path $LibDir "devws-display.ps1")
 . (Join-Path $LibDir "devws-help.ps1")
 . (Join-Path $LibDir "devws-mutation.ps1")
@@ -103,12 +104,13 @@ function Assert-DevWSNoExtraArguments {
 
 function Get-DevWSContext {
     param(
-        [switch]$RequireTerminalPaths
+        [switch]$RequireTerminalPaths,
+        [switch]$Quiet
     )
 
     $location = Resolve-DevWSConfigLocation -StartPath $PSScriptRoot
 
-    if ($location.Warning) {
+    if ($location.Warning -and -not $Quiet) {
         Write-Host $location.Warning -ForegroundColor DarkGray
     }
 
@@ -3596,6 +3598,59 @@ try {
         "show-layout" {
             Assert-DevWSNoRemainingArguments -Usage "ws show-layout [set]" -RemainingArguments @($Remaining)
             Show-DevWSLayout -SetId $Arg1
+        }
+
+        "capture-desktop" {
+            $tokens = @()
+            if (-not [string]::IsNullOrWhiteSpace($Arg1)) { $tokens += $Arg1 }
+            if ($Remaining) { $tokens += @($Remaining) }
+
+            $mode = "preview"
+            $payloadPath = $null
+            $asJson = $false
+
+            for ($index = 0; $index -lt $tokens.Count; $index++) {
+                $token = [string]$tokens[$index]
+                switch ($token.ToLowerInvariant()) {
+                    "--preview" { $mode = "preview" }
+                    "--save" { $mode = "save" }
+                    "--json" { $asJson = $true }
+                    "--payload" {
+                        $index++
+                        if ($index -ge $tokens.Count) { throw "Usage: ws capture-desktop --save --payload <path> [--json]" }
+                        $payloadPath = [string]$tokens[$index]
+                    }
+                    default { throw "Usage: ws capture-desktop [--preview|--save --payload <path>] [--json]" }
+                }
+            }
+
+            try {
+                $context = Get-DevWSContext -Quiet
+
+                if ($mode -eq "save") {
+                    if ([string]::IsNullOrWhiteSpace($payloadPath) -or -not (Test-Path -LiteralPath $payloadPath -PathType Leaf)) {
+                        throw "A readable --payload JSON file is required for --save."
+                    }
+                    $payload = Get-Content -LiteralPath $payloadPath -Raw | ConvertFrom-Json
+                    $result = Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload
+                    $result | ConvertTo-Json -Depth 20 -Compress
+                }
+                else {
+                    Get-DevWSDesktopCapturePreview -Context $context | ConvertTo-Json -Depth 20 -Compress
+                }
+            }
+            catch {
+                if ($asJson -or $mode -eq "preview" -or $mode -eq "save") {
+                    [pscustomobject]@{
+                        ok = $false
+                        error = [pscustomobject]@{
+                            code = "capture-failed"
+                            message = $_.Exception.Message
+                        }
+                    } | ConvertTo-Json -Depth 8 -Compress
+                }
+                exit 1
+            }
         }
 
         "layout-profile" {

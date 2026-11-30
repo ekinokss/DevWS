@@ -1,0 +1,162 @@
+<Window x:Class="DevWS.Editor.CaptureCurrentDesktopWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Capture Current Desktop"
+        Width="1220" Height="780"
+        MinWidth="980" MinHeight="620"
+        Background="#18181C" Foreground="#EBEBF0"
+        WindowStartupLocation="CenterOwner"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Padding" Value="10,4" />
+            <Setter Property="Margin" Value="0,0,6,0" />
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Background" Value="#202026" />
+            <Setter Property="Foreground" Value="#EBEBF0" />
+            <Setter Property="BorderBrush" Value="#4A4A54" />
+            <Setter Property="Padding" Value="4,3" />
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="Background" Value="#202026" />
+            <Setter Property="Foreground" Value="#EBEBF0" />
+            <Setter Property="BorderBrush" Value="#4A4A54" />
+        </Style>
+        <Style TargetType="DataGrid">
+            <Setter Property="Background" Value="#202026" />
+            <Setter Property="Foreground" Value="#EBEBF0" />
+            <Setter Property="BorderBrush" Value="#3A3A42" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="RowBackground" Value="#202026" />
+            <Setter Property="AlternatingRowBackground" Value="#25252C" />
+            <Setter Property="HorizontalGridLinesBrush" Value="#34343C" />
+            <Setter Property="VerticalGridLinesBrush" Value="#34343C" />
+            <Setter Property="ColumnHeaderHeight" Value="28" />
+            <Setter Property="RowHeight" Value="28" />
+        </Style>
+        <Style TargetType="DataGridColumnHeader">
+            <Setter Property="Background" Value="#2A2A32" />
+            <Setter Property="Foreground" Value="#EBEBF0" />
+            <Setter Property="BorderBrush" Value="#3A3A42" />
+            <Setter Property="Padding" Value="5,3" />
+        </Style>
+        <Style TargetType="DataGridCell">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="#EBEBF0" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+        </Style>
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#EBEBF0" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="3*" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="2*" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <DockPanel Grid.Row="0" Margin="0,0,0,4">
+            <TextBlock Text="Capture Current Desktop" FontSize="18" FontWeight="SemiBold" VerticalAlignment="Center" />
+            <TextBlock Text="Read-only discovery. Nothing is launched, closed, focused or rearranged."
+                       Foreground="#A5AAB4" VerticalAlignment="Center" Margin="16,0,0,0" />
+        </DockPanel>
+
+        <TextBlock Grid.Row="1" Foreground="#A5AAB4" TextWrapping="Wrap" Margin="0,0,0,8"
+                   Text="Select the applications and terminals to include. Multiple windows of one executable are captured as one external-session group. Unmanaged terminals become new managed definitions; enter a working directory and optional startup command." />
+
+        <TextBlock Grid.Row="2" Text="Applications" FontWeight="SemiBold" Margin="0,0,0,4" />
+        <DataGrid Grid.Row="3" x:Name="ApplicationsGrid"
+                  ItemsSource="{Binding Applications}"
+                  AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False"
+                  HeadersVisibility="Column" GridLinesVisibility="Horizontal"
+                  RowHeaderWidth="0" SelectionMode="Single" IsReadOnly="False"
+                  Margin="0,0,0,8">
+            <DataGrid.Columns>
+                <DataGridCheckBoxColumn Header="Include" Width="62"
+                                        Binding="{Binding Include, UpdateSourceTrigger=PropertyChanged}" />
+                <DataGridTextColumn Header="Application" Width="*" IsReadOnly="True"
+                                    Binding="{Binding DisplayName}" />
+                <DataGridTextColumn Header="Windows" Width="72" IsReadOnly="True"
+                                    Binding="{Binding WindowCountText}" />
+                <DataGridCheckBoxColumn Header="External group" Width="105" IsReadOnly="True"
+                                        Binding="{Binding ExternalSession, Mode=OneWay}" />
+                <DataGridTextColumn Header="Monitor / placement" Width="260" IsReadOnly="True"
+                                    Binding="{Binding PlacementText}" />
+                <DataGridTextColumn Header="Existing" Width="220" IsReadOnly="True"
+                                    Binding="{Binding ExistingText}" />
+            </DataGrid.Columns>
+        </DataGrid>
+
+        <TextBlock Grid.Row="4" Text="Terminals" FontWeight="SemiBold" Margin="0,0,0,4" />
+        <DataGrid Grid.Row="5" x:Name="TerminalsGrid"
+                  ItemsSource="{Binding Terminals}"
+                  AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False"
+                  HeadersVisibility="Column" GridLinesVisibility="Horizontal"
+                  RowHeaderWidth="0" SelectionMode="Single" IsReadOnly="False"
+                  Margin="0,0,0,8">
+            <DataGrid.Columns>
+                <DataGridCheckBoxColumn Header="Include" Width="62"
+                                        Binding="{Binding Include, UpdateSourceTrigger=PropertyChanged}" />
+                <DataGridTextColumn Header="Terminal" Width="230" IsReadOnly="True"
+                                    Binding="{Binding Title}" />
+                <DataGridTextColumn Header="State" Width="205" IsReadOnly="True"
+                                    Binding="{Binding StateText}" />
+                <DataGridTextColumn Header="Monitor / placement" Width="190" IsReadOnly="True"
+                                    Binding="{Binding PlacementText}" />
+                <DataGridTextColumn Header="Working directory" Width="260"
+                                    Binding="{Binding Path, UpdateSourceTrigger=PropertyChanged}" />
+                <DataGridTextColumn Header="Startup command" Width="180"
+                                    Binding="{Binding Command, UpdateSourceTrigger=PropertyChanged}" />
+                <DataGridTextColumn Header="Arguments" Width="220"
+                                    Binding="{Binding ArgsText, UpdateSourceTrigger=PropertyChanged}" />
+                <DataGridTextColumn Header="CWD" Width="150" IsReadOnly="True"
+                                    Binding="{Binding CwdText}" />
+            </DataGrid.Columns>
+        </DataGrid>
+
+        <Grid Grid.Row="6" Margin="0,0,0,8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="Target workspace" VerticalAlignment="Center" Margin="0,0,8,0" />
+            <ComboBox Grid.Column="1" x:Name="TargetSetCombo" Width="260" Margin="0,0,12,0"
+                      ItemsSource="{Binding TargetSets}" DisplayMemberPath="Display"
+                      SelectedItem="{Binding SelectedTarget, Mode=TwoWay}"
+                      SelectionChanged="TargetSetCombo_SelectionChanged" />
+            <TextBlock Grid.Column="2" Text="New id" VerticalAlignment="Center" Margin="0,0,8,0" />
+            <TextBox Grid.Column="3" x:Name="NewSetIdBox" Width="220" Margin="0,0,12,0"
+                     Text="{Binding NewSetId, UpdateSourceTrigger=PropertyChanged}" />
+            <CheckBox Grid.Column="4" Content="Make this the default workspace"
+                      IsChecked="{Binding MakeDefault}" VerticalAlignment="Center" />
+        </Grid>
+
+        <TextBlock Grid.Row="7" Text="{Binding StatusText}" Foreground="#A5AAB4"
+                   TextWrapping="Wrap" Margin="0,0,0,8" />
+
+        <DockPanel Grid.Row="8" LastChildFill="False">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button Content="_Save" x:Name="SaveButton" Click="SaveButton_Click"
+                        IsEnabled="{Binding CanSave}" />
+                <Button Content="_Cancel" Click="CancelButton_Click" />
+            </StackPanel>
+            <TextBlock DockPanel.Dock="Left" Foreground="#777D88" VerticalAlignment="Center"
+                       Text="Saving writes configuration only. Live windows are not changed." />
+        </DockPanel>
+    </Grid>
+</Window>

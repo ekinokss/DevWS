@@ -357,6 +357,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         (_selectedScope?.Kind != GeometryScopeKind.Relative || !_relativeCommitBlocked) &&
         (_selectedScope?.Kind != GeometryScopeKind.ProfileEntry || !_relativeCommitBlocked);
     public bool CanPreview => HasDraft && !HasDraftConflict && !_isBusy;
+    public bool CanCaptureCurrentDesktop => !_isBusy && !IsDraftDirty && !HasDraftConflict && Writable;
     public bool HasPreview => _preview is not null;
     public PreviewResult? Preview => _preview;
     public bool IsPreviewCurrent =>
@@ -2181,6 +2182,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsDraftDirty));
         OnPropertyChanged(nameof(DraftBadgeText));
         OnPropertyChanged(nameof(CanDiscardDraft));
+        OnPropertyChanged(nameof(CanCaptureCurrentDesktop));
         OnPropertyChanged(nameof(CanEditGeometry));
         OnPropertyChanged(nameof(CanEditSelectedScope));
         OnPropertyChanged(nameof(CanConvertToRelative));
@@ -2210,6 +2212,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(CanConvertToRelative));
             OnPropertyChanged(nameof(CanConvertToAbsolute));
             OnPropertyChanged(nameof(CanPreview));
+            OnPropertyChanged(nameof(CanCaptureCurrentDesktop));
             OnPropertyChanged(nameof(CanAcknowledgePreview));
             OnPropertyChanged(nameof(CanSave));
             OnPropertyChanged(nameof(SaveStatusText));

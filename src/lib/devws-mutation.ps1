@@ -542,13 +542,15 @@ function New-DevWSAppDefinition {
         [Parameter(Mandatory)]
         [AllowEmptyString()]
         [string]$InstanceMode,
+        [ValidateSet("single", "externalSession")]
+        [string]$WindowHandling = "single",
         [Parameter(Mandatory)]
         $Layout
     )
 
     $canonicalMode = Resolve-DevWSInstanceModeValue -Mode $InstanceMode
 
-    return [pscustomobject][ordered]@{
+    $definition = [pscustomobject][ordered]@{
         id           = $Id
         type         = "app"
         enabled      = $true
@@ -569,6 +571,12 @@ function New-DevWSAppDefinition {
             h = [int]$Layout.h
         }
     }
+
+    if ($WindowHandling -ceq "externalSession") {
+        $definition | Add-Member -NotePropertyName "windowHandling" -NotePropertyValue "externalSession" -Force
+    }
+
+    return $definition
 }
 
 function Add-DevWSApp {
@@ -591,6 +599,8 @@ function Add-DevWSApp {
         [Parameter(Mandatory)]
         [AllowEmptyString()]
         [string]$InstanceMode,
+        [ValidateSet("single", "externalSession")]
+        [string]$WindowHandling = "single",
         $Set
     )
 
@@ -619,6 +629,7 @@ function Add-DevWSApp {
         -MatchKind $matchKind `
         -MatchValue $MatchValue `
         -InstanceMode $canonicalMode `
+        -WindowHandling $WindowHandling `
         -Layout $layout
 
     $target.windows = @($target.windows) + $item

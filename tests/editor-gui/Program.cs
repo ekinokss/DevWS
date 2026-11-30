@@ -46,6 +46,9 @@ internal static class Program
                 ("external session item disables all editor geometry paths", ExternalSessionGeometryPaths),
                 ("canvas excludes external-session items from hit-testing", CanvasExternalSession),
                 ("external session accessibility text is explicit", ExternalSessionAccessibility),
+                ("capture preview parses applications, groups and terminals", CapturePreviewModel),
+                ("capture arguments preserve quoted values", CaptureArguments),
+                ("capture preview excludes owner-conflicted applications by default", CaptureOwnerConflict),
                 ("view model rejects revision mismatch", ViewModelRevisionMismatch),
                 ("view model recovers from malformed config", ViewModelMalformedConfigRecovery),
                 ("view model displays ambiguous and unreachable placement", ViewModelPlacementStates),
@@ -121,6 +124,104 @@ internal static class Program
 
         Console.WriteLine($"editor-gui tests: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
+    }
+
+    private static Task CapturePreviewModel()
+    {
+        const string json = """
+        {
+          "baseSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "topologyFingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "topologyAvailable": true,
+          "defaultSet": "main",
+          "suggestedSetId": "captured-desktop",
+          "sets": [{ "id": "main", "isDefault": true }, { "id": "secondary", "isDefault": false }],
+          "applications": [{
+            "candidateId": "app:firefox",
+            "processName": "firefox.exe",
+            "processPath": "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+            "displayName": "firefox",
+            "windows": [
+              { "hwnd": "hwnd:1", "pid": 10, "title": "One", "className": "MozillaWindowClass",
+                "rect": { "x": 10, "y": 20, "w": 800, "h": 600 },
+                "monitorIndex": 0, "monitorLabel": "Left", "placement": "contained", "ownerKey": "", "ownerError": "" },
+              { "hwnd": "hwnd:2", "pid": 10, "title": "Two", "className": "MozillaWindowClass",
+                "rect": { "x": 820, "y": 20, "w": 800, "h": 600 },
+                "monitorIndex": 0, "monitorLabel": "Left", "placement": "contained", "ownerKey": "", "ownerError": "" }
+            ],
+            "existing": [{ "setId": "main", "itemId": "firefox", "windowHandling": "dedicated", "instanceMode": "dedicated" }]
+          }],
+          "terminals": [{
+            "hwnd": "hwnd:3", "title": "Admin", "pid": 11, "managed": false,
+            "rect": { "x": 0, "y": 0, "w": 500, "h": 400 },
+            "monitorLabel": "Left", "placement": "contained", "tabCount": 1,
+            "tabNames": ["Admin"], "readOk": true, "managedSetId": null, "managedTerminalId": null,
+            "managedWindowId": null, "cwdStatus": "unavailable", "cwdReason": "unmanaged",
+            "defaultPath": "", "command": "", "args": null
+          }]
+        }
+        """;
+
+        using var document = JsonDocument.Parse(json);
+        var preview = CapturePreviewData.Parse(document.RootElement);
+        Equal("main", preview.DefaultSet, "default set");
+        Equal(2, preview.Sets.Count, "set count");
+        Equal(1, preview.Applications.Count, "application count");
+        var application = preview.Applications[0];
+        Equal("firefox.exe", application.ProcessName, "process name");
+        Equal(2, application.Windows.Count, "window count");
+        True(application.Include, "unowned app included by default");
+        True(application.ExternalSession, "multi-window app grouped as external session");
+        Equal("main/firefox", application.ExistingText, "existing app display");
+        True(application.PlacementText.Contains("Left", StringComparison.Ordinal), "monitor display");
+        Equal(1, preview.Terminals.Count, "terminal count");
+        var terminal = preview.Terminals[0];
+        True(!terminal.Managed, "terminal marked unmanaged");
+        True(!terminal.Include, "unmanaged terminal excluded by default");
+        True(terminal.StateText.Contains("Unmanaged", StringComparison.Ordinal), "unmanaged state text");
+        return Task.CompletedTask;
+    }
+
+    private static Task CaptureArguments()
+    {
+        var arguments = CapturePreviewData.SplitArguments("\"C:\\Program Files\\Tool\\tool.exe\" --flag value");
+        Equal(3, arguments.Count, "argument count");
+        Equal("C:\\Program Files\\Tool\\tool.exe", arguments[0], "quoted path");
+        Equal("--flag", arguments[1], "flag");
+        Equal("value", arguments[2], "value");
+        Equal(0, CapturePreviewData.SplitArguments("").Count, "empty arguments");
+        return Task.CompletedTask;
+    }
+
+    private static Task CaptureOwnerConflict()
+    {
+        const string json = """
+        {
+          "baseSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "topologyFingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "topologyAvailable": true,
+          "defaultSet": "main",
+          "suggestedSetId": "captured-desktop",
+          "sets": [{ "id": "main", "isDefault": true }],
+          "applications": [{
+            "candidateId": "app:test",
+            "processName": "test.exe",
+            "processPath": "C:\\test.exe",
+            "displayName": "test",
+            "windows": [{ "hwnd": "hwnd:1", "pid": 10, "title": "Test",
+              "rect": { "x": 0, "y": 0, "w": 500, "h": 400 },
+              "monitorLabel": "Left", "placement": "contained", "ownerKey": "main/other", "ownerError": "" }],
+            "existing": []
+          }],
+          "terminals": []
+        }
+        """;
+
+        using var document = JsonDocument.Parse(json);
+        var preview = CapturePreviewData.Parse(document.RootElement);
+        Equal(1, preview.Applications.Count, "application count");
+        True(!preview.Applications[0].Include, "owner-conflicted app excluded by default");
+        return Task.CompletedTask;
     }
 
     private static async Task FakeHandshake()

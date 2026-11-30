@@ -75,6 +75,7 @@ function Get-DevWSRequiredLibraryNames {
         "devws-coordinator.ps1",
         "devws-cwd-paths.ps1",
         "devws-cwd.ps1",
+        "devws-desktop-capture.ps1",
         "devws-display.ps1",
         "devws-health.ps1",
         "devws-help.ps1",

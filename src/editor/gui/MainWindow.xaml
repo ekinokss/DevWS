@@ -164,6 +164,10 @@
             </StackPanel>
 
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button Content="Capture Current _Desktop" Click="CaptureDesktopButton_Click"
+                        IsEnabled="{Binding CanCaptureCurrentDesktop}"
+                        ToolTip="Discover visible windows and create a workspace from the current desktop."
+                        AutomationProperties.Name="Capture current desktop" />
                 <Button Content="_Save" Click="SaveButton_Click" IsEnabled="{Binding CanSave}"
                         ToolTip="{Binding SaveAvailabilityText}"
                         AutomationProperties.Name="Save previewed configuration" />

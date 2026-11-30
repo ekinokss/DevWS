@@ -211,6 +211,7 @@ $WsScript          = Join-Path $RepoRoot "src\ws.ps1"
 . (Join-Path $LibDir "devws-uia.ps1")
 . (Join-Path $LibDir "devws-app.ps1")
 . (Join-Path $LibDir "devws-capture.ps1")
+. (Join-Path $LibDir "devws-desktop-capture.ps1")
 . (Join-Path $LibDir "devws-display.ps1")
 . (Join-Path $LibDir "devws-mutation.ps1")
 . (Join-Path $LibDir "devws-launch.ps1")
@@ -8037,6 +8038,128 @@ public sealed class DevWSPhase61BFakeTabCollection
         } "studio"
     }
 
+    Test-Case "desktop capture discovery filters shell windows and maps monitors" {
+        Assert-True (Test-DevWSDesktopCaptureShellWindow -ProcessName "explorer.exe" -ClassName "CabinetWClass") "explorer filtered"
+        Assert-True (Test-DevWSDesktopCaptureShellWindow -ProcessName "DevWS.Editor.exe" -ClassName "HwndWrapper") "editor filtered"
+        Assert-True (Test-DevWSDesktopCaptureShellWindow -ProcessName "ApplicationFrameHost.exe" -ClassName "ApplicationFrameWindow") "UWP host filtered"
+        Assert-True (-not (Test-DevWSDesktopCaptureShellWindow -ProcessName "firefox.exe" -ClassName "MozillaWindowClass")) "Firefox retained"
+
+        $topology = [pscustomobject]@{
+            Available  = $true
+            Fingerprint = "test-topology"
+            Monitors   = @(
+                [pscustomobject]@{ FriendlyName = "Left"; GdiDeviceName = "\\\\.\\DISPLAY1"; IdentityToken = "edid:left"; MonitorRect = [pscustomobject]@{ x = 0; y = 0; w = 1920; h = 1080 } },
+                [pscustomobject]@{ FriendlyName = "Right"; GdiDeviceName = "\\\\.\\DISPLAY2"; IdentityToken = "edid:right"; MonitorRect = [pscustomobject]@{ x = 1920; y = 0; w = 1920; h = 1080 } }
+            )
+        }
+        $left = Get-DevWSDesktopCaptureMonitorPlacement -Rect ([pscustomobject]@{ x = 100; y = 100; w = 500; h = 400 }) -Topology $topology
+        Assert-Equal 0 $left.Index "left monitor index"
+        Assert-Equal "contained" $left.Placement "left placement"
+        $straddle = Get-DevWSDesktopCaptureMonitorPlacement -Rect ([pscustomobject]@{ x = 1800; y = 0; w = 400; h = 400 }) -Topology $topology
+        Assert-Equal "straddling" $straddle.Placement "straddling detected"
+        Assert-Equal 1 $straddle.Index "dominant monitor selected"
+        $offscreen = Get-DevWSDesktopCaptureMonitorPlacement -Rect ([pscustomobject]@{ x = 5000; y = 0; w = 200; h = 200 }) -Topology $topology
+        Assert-Equal "offscreen" $offscreen.Placement "offscreen detected"
+
+        $union = Get-DevWSDesktopCaptureUnionRect -Rects @(
+            [pscustomobject]@{ x = 10; y = 20; w = 100; h = 100 },
+            [pscustomobject]@{ x = 200; y = 50; w = 50; h = 50 }
+        )
+        Assert-Equal 10 $union.x "union x"
+        Assert-Equal 20 $union.y "union y"
+        Assert-Equal 240 $union.w "union width"
+        Assert-Equal 100 $union.h "union height"
+    }
+
+    Test-Case "desktop capture saves an external group and a managed terminal without changing other sets" {
+        $dir = Join-Path $TestRoot "desktop-capture-save"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        Copy-Item -LiteralPath $WorkspaceFixturePath -Destination $target
+
+        $location = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target
+        $config = Get-DevWSConfig -Location $location
+        $context = [pscustomobject]@{ Location = $location; Config = $config }
+        $baseSha = Get-DevWSFileSha256 -Path $target
+        $before = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+        $topology = [pscustomobject]@{
+            Available   = $true
+            Fingerprint = "test-topology"
+            Monitors    = @(
+                [pscustomobject]@{ FriendlyName = "Test"; GdiDeviceName = "DISPLAY1"; IdentityToken = "edid:test"; MonitorRect = [pscustomobject]@{ x = 0; y = 0; w = 1920; h = 1080 } }
+            )
+        }
+        $appWindow1 = [pscustomobject]@{ hwnd = "hwnd:1001"; rect = [pscustomobject]@{ x = 10; y = 20; w = 800; h = 600 }; ownerKey = ""; ownerError = "" }
+        $appWindow2 = [pscustomobject]@{ hwnd = "hwnd:1002"; rect = [pscustomobject]@{ x = 820; y = 20; w = 800; h = 600 }; ownerKey = ""; ownerError = "" }
+        $terminalWindow = [pscustomobject]@{ hwnd = "hwnd:2001"; rect = [pscustomobject]@{ x = 100; y = 200; w = 500; h = 400 }; title = "Admin"; managed = $false }
+        $preview = [pscustomobject]@{
+            applications = @([pscustomobject]@{ candidateId = "app:firefox"; processName = "firefox.exe"; processPath = "C:\Program Files\Mozilla Firefox\firefox.exe"; displayName = "firefox"; windows = @($appWindow1, $appWindow2); existing = @() })
+            terminals    = @($terminalWindow)
+        }
+        $payload = [pscustomobject]@{
+            baseSha256          = $baseSha
+            topologyFingerprint = "test-topology"
+            setId               = $null
+            newSetId            = "capture-round"
+            makeDefault         = $false
+            applications        = @([pscustomobject]@{ hwnds = @("hwnd:1001", "hwnd:1002"); externalSession = $true })
+            terminals           = @([pscustomobject]@{ hwnd = "hwnd:2001"; path = $TestRoot; command = "pwsh"; args = @("-NoLogo") })
+        }
+
+        $result = Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        Assert-Equal "capture-round" $result.setId "new set id"
+        Assert-True (-not [string]::IsNullOrWhiteSpace([string]$result.newSha256)) "new revision returned"
+        $after = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+        $newSet = @($after.sets | Where-Object { $_.id -eq "capture-round" })[0]
+        Assert-True ($null -ne $newSet) "new set persisted"
+        $group = @($newSet.windows | Where-Object { $_.type -eq "app" })[0]
+        Assert-Equal "externalSession" ([string]$group.windowHandling) "group window handling"
+        Assert-Equal "shared" ([string]$group.instanceMode) "group shared mode"
+        $profileCount = if (Test-DevWSProperty -Object $newSet -Name "layoutProfiles") {
+            @($newSet.layoutProfiles).Count
+        }
+        else {
+            0
+        }
+        Assert-Equal 0 $profileCount "group has no profile geometry"
+        $terminal = @($newSet.windows | Where-Object { $_.type -eq "terminal" })[0]
+        Assert-Equal $TestRoot ([string]$terminal.path) "terminal path persisted"
+        Assert-Equal "pwsh" ([string]$terminal.tabs[0].command) "terminal command persisted"
+        Assert-Equal "-NoLogo" (@($terminal.tabs[0].args) -join ",") "terminal args persisted"
+        Assert-Equal 100 ($terminal.layout.x) "terminal x persisted"
+        Assert-Equal 200 ($terminal.layout.y) "terminal y persisted"
+
+        $beforeOther = @($before.sets | Where-Object { $_.id -ne "capture-round" }) | ConvertTo-Json -Depth 20 -Compress
+        $afterOther = @($after.sets | Where-Object { $_.id -ne "capture-round" }) | ConvertTo-Json -Depth 20 -Compress
+        Assert-Equal $beforeOther $afterOther "other sets preserved"
+        Assert-Equal ($before.defaultSet) ($after.defaultSet) "default set unchanged"
+    }
+
+    Test-Case "desktop capture rejects a stale base revision and does not write" {
+        $dir = Join-Path $TestRoot "desktop-capture-stale"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        Copy-Item -LiteralPath $WorkspaceFixturePath -Destination $target
+        $location = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target
+        $config = Get-DevWSConfig -Location $location
+        $context = [pscustomobject]@{ Location = $location; Config = $config }
+        $before = Get-DevWSFileSha256 -Path $target
+        $payload = [pscustomobject]@{
+            baseSha256          = ("0" * 64)
+            topologyFingerprint = "test-topology"
+            setId               = "main"
+            newSetId            = $null
+            makeDefault         = $false
+            applications        = @()
+            terminals           = @()
+        }
+        Assert-Throws {
+            Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -TopologyOverride ([pscustomobject]@{ Available = $true; Fingerprint = "test-topology"; Monitors = @() })
+        } "configuration changed"
+        Assert-Equal $before (Get-DevWSFileSha256 -Path $target) "stale capture leaves canonical bytes unchanged"
+        Assert-True (-not (Test-Path -LiteralPath "$target.tmp")) "stale capture leaves no temporary file"
+    }
+
     Write-Host ""
     Start-TestGroup -Name 'config-persistence' -Title 'Config persistence'
 
@@ -9760,7 +9883,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
         # semantic to Get-DevWSAppInstanceMode); no other library interprets
         # instanceMode.
         foreach ($file in @(Get-ChildItem -Path (Join-Path $RepoRoot "src") -Recurse -Filter *.ps1)) {
-            if ($file.Name -in @("devws-config.ps1", "devws-mutation.ps1", "devws-app-window.ps1", "devws-install.ps1", "ws.ps1", "devws-status.ps1")) {
+            if ($file.Name -in @("devws-config.ps1", "devws-mutation.ps1", "devws-app-window.ps1", "devws-install.ps1", "ws.ps1", "devws-status.ps1", "devws-desktop-capture.ps1")) {
                 continue
             }
 
@@ -10507,7 +10630,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
         Assert-Equal 0 $help.ExitCode "ws help all exit code"
 
         $known = @(
-            "launch", "focus", "list", "show", "status", "save", "save-layout", "show-layout",
+            "launch", "focus", "list", "show", "status", "save", "save-layout", "show-layout", "capture-desktop",
             "enable", "disable", "remove",
             "add-terminal", "clone-terminal", "set-path", "set-command",
             "add-app", "clone-app", "set-launch", "set-match", "set-app-args", "set-instance-mode",
@@ -15275,7 +15398,7 @@ public static class DevWSAppCandidateTestWindow
         Assert-Equal 0 $help.ExitCode "help all exit"
 
         $known = @(
-            "launch", "focus", "list", "show", "status", "save", "save-layout", "show-layout",
+            "launch", "focus", "list", "show", "status", "save", "save-layout", "show-layout", "capture-desktop",
             "enable", "disable", "remove",
             "add-terminal", "clone-terminal", "set-path", "set-command",
             "add-app", "clone-app", "set-launch", "set-match", "set-app-args", "set-instance-mode",
@@ -21331,7 +21454,7 @@ $mutex.Dispose()
         $leafName = "devws-cwd-paths.ps1"
 
         $required = @(Get-DevWSRequiredLibraryNames)
-        Assert-Equal 35 $required.Count "the normal required set carries 35 libraries"
+        Assert-Equal 36 $required.Count "the normal required set carries 36 libraries"
         Assert-True ($required -contains $leafName) "the normal required set carries the leaf"
 
         $privilegedNames = @(Get-DevWSPrivilegedLibraryNames)
@@ -24717,7 +24840,7 @@ Invoke-DevWSWithLifecycleLock -MutexName $MutexName -TimeoutSeconds $TimeoutSeco
         Assert-Equal $false (Test-DevWSWindowHwnd -Hwnd 0) "hot path usable after repeated initialization"
 
         $manifest = @(Get-DevWSInstallManifest -RepoRoot $RepoRoot)
-        Assert-Equal 40 $manifest.Count "normal install manifest includes the protected-cwd path leaf"
+        Assert-Equal 41 $manifest.Count "normal install manifest includes the protected-cwd path leaf"
         Assert-Equal 27 @(Get-DevWSPrivilegedInstallManifest -RepoRoot $RepoRoot).Count "privileged manifest carried alongside"
         Assert-Contains (Get-SourceOf "src\workers\elevated.ps1") "Get-DevWSTerminalLaunchPlan" "canonical terminal launch policy wired"
     }
@@ -25573,7 +25696,7 @@ Write-Output "REPLACEMENT-LOADED"
         $manifest = @(Get-DevWSInstallManifest -RepoRoot $RepoRoot)
         $targets = @($manifest | ForEach-Object { $_.Target })
 
-        Assert-Equal 40 $manifest.Count "normal source-managed manifest carries 40 files"
+        Assert-Equal 41 $manifest.Count "normal source-managed manifest carries 41 files"
         $privilegedManifest = @(Get-DevWSPrivilegedInstallManifest -RepoRoot $RepoRoot)
         Assert-Equal 27 $privilegedManifest.Count "privileged source-managed manifest carries 27 files"
         Assert-True ($targets -contains "app\lib\devws-native.ps1") "shared native loader is a source manifest entry"
@@ -27233,8 +27356,8 @@ exit 0
         $required = @(Get-DevWSRequiredLibraryNames)
         $srcLibs  = @(Get-ChildItem -Path (Join-Path $RepoRoot "src\lib") -Filter "*.ps1" -File)
 
-        Assert-Equal 35 $required.Count "required library count is 35 with the relative-layout library"
-        Assert-Equal 35 $srcLibs.Count "src lib count is 35 with the relative-layout library"
+        Assert-Equal 36 $required.Count "required library count is 36 with the desktop-capture library"
+        Assert-Equal 36 $srcLibs.Count "src lib count is 36 with the desktop-capture library"
         Assert-True ($required -contains "devws-cwd.ps1") "cwd library is in the required set"
         Assert-True ($required -contains "devws-terminal-launch.ps1") "canonical terminal launch library is in the required set"
         Assert-True ($required -contains "devws-broker-protocol.ps1") "broker protocol library is in the required set"
@@ -34991,8 +35114,8 @@ Start-Sleep -Seconds 6
         $privilegedManifest = @(Get-DevWSPrivilegedInstallManifest -RepoRoot $RepoRoot)
         $privilegedTargets  = @($privilegedManifest | ForEach-Object { $_.Target })
 
-        Assert-Equal 40 $manifest.Count "normal manifest carries 40 files"
-        Assert-Equal 35 @($targets | Where-Object { $_ -like "app\lib\*.ps1" }).Count "35 runtime libraries"
+        Assert-Equal 41 $manifest.Count "normal manifest carries 41 files"
+        Assert-Equal 36 @($targets | Where-Object { $_ -like "app\lib\*.ps1" }).Count "36 runtime libraries"
         Assert-Equal 1  @($targets | Where-Object { $_ -like "helpers\*" }).Count "1 user-owned helper"
         Assert-Equal 0  @($targets | Where-Object { $_ -like "workers\*.ps1" }).Count "0 user-owned workers after the privileged split"
         Assert-Equal 27 $privilegedManifest.Count "privileged manifest carries 27 files"
@@ -35924,7 +36047,7 @@ Start-Sleep -Seconds 6
 
     Test-Case "status help surface documents the observational command" {
         $commands = @(Get-DevWSHelpCommandInfo)
-        Assert-Equal 41 $commands.Count "command catalog grows to 41"
+        Assert-Equal 42 $commands.Count "command catalog grows to 42"
         Assert-Equal 5 @(Get-DevWSHelpTopicInfo).Count "topic count stays five"
 
         $entry = @($commands | Where-Object { $_.Name -eq "status" })[0]
@@ -36568,7 +36691,7 @@ Start-Sleep -Seconds 6
 
     Test-Case "monitors help surface documents the observational command" {
         $commands = @(Get-DevWSHelpCommandInfo)
-        Assert-Equal 41 $commands.Count "command catalog grows to 41"
+        Assert-Equal 42 $commands.Count "command catalog grows to 42"
         Assert-Equal 5 @(Get-DevWSHelpTopicInfo).Count "topic count stays five"
 
         $entry = @($commands | Where-Object { $_.Name -eq "monitors" })[0]
@@ -37801,7 +37924,7 @@ Start-Sleep -Seconds 6
 
     Test-Case "help surface documents the profile policy and lifecycle usage" {
         $commands = @(Get-DevWSHelpCommandInfo)
-        Assert-Equal 41 $commands.Count "command catalog grows to 41"
+        Assert-Equal 42 $commands.Count "command catalog grows to 42"
         Assert-Equal 5 @(Get-DevWSHelpTopicInfo).Count "topic count stays five"
 
         $entry = @($commands | Where-Object { $_.Name -eq "layout-profile" })[0]
