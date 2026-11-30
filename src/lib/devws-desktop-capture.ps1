@@ -118,10 +118,7 @@ function Get-DevWSDesktopCaptureMonitorPlacement {
     $monitor = $best.Monitor
     $label = [string](Get-DevWSProperty -Object $monitor -Name "FriendlyName")
     if ([string]::IsNullOrWhiteSpace($label)) {
-        $label = [string](Get-DevWSProperty -Object $monitor -Name "GdiDeviceName")
-    }
-    if ([string]::IsNullOrWhiteSpace($label)) {
-        $label = "monitor $($best.Index + 1)"
+        $label = "Display $($best.Index + 1)"
     }
 
     return [pscustomobject][ordered]@{
@@ -297,6 +294,7 @@ function Get-DevWSDesktopCapturePreview {
                 pid              = [uint32]$window.pid
                 title            = $title
                 processName      = $processName
+                processPath      = [string]$window.processPath
                 className        = $className
                 rect             = $rect
                 monitorIndex     = [int]$placement.Index
@@ -384,8 +382,29 @@ function Get-DevWSDesktopCapturePreview {
         [pscustomobject][ordered]@{
             id = [string]$_.id
             isDefault = ([string]$_.id -ieq [string]$config.defaultSet)
+            itemCount = @($_.windows).Count
         }
     })
+
+    $monitorModels = [System.Collections.Generic.List[object]]::new()
+    $virtualScreenRect = $null
+
+    if ($null -ne $topology -and [bool]$topology.Available) {
+        $virtualScreenRect = Get-DevWSProperty -Object $topology -Name "VirtualScreenRect"
+
+        foreach ($monitor in @($topology.Monitors)) {
+            $monitorModels.Add([pscustomobject][ordered]@{
+                identity         = [string](Get-DevWSProperty -Object $monitor -Name "IdentityToken")
+                instance         = [string](Get-DevWSProperty -Object $monitor -Name "DevicePath")
+                friendlyName     = [string](Get-DevWSProperty -Object $monitor -Name "FriendlyName")
+                primary          = [bool](Get-DevWSProperty -Object $monitor -Name "Primary")
+                monitorRect      = Get-DevWSProperty -Object $monitor -Name "MonitorRect"
+                workRect         = Get-DevWSProperty -Object $monitor -Name "WorkRect"
+                scalePercent     = [int](Get-DevWSProperty -Object $monitor -Name "ScalePercent")
+                outputTechnology = [string](Get-DevWSProperty -Object $monitor -Name "OutputTechnology")
+            }) | Out-Null
+        }
+    }
 
     $suggestedSetId = "captured-desktop"
     $suffix = 2
@@ -401,6 +420,8 @@ function Get-DevWSDesktopCapturePreview {
         defaultSet            = [string]$config.defaultSet
         suggestedSetId        = $suggestedSetId
         sets                  = @($setModels)
+        monitors              = @($monitorModels.ToArray())
+        virtualScreenRect     = $virtualScreenRect
         applications          = @($applications.Values | Sort-Object displayName)
         terminals             = @($terminals.ToArray() | Sort-Object title)
     }
@@ -637,9 +658,24 @@ function Invoke-DevWSDesktopCaptureSave {
         $processName = [string]$appGroup.processName
         $processPath = [string]$appGroup.processPath
 
-        $external = [bool](Get-DevWSProperty -Object $selection -Name "externalSession")
+        $requestedHandling = [string](Get-DevWSProperty -Object $selection -Name "windowHandling")
+        if (-not [string]::IsNullOrWhiteSpace($requestedHandling) -and
+            $requestedHandling -cne "single" -and $requestedHandling -cne "externalSession") {
+            throw "The selected application has an unsupported window handling '$requestedHandling'."
+        }
+
+        $external = if ($requestedHandling -ceq "externalSession") {
+            $true
+        }
+        elseif ($requestedHandling -ceq "single") {
+            $false
+        }
+        else {
+            [bool](Get-DevWSProperty -Object $selection -Name "externalSession")
+        }
+
         if ($selected.Count -gt 1 -and -not $external) {
-            throw "Application '$processName' has $($selected.Count) selected windows. Enable external-session grouping or select one window."
+            throw "Application '$processName' has $($selected.Count) selected windows. Choose application-managed window handling or select one window."
         }
 
         $rects = @($selected | ForEach-Object { $_.rect })

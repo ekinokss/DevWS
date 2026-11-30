@@ -197,7 +197,10 @@ public partial class MainWindow : Window
                 PwshLocator.Resolve(),
                 WorkspaceScriptLocator.Resolve(),
                 _viewModel.ConfigEffectivePath);
-            var dialog = new CaptureCurrentDesktopWindow(runner)
+            var dialog = new CaptureCurrentDesktopWindow(
+                runner,
+                _viewModel.IsDevelopmentConfig,
+                _viewModel.ConfigEffectivePath)
             {
                 Owner = this
             };

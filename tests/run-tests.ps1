@@ -8230,6 +8230,97 @@ public sealed class DevWSPhase61BFakeTabCollection
         Assert-Equal $beforeProfiles $afterProfiles "external group profile geometry preserved"
     }
 
+    Test-Case "desktop capture honors explicit application-managed handling for one window" {
+        $dir = Join-Path $TestRoot "desktop-capture-single-managed"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        Copy-Item -LiteralPath $WorkspaceFixturePath -Destination $target
+        $location = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target
+        $config = Get-DevWSConfig -Location $location
+        $context = [pscustomobject]@{ Location = $location; Config = $config }
+        $baseSha = Get-DevWSFileSha256 -Path $target
+        $topology = [pscustomobject]@{ Available = $true; Fingerprint = "test-topology"; Monitors = @() }
+        $preview = [pscustomobject]@{
+            applications = @([pscustomobject]@{
+                candidateId = "app:managed-one"
+                processName = "managed-one.exe"
+                processPath = "C:\Tools\managed-one.exe"
+                displayName = "managed-one"
+                windows     = @([pscustomobject]@{ hwnd = "hwnd:5001"; pid = 8001; rect = [pscustomobject]@{ x = 10; y = 20; w = 500; h = 400 }; ownerKey = ""; ownerError = "" })
+                existing    = @()
+            })
+            terminals    = @()
+        }
+        $payload = [pscustomobject]@{
+            baseSha256          = $baseSha
+            topologyFingerprint = "test-topology"
+            setId               = $null
+            newSetId            = "explicit-managed"
+            makeDefault         = $false
+            applications        = @([pscustomobject]@{
+                candidateId     = "app:managed-one"
+                windows         = @([pscustomobject]@{ hwnd = "hwnd:5001"; pid = 8001 })
+                windowHandling  = "externalSession"
+                externalSession = $false
+            })
+            terminals           = @()
+        }
+
+        $null = Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        $after = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+        $set = @($after.sets | Where-Object { $_.id -eq "explicit-managed" })[0]
+        $app = @($set.windows | Where-Object { $_.type -eq "app" })[0]
+        Assert-Equal "externalSession" ([string]$app.windowHandling) "explicit application-managed handling persisted"
+        Assert-Equal "shared" ([string]$app.instanceMode) "single-window external group remains shared"
+    }
+
+    Test-Case "desktop capture refuses independent placement for multiple windows" {
+        $dir = Join-Path $TestRoot "desktop-capture-multi-single"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        Copy-Item -LiteralPath $WorkspaceFixturePath -Destination $target
+        $location = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target
+        $config = Get-DevWSConfig -Location $location
+        $context = [pscustomobject]@{ Location = $location; Config = $config }
+        $before = Get-DevWSFileSha256 -Path $target
+        $topology = [pscustomobject]@{ Available = $true; Fingerprint = "test-topology"; Monitors = @() }
+        $preview = [pscustomobject]@{
+            applications = @([pscustomobject]@{
+                candidateId = "app:two-windows"
+                processName = "two-windows.exe"
+                processPath = "C:\Tools\two-windows.exe"
+                displayName = "two-windows"
+                windows     = @(
+                    [pscustomobject]@{ hwnd = "hwnd:6001"; pid = 8101; rect = [pscustomobject]@{ x = 0; y = 0; w = 500; h = 400 }; ownerKey = ""; ownerError = "" },
+                    [pscustomobject]@{ hwnd = "hwnd:6002"; pid = 8101; rect = [pscustomobject]@{ x = 520; y = 0; w = 500; h = 400 }; ownerKey = ""; ownerError = "" }
+                )
+                existing    = @()
+            })
+            terminals    = @()
+        }
+        $payload = [pscustomobject]@{
+            baseSha256          = $before
+            topologyFingerprint = "test-topology"
+            setId               = $null
+            newSetId            = "multi-single"
+            makeDefault         = $false
+            applications        = @([pscustomobject]@{
+                candidateId    = "app:two-windows"
+                windows        = @(
+                    [pscustomobject]@{ hwnd = "hwnd:6001"; pid = 8101 },
+                    [pscustomobject]@{ hwnd = "hwnd:6002"; pid = 8101 }
+                )
+                windowHandling = "single"
+            })
+            terminals           = @()
+        }
+
+        Assert-Throws {
+            Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        } "application-managed" "independent multi-window placement is refused"
+        Assert-Equal $before (Get-DevWSFileSha256 -Path $target) "refused multi-window placement leaves config unchanged"
+    }
+
     Test-Case "desktop capture requires topology and reviewed window identity" {
         $dir = Join-Path $TestRoot "desktop-capture-identity"
         New-Item -ItemType Directory -Path $dir -Force | Out-Null

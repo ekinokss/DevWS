@@ -60,6 +60,7 @@ public sealed class WorkspaceCanvas : FrameworkElement
     private bool _panning;
     private Point _lastPanPoint;
 
+    private bool _capturePreview;
     private DragMode _dragMode;
     private ResizeHandle _resizeHandle;
     private int _dragItemIndex = -1;
@@ -82,6 +83,34 @@ public sealed class WorkspaceCanvas : FrameworkElement
     public CanvasTransform Transform { get; } = new();
     public int SelectedItemIndex { get; private set; } = -1;
     public int SelectedMonitorIndex { get; private set; } = -1;
+
+    public bool IsCapturePreview
+    {
+        get => _capturePreview;
+        set
+        {
+            if (_capturePreview == value)
+            {
+                return;
+            }
+
+            _capturePreview = value;
+            CancelInteractiveEdit();
+            AutomationProperties.SetName(
+                this,
+                value ? "Captured desktop preview" : "Workspace monitor canvas");
+            AutomationProperties.SetHelpText(
+                this,
+                value
+                    ? "Captured desktop preview. Click a window to select its application or terminal."
+                    : "Shows monitor bounds, work areas, saved item rectangles, and local draft rectangles in DevWS virtual-screen coordinates.");
+            InvalidateVisual();
+        }
+    }
+
+    public string? SelectedItemId =>
+        SelectedItemIndex >= 0 && SelectedItemIndex < _items.Count ? _items[SelectedItemIndex].ItemId : null;
+
     public RectInfo? InteractiveDraftRect => _interactiveRect;
     public double LastRenderMs { get; private set; }
     public long RenderCount { get; private set; }
@@ -219,6 +248,26 @@ public sealed class WorkspaceCanvas : FrameworkElement
         InvalidateVisual();
     }
 
+    public void SelectItemById(string? itemId)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            SelectItem(-1);
+            return;
+        }
+
+        for (var index = 0; index < _items.Count; index++)
+        {
+            if (string.Equals(_items[index].ItemId, itemId, StringComparison.OrdinalIgnoreCase))
+            {
+                SelectItem(index);
+                return;
+            }
+        }
+
+        SelectItem(-1);
+    }
+
     public RectInfo? GetSelectedDisplayRect()
     {
         if (SelectedItemIndex < 0 || SelectedItemIndex >= _items.Count)
@@ -250,7 +299,7 @@ public sealed class WorkspaceCanvas : FrameworkElement
     {
         base.OnRenderSizeChanged(sizeInfo);
 
-        if (_needsInitialFit && ActualWidth > 1 && ActualHeight > 1)
+        if ((_needsInitialFit || _capturePreview) && ActualWidth > 1 && ActualHeight > 1)
         {
             Fit();
         }
@@ -264,7 +313,12 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
         if (_monitors.Count == 0 && _items.Count == 0)
         {
-            DrawText(drawingContext, "No monitors or configured items reported.", new Point(16, 16), 14, MutedTextBrush);
+            DrawText(
+                drawingContext,
+                _capturePreview ? "No visible windows were discovered." : "No monitors or configured items reported.",
+                new Point(16, 16),
+                14,
+                MutedTextBrush);
             renderWatch.Stop();
             RecordRender(renderWatch);
             return;
@@ -277,45 +331,79 @@ public sealed class WorkspaceCanvas : FrameworkElement
             DrawMonitor(drawingContext, _monitors[index], index);
         }
 
-        for (var index = 0; index < _items.Count; index++)
+        if (_capturePreview)
         {
-            if (index != SelectedItemIndex)
+            for (var index = 0; index < _items.Count; index++)
             {
                 DrawItem(drawingContext, _items[index], index);
             }
+
+            if (SelectedItemIndex >= 0 && SelectedItemIndex < _items.Count &&
+                _items[SelectedItemIndex].Rect is not null)
+            {
+                var selectedRect = WorldRectToScreen(_items[SelectedItemIndex].Rect!.ToRect());
+                drawingContext.DrawRectangle(null, ItemSelectedPen, selectedRect);
+            }
+        }
+        else
+        {
+            for (var index = 0; index < _items.Count; index++)
+            {
+                if (index != SelectedItemIndex)
+                {
+                    DrawItem(drawingContext, _items[index], index);
+                }
+            }
+
+            if (SelectedItemIndex >= 0 && SelectedItemIndex < _items.Count)
+            {
+                DrawItem(drawingContext, _items[SelectedItemIndex], SelectedItemIndex);
+            }
         }
 
-        if (SelectedItemIndex >= 0 && SelectedItemIndex < _items.Count)
+        if (_capturePreview)
         {
-            DrawItem(drawingContext, _items[SelectedItemIndex], SelectedItemIndex);
+            // Windows can cover most of a monitor. Redraw the monitor outline on
+            // top so the physical monitor arrangement remains legible.
+            foreach (var monitor in _monitors)
+            {
+                var monitorRect = WorldRectToScreen(monitor.MonitorRect.ToRect());
+                drawingContext.DrawRectangle(
+                    null,
+                    monitor.Primary ? MonitorPrimaryPen : MonitorBorderPen,
+                    monitorRect);
+            }
         }
-
-        var draftCount = _draftRects.Count;
-        var previewCount = _previewRects.Count;
-        var externalCount = _items.Count(item => item.GeometryControlledByApp);
-        var header = $"{_monitors.Count} monitors  |  {_items.Count} items  |  {Transform.Describe()}" +
-                     (externalCount > 0 ? $"  |  {externalCount} external session" : "") +
-                     (draftCount > 0 ? $"  |  {draftCount} local draft" : "") +
-                     (previewCount > 0 ? $"  |  {previewCount} preview change(s)" : "");
-        DrawText(drawingContext, header, new Point(12, 8), 12, MutedTextBrush);
-
-        if (externalCount > 0)
+        else
         {
+            var draftCount = _draftRects.Count;
+            var previewCount = _previewRects.Count;
+            var externalCount = _items.Count(item => item.GeometryControlledByApp);
+            var header = $"{_monitors.Count} monitors  |  {_items.Count} items  |  {Transform.Describe()}" +
+                         (externalCount > 0 ? $"  |  {externalCount} external session" : "") +
+                         (draftCount > 0 ? $"  |  {draftCount} local draft" : "") +
+                         (previewCount > 0 ? $"  |  {previewCount} preview change(s)" : "");
+            DrawText(drawingContext, header, new Point(12, 8), 12, MutedTextBrush);
+
+            if (externalCount > 0)
+            {
+                DrawText(
+                    drawingContext,
+                    "External session items are not drawn: window positions are controlled by the application.",
+                    new Point(12, 26),
+                    11,
+                    WarningBrush);
+            }
+
             DrawText(
                 drawingContext,
-                "External session items are not drawn: window positions are controlled by the application.",
-                new Point(12, 26),
+                previewCount > 0
+                    ? "solid = saved effective  ·  teal dashed = authoritative preview  ·  amber dashed = local unpreviewed  ·  handles = drag/resize"
+                    : "solid = saved effective  ·  amber dashed = local draft (not backend-validated)  ·  handles = drag/resize",
+                new Point(12, Math.Max(12, RenderSize.Height - 22)),
                 11,
-                WarningBrush);
+                MutedTextBrush);
         }
-        DrawText(
-            drawingContext,
-            previewCount > 0
-                ? "solid = saved effective  ·  teal dashed = authoritative preview  ·  amber dashed = local unpreviewed  ·  handles = drag/resize"
-                : "solid = saved effective  ·  amber dashed = local draft (not backend-validated)  ·  handles = drag/resize",
-            new Point(12, Math.Max(12, RenderSize.Height - 22)),
-            11,
-            MutedTextBrush);
 
         AutomationProperties.SetHelpText(
             this,
@@ -365,14 +453,21 @@ public sealed class WorkspaceCanvas : FrameworkElement
         drawingContext.DrawRectangle(brush, pen, monitorRect);
         drawingContext.DrawRectangle(null, WorkAreaPen, workRect);
 
-        var name = string.IsNullOrWhiteSpace(monitor.FriendlyName) ? monitor.Identity : monitor.FriendlyName;
-        var label = $"{name}  {monitor.MonitorRect.W}x{monitor.MonitorRect.H}" + (monitor.Primary ? "  [primary]" : "");
+        var name = string.IsNullOrWhiteSpace(monitor.FriendlyName)
+            ? (_capturePreview ? $"Display {index + 1}" : monitor.Identity)
+            : monitor.FriendlyName;
+        var label = _capturePreview
+            ? name + (monitor.Primary ? "  ·  primary" : "")
+            : $"{name}  {monitor.MonitorRect.W}x{monitor.MonitorRect.H}" + (monitor.Primary ? "  [primary]" : "");
         DrawText(drawingContext, label, new Point(monitorRect.Left + 8, monitorRect.Top + 6), 12, TextBrush);
 
-        var origin = $"{monitor.MonitorRect.X},{monitor.MonitorRect.Y}  work {monitor.WorkRect.W}x{monitor.WorkRect.H}";
-        DrawText(drawingContext, origin, new Point(monitorRect.Left + 8, monitorRect.Top + 24), 10, MutedTextBrush);
+        if (!_capturePreview)
+        {
+            var origin = $"{monitor.MonitorRect.X},{monitor.MonitorRect.Y}  work {monitor.WorkRect.W}x{monitor.WorkRect.H}";
+            DrawText(drawingContext, origin, new Point(monitorRect.Left + 8, monitorRect.Top + 24), 10, MutedTextBrush);
+        }
 
-        if (selected)
+        if (selected && !_capturePreview)
         {
             DrawText(drawingContext, "selected monitor", new Point(monitorRect.Left + 8, monitorRect.Bottom - 20), 10, TextBrush);
         }
@@ -416,12 +511,21 @@ public sealed class WorkspaceCanvas : FrameworkElement
         }
 
         drawingContext.DrawRectangle(brush, pen, rect);
-        DrawText(drawingContext, item.ItemId, new Point(rect.Left + 5, rect.Top + 4), 11, TextBrush);
 
-        if (rect.Width > 100 && rect.Height > 36)
+        if (_capturePreview)
         {
-            var detail = $"{item.Source}  {item.Rect.W}x{item.Rect.H}";
-            DrawText(drawingContext, detail, new Point(rect.Left + 5, rect.Top + 20), 9, MutedTextBrush);
+            var label = string.IsNullOrWhiteSpace(item.Label) ? item.ItemId : item.Label;
+            DrawCaptureItemLabel(drawingContext, label, rect, item.Enabled);
+        }
+        else
+        {
+            DrawText(drawingContext, item.ItemId, new Point(rect.Left + 5, rect.Top + 4), 11, TextBrush);
+
+            if (rect.Width > 100 && rect.Height > 36)
+            {
+                var detail = $"{item.Source}  {item.Rect.W}x{item.Rect.H}";
+                DrawText(drawingContext, detail, new Point(rect.Left + 5, rect.Top + 20), 9, MutedTextBrush);
+            }
         }
 
         if (selected && draftRect is not null)
@@ -440,10 +544,37 @@ public sealed class WorkspaceCanvas : FrameworkElement
             DrawText(drawingContext, "!", new Point(marker.X - 2.5, marker.Y - 6), 9, BackgroundBrush);
         }
 
-        if (selected)
+        if (selected && !_capturePreview)
         {
             DrawHandles(drawingContext, rect);
         }
+    }
+
+    private void DrawCaptureItemLabel(DrawingContext drawingContext, string text, Rect rect, bool included)
+    {
+        if (!double.IsFinite(rect.Width) || !double.IsFinite(rect.Height) ||
+            rect.Width < 24 || rect.Height < 16)
+        {
+            return;
+        }
+
+        var formatted = new FormattedText(
+            text,
+            CultureInfo.InvariantCulture,
+            FlowDirection.LeftToRight,
+            Typeface,
+            11,
+            included ? TextBrush : MutedTextBrush,
+            GetPixelsPerDip())
+        {
+            MaxTextWidth = Math.Max(1, rect.Width - 10),
+            MaxLineCount = 1,
+            Trimming = TextTrimming.CharacterEllipsis
+        };
+
+        drawingContext.PushClip(new RectangleGeometry(rect));
+        drawingContext.DrawText(formatted, new Point(rect.Left + 5, rect.Top + 4));
+        drawingContext.Pop();
     }
 
     private void DrawHandles(DrawingContext drawingContext, Rect rect)
@@ -499,9 +630,15 @@ public sealed class WorkspaceCanvas : FrameworkElement
         drawingContext.DrawText(GetText(text, size, brush), origin);
     }
 
-    private FormattedText GetText(string text, double size, Brush brush)
+    private double GetPixelsPerDip()
     {
         var dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        return dpi > 0.01 ? dpi : 1.0;
+    }
+
+    private FormattedText GetText(string text, double size, Brush brush)
+    {
+        var dpi = GetPixelsPerDip();
 
         if (Math.Abs(dpi - _cachedPixelsPerDip) > 0.0001)
         {
@@ -561,6 +698,21 @@ public sealed class WorkspaceCanvas : FrameworkElement
         }
 
         var screen = e.GetPosition(this);
+
+        if (_capturePreview)
+        {
+            var captureItem = HitTestItem(screen);
+            SelectItem(captureItem);
+
+            if (captureItem < 0)
+            {
+                SelectMonitor(HitTestMonitor(screen));
+            }
+
+            e.Handled = true;
+            return;
+        }
+
         var selected = GetSelectedDisplayRect();
 
         if (selected is not null && SelectedItemIndex >= 0)
@@ -811,6 +963,12 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
     private void UpdateCursor(Point position)
     {
+        if (_capturePreview)
+        {
+            Cursor = Cursors.Arrow;
+            return;
+        }
+
         var selected = GetSelectedDisplayRect();
 
         if (selected is null || SelectedItemIndex < 0)

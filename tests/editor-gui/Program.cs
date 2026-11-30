@@ -49,6 +49,7 @@ internal static class Program
                 ("capture preview parses applications, groups and terminals", CapturePreviewModel),
                 ("capture arguments preserve quoted values", CaptureArguments),
                 ("capture preview excludes owner-conflicted applications by default", CaptureOwnerConflict),
+                ("capture preserves compatible window-management policy", CaptureManagementPolicy),
                 ("view model rejects revision mismatch", ViewModelRevisionMismatch),
                 ("view model recovers from malformed config", ViewModelMalformedConfigRecovery),
                 ("view model displays ambiguous and unreachable placement", ViewModelPlacementStates),
@@ -135,7 +136,14 @@ internal static class Program
           "topologyAvailable": true,
           "defaultSet": "main",
           "suggestedSetId": "captured-desktop",
-          "sets": [{ "id": "main", "isDefault": true }, { "id": "secondary", "isDefault": false }],
+          "sets": [{ "id": "main", "isDefault": true, "itemCount": 4 }, { "id": "secondary", "isDefault": false, "itemCount": 5 }],
+          "monitors": [{
+            "identity": "edid:left", "instance": "path:left", "friendlyName": "Left", "primary": true,
+            "monitorRect": { "x": 0, "y": 0, "w": 1920, "h": 1080 },
+            "workRect": { "x": 0, "y": 0, "w": 1920, "h": 1040 },
+            "scalePercent": 100, "outputTechnology": "Internal"
+          }],
+          "virtualScreenRect": { "x": 0, "y": 0, "w": 1920, "h": 1080 },
           "applications": [{
             "candidateId": "app:firefox",
             "processName": "firefox.exe",
@@ -149,10 +157,11 @@ internal static class Program
                 "rect": { "x": 820, "y": 20, "w": 800, "h": 600 },
                 "monitorIndex": 0, "monitorLabel": "Left", "placement": "contained", "ownerKey": "", "ownerError": "" }
             ],
-            "existing": [{ "setId": "main", "itemId": "firefox", "windowHandling": "dedicated", "instanceMode": "dedicated" }]
+            "existing": [{ "setId": "main", "itemId": "firefox", "windowHandling": "single", "instanceMode": "shared" }]
           }],
           "terminals": [{
             "hwnd": "hwnd:3", "title": "Admin", "pid": 11, "managed": false,
+            "processName": "WindowsTerminal.exe", "processPath": "C:\\Windows\\System32\\WindowsTerminal.exe",
             "rect": { "x": 0, "y": 0, "w": 500, "h": 400 },
             "monitorLabel": "Left", "placement": "contained", "tabCount": 1,
             "tabNames": ["Admin"], "readOk": true, "managedSetId": null, "managedTerminalId": null,
@@ -166,6 +175,10 @@ internal static class Program
         var preview = CapturePreviewData.Parse(document.RootElement);
         Equal("main", preview.DefaultSet, "default set");
         Equal(2, preview.Sets.Count, "set count");
+        Equal(4, preview.Sets[0].ItemCount, "set item count");
+        Equal(1, preview.Monitors.Count, "monitor count");
+        Equal("edid:left", preview.Monitors[0].Identity, "monitor identity");
+        Equal(1920, preview.VirtualScreenRect?.W, "virtual screen width");
         Equal(1, preview.Applications.Count, "application count");
         var application = preview.Applications[0];
         Equal("firefox.exe", application.ProcessName, "process name");
@@ -173,15 +186,21 @@ internal static class Program
         Equal(2, application.Windows.Count, "window count");
         Equal(10, application.Windows[0].Pid, "window pid");
         True(application.Include, "unowned app included by default");
-        True(application.ExternalSession, "multi-window app grouped as external session");
-        Equal("main/firefox", application.ExistingText, "existing app display");
+        True(application.AppManaged, "multi-window app uses application-managed windows");
+        application.ApplyTargetPolicy(null);
+        True(application.AppManaged, "new workspace keeps application-managed default");
+        True(!application.RestorePositionAvailable, "multi-window restore position is not offered");
+        True(application.AppManagedAvailable, "application-managed option remains available");
+        Equal("Existing in main", application.ExistingText, "existing app display");
         True(application.PlacementText.Contains("Left", StringComparison.Ordinal), "monitor display");
         Equal(1, preview.Terminals.Count, "terminal count");
         var terminal = preview.Terminals[0];
         Equal(11, terminal.Pid, "terminal pid");
+        Equal(500, terminal.Rect?.W, "terminal rect");
         True(!terminal.Managed, "terminal marked unmanaged");
         True(!terminal.Include, "unmanaged terminal excluded by default");
-        True(terminal.StateText.Contains("Unmanaged", StringComparison.Ordinal), "unmanaged state text");
+        Equal("New terminal", terminal.StateText, "unmanaged state text");
+        True(terminal.CreationHint.Contains("A new terminal will be created", StringComparison.Ordinal), "creation hint");
         return Task.CompletedTask;
     }
 
@@ -224,6 +243,78 @@ internal static class Program
         var preview = CapturePreviewData.Parse(document.RootElement);
         Equal(1, preview.Applications.Count, "application count");
         True(!preview.Applications[0].Include, "owner-conflicted app excluded by default");
+        return Task.CompletedTask;
+    }
+
+    private static Task CaptureManagementPolicy()
+    {
+        const string json = """
+        {
+          "baseSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "topologyFingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "topologyAvailable": true,
+          "defaultSet": "main",
+          "suggestedSetId": "captured-desktop",
+          "sets": [{ "id": "main", "isDefault": true, "itemCount": 3 }],
+          "applications": [
+            {
+              "candidateId": "app:external-single", "processName": "external-single.exe",
+              "processPath": "C:\\external-single.exe", "displayName": "external-single",
+              "windows": [{ "hwnd": "hwnd:11", "pid": 101, "title": "One",
+                "rect": { "x": 0, "y": 0, "w": 500, "h": 400 },
+                "monitorLabel": "Left", "placement": "contained", "ownerKey": "", "ownerError": "" }],
+              "existing": [{ "setId": "main", "itemId": "external-single", "windowHandling": "externalSession", "instanceMode": "shared" }]
+            },
+            {
+              "candidateId": "app:position-single", "processName": "position-single.exe",
+              "processPath": "C:\\position-single.exe", "displayName": "position-single",
+              "windows": [{ "hwnd": "hwnd:12", "pid": 102, "title": "Two",
+                "rect": { "x": 10, "y": 0, "w": 500, "h": 400 },
+                "monitorLabel": "Left", "placement": "contained", "ownerKey": "", "ownerError": "" }],
+              "existing": [{ "setId": "main", "itemId": "position-single", "windowHandling": "single", "instanceMode": "shared" }]
+            },
+            {
+              "candidateId": "app:position-multi", "processName": "position-multi.exe",
+              "processPath": "C:\\position-multi.exe", "displayName": "position-multi",
+              "windows": [
+                { "hwnd": "hwnd:13", "pid": 103, "title": "Three",
+                  "rect": { "x": 20, "y": 0, "w": 500, "h": 400 },
+                  "monitorLabel": "Left", "placement": "contained", "ownerKey": "", "ownerError": "" },
+                { "hwnd": "hwnd:14", "pid": 103, "title": "Four",
+                  "rect": { "x": 540, "y": 0, "w": 500, "h": 400 },
+                  "monitorLabel": "Left", "placement": "contained", "ownerKey": "", "ownerError": "" }
+              ],
+              "existing": [{ "setId": "main", "itemId": "position-multi", "windowHandling": "single", "instanceMode": "shared" }]
+            }
+          ],
+          "terminals": []
+        }
+        """;
+
+        using var document = JsonDocument.Parse(json);
+        var preview = CapturePreviewData.Parse(document.RootElement);
+        Equal(3, preview.Applications.Count, "application count");
+
+        var externalSingle = preview.Applications[0];
+        externalSingle.ApplyTargetPolicy("main");
+        True(externalSingle.AppManaged, "existing application-managed policy is retained");
+        Equal("externalSession", externalSingle.WindowHandling, "application-managed payload handling");
+        True(!externalSingle.RestorePositionAvailable, "position option is locked out by existing policy");
+        True(externalSingle.AppManagedAvailable, "application-managed option remains available");
+        True(externalSingle.Include, "compatible existing application stays included");
+
+        var positionSingle = preview.Applications[1];
+        positionSingle.ApplyTargetPolicy("main");
+        True(!positionSingle.AppManaged, "existing position policy is retained");
+        Equal("single", positionSingle.WindowHandling, "position payload handling");
+        True(positionSingle.RestorePositionAvailable, "position option remains available");
+        True(!positionSingle.AppManagedAvailable, "application-managed option is locked by existing policy");
+
+        var positionMulti = preview.Applications[2];
+        positionMulti.ApplyTargetPolicy("main");
+        True(!positionMulti.CanInclude, "existing single-window definition refuses a multi-window group");
+        True(!positionMulti.Include, "incompatible application is excluded");
+        True(!string.IsNullOrWhiteSpace(positionMulti.TargetNote), "incompatible application gets a policy note");
         return Task.CompletedTask;
     }
 

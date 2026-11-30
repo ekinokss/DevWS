@@ -1,25 +1,39 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
+using Microsoft.Win32;
 
 namespace DevWS.Editor;
 
 public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChanged
 {
     private readonly CaptureRunner _runner;
+    private readonly bool _isDevelopmentConfig;
+    private readonly string _configPath;
     private CapturePreviewData? _preview;
     private CaptureSetOption? _selectedTarget;
+    private CaptureApplicationRow? _selectedApplication;
+    private CaptureTerminalRow? _selectedTerminal;
     private string _newSetId = "";
     private bool _makeDefault;
     private string _statusText = "Discovering visible windows...";
     private bool _isBusy;
+    private bool _loading;
+    private bool _syncingSelection;
 
-    public CaptureCurrentDesktopWindow(CaptureRunner runner)
+    public CaptureCurrentDesktopWindow(
+        CaptureRunner runner,
+        bool isDevelopmentConfig = false,
+        string? configPath = null)
     {
         _runner = runner;
+        _isDevelopmentConfig = isDevelopmentConfig;
+        _configPath = configPath ?? "";
         InitializeComponent();
         DataContext = this;
         Loaded += Window_Loaded;
@@ -33,15 +47,77 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
     public string SavedSetId { get; private set; } = "";
 
+    public bool TemporaryConfigVisible => _isDevelopmentConfig;
+    public string TemporaryConfigText => string.IsNullOrWhiteSpace(_configPath)
+        ? "Temporary configuration. Production is not touched."
+        : $"Temporary configuration — saving writes to {_configPath}, not your production workspace.";
+
     public CaptureSetOption? SelectedTarget
     {
         get => _selectedTarget;
         set
         {
-            if (Set(ref _selectedTarget, value))
+            if (!Set(ref _selectedTarget, value))
             {
-                OnPropertyChanged(nameof(CanSave));
-                UpdateNewSetBox();
+                return;
+            }
+
+            OnPropertyChanged(nameof(CanSave));
+            UpdateNewSetBox();
+
+            if (!_loading)
+            {
+                ApplyTargetPolicies();
+            }
+        }
+    }
+
+    public CaptureApplicationRow? SelectedApplication
+    {
+        get => _selectedApplication;
+        set
+        {
+            if (!Set(ref _selectedApplication, value))
+            {
+                return;
+            }
+
+            if (!_syncingSelection && value is not null)
+            {
+                _syncingSelection = true;
+                SelectedTerminal = null;
+                _syncingSelection = false;
+                SelectCanvasWindow(value.FirstWindowId);
+            }
+
+            if (value is not null)
+            {
+                BringRowIntoView(ApplicationsList, value);
+            }
+        }
+    }
+
+    public CaptureTerminalRow? SelectedTerminal
+    {
+        get => _selectedTerminal;
+        set
+        {
+            if (!Set(ref _selectedTerminal, value))
+            {
+                return;
+            }
+
+            if (!_syncingSelection && value is not null)
+            {
+                _syncingSelection = true;
+                SelectedApplication = null;
+                _syncingSelection = false;
+                SelectCanvasWindow(value.Hwnd);
+            }
+
+            if (value is not null)
+            {
+                BringRowIntoView(TerminalsList, value);
             }
         }
     }
@@ -82,16 +158,46 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         }
     }
 
-    public bool CanSave =>
-        !IsBusy &&
-        SelectedTarget is not null &&
-        (SelectedTarget.IsNew ? !string.IsNullOrWhiteSpace(NewSetId) : !string.IsNullOrWhiteSpace(SelectedTarget.Id)) &&
-        (Applications.Any(row => row.Include) || Terminals.Any(row => row.Include));
+    public bool CanSave
+    {
+        get
+        {
+            if (IsBusy || _preview is null || SelectedTarget is null)
+            {
+                return false;
+            }
+
+            if (!_preview.TopologyAvailable || string.IsNullOrWhiteSpace(_preview.TopologyFingerprint))
+            {
+                return false;
+            }
+
+            if (SelectedTarget.IsNew)
+            {
+                if (!Regex.IsMatch(NewSetId.Trim(), "^[A-Za-z0-9._-]+$"))
+                {
+                    return false;
+                }
+            }
+            else if (string.IsNullOrWhiteSpace(SelectedTarget.Id))
+            {
+                return false;
+            }
+
+            var apps = Applications.Where(row => row.Include).ToArray();
+            var terminals = Terminals.Where(row => row.Include).ToArray();
+
+            return (apps.Length > 0 || terminals.Length > 0) &&
+                   apps.All(row => row.CanInclude) &&
+                   terminals.All(row => !string.IsNullOrWhiteSpace(row.Path));
+        }
+    }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
         try
         {
+            _loading = true;
             IsBusy = true;
             StatusText = "Discovering visible windows...";
             _preview = await _runner.PreviewAsync();
@@ -120,12 +226,24 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                 Terminals.Add(terminal);
             }
 
-            StatusText = $"Found {Applications.Count} application group(s) and {Terminals.Count} terminal window(s). " +
-                         "Select what to include; unmanaged terminals need a working directory.";
+            _loading = false;
+            ApplyTargetPolicies();
+            RefreshPreviewCanvas();
+            SelectedApplication = Applications.FirstOrDefault(row => row.Include);
+            FitPreview();
+
+            var topologyNote = _preview.TopologyAvailable
+                ? ""
+                : " Monitor topology is unavailable, so saving is disabled.";
+            var applicationLabel = Applications.Count == 1 ? "application" : "applications";
+            var terminalLabel = Terminals.Count == 1 ? "terminal window" : "terminal windows";
+            StatusText = $"Found {Applications.Count} {applicationLabel} and {Terminals.Count} {terminalLabel}. " +
+                         "Review the selection, then save the workspace." + topologyNote;
             UpdateNewSetBox();
         }
         catch (Exception ex)
         {
+            _loading = false;
             StatusText = ex.Message;
             MessageBox.Show(
                 this,
@@ -136,6 +254,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         }
         finally
         {
+            _loading = false;
             IsBusy = false;
             OnPropertyChanged(nameof(CanSave));
         }
@@ -143,7 +262,17 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
     private void Row_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (_loading)
+        {
+            return;
+        }
+
         OnPropertyChanged(nameof(CanSave));
+
+        if (e.PropertyName is nameof(CaptureApplicationRow.Include) or nameof(CaptureTerminalRow.Include))
+        {
+            RefreshPreviewCanvas();
+        }
     }
 
     private void TargetSetCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -161,33 +290,224 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         NewSetIdBox.IsEnabled = SelectedTarget?.IsNew == true;
     }
 
-    private async void SaveButton_Click(object sender, RoutedEventArgs e)
+    private void ApplyTargetPolicies()
     {
-        if (IsBusy || _preview is null)
+        var targetSetId = SelectedTarget is { IsNew: false } ? SelectedTarget.Id : null;
+
+        foreach (var application in Applications)
+        {
+            application.ApplyTargetPolicy(targetSetId);
+        }
+
+        OnPropertyChanged(nameof(CanSave));
+        RefreshPreviewCanvas();
+    }
+
+    private void RefreshPreviewCanvas()
+    {
+        if (_preview is null || PreviewCanvas is null)
         {
             return;
         }
 
-        if (SelectedTarget is null)
+        var items = new List<ProjectedItem>();
+
+        foreach (var application in Applications)
         {
-            StatusText = "Choose a target workspace.";
+            foreach (var window in application.Windows)
+            {
+                if (window.Rect is null)
+                {
+                    continue;
+                }
+
+                items.Add(new ProjectedItem
+                {
+                    ItemId = window.Hwnd,
+                    Label = string.IsNullOrWhiteSpace(application.DisplayName) ? application.ProcessName : application.DisplayName,
+                    Type = "app",
+                    Enabled = application.Include,
+                    WindowHandling = application.WindowHandling,
+                    Rect = window.Rect,
+                    Source = application.Include ? "relative" : "fallback",
+                    GeometryControlledByApp = false,
+                    EditableGeometry = false
+                });
+            }
+        }
+
+        foreach (var terminal in Terminals)
+        {
+            if (terminal.Rect is null)
+            {
+                continue;
+            }
+
+            items.Add(new ProjectedItem
+            {
+                ItemId = terminal.Hwnd,
+                Label = terminal.DisplayName,
+                Type = "terminal",
+                Enabled = terminal.Include,
+                WindowHandling = "single",
+                Rect = terminal.Rect,
+                Source = terminal.Include ? "profile" : "fallback",
+                GeometryControlledByApp = false,
+                EditableGeometry = false
+            });
+        }
+
+        var selectedId = SelectedApplication?.FirstWindowId ?? SelectedTerminal?.Hwnd;
+
+        _syncingSelection = true;
+        PreviewCanvas.SetData(_preview.Monitors, items, _preview.VirtualScreenRect, null);
+        if (!string.IsNullOrWhiteSpace(selectedId))
+        {
+            PreviewCanvas.SelectItemById(selectedId);
+        }
+        _syncingSelection = false;
+    }
+
+    private void FitPreview()
+    {
+        if (PreviewCanvas is null)
+        {
+            return;
+        }
+
+        PreviewCanvas.UpdateLayout();
+        PreviewCanvas.Fit();
+    }
+
+    private void FitPreviewButton_Click(object sender, RoutedEventArgs e)
+    {
+        FitPreview();
+    }
+
+    private void PreviewCanvas_SelectionChanged(object? sender, EventArgs e)
+    {
+        if (_syncingSelection || _preview is null || PreviewCanvas is null)
+        {
+            return;
+        }
+
+        var itemId = PreviewCanvas.SelectedItemId;
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            return;
+        }
+
+        var application = Applications.FirstOrDefault(row =>
+            row.Windows.Any(window => string.Equals(window.Hwnd, itemId, StringComparison.OrdinalIgnoreCase)));
+
+        if (application is not null)
+        {
+            _syncingSelection = true;
+            SelectedTerminal = null;
+            SelectedApplication = application;
+            _syncingSelection = false;
+            BringRowIntoView(ApplicationsList, application);
+            return;
+        }
+
+        var terminal = Terminals.FirstOrDefault(row =>
+            string.Equals(row.Hwnd, itemId, StringComparison.OrdinalIgnoreCase));
+
+        if (terminal is not null)
+        {
+            _syncingSelection = true;
+            SelectedApplication = null;
+            SelectedTerminal = terminal;
+            _syncingSelection = false;
+            BringRowIntoView(TerminalsList, terminal);
+        }
+    }
+
+    private void BringRowIntoView(ListBox list, object item)
+    {
+        if (list is null)
+        {
+            return;
+        }
+
+        Dispatcher.BeginInvoke(
+            new Action(() =>
+            {
+                list.UpdateLayout();
+                if (list.ItemContainerGenerator.ContainerFromItem(item) is FrameworkElement container)
+                {
+                    container.BringIntoView();
+                }
+            }),
+            DispatcherPriority.Background);
+    }
+
+    private void SelectCanvasWindow(string itemId)
+    {
+        if (PreviewCanvas is null || string.IsNullOrWhiteSpace(itemId))
+        {
+            return;
+        }
+
+        var prior = _syncingSelection;
+        _syncingSelection = true;
+        PreviewCanvas.SelectItemById(itemId);
+        _syncingSelection = prior;
+    }
+
+    private void IncludeAllApplications_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var application in Applications.Where(row => row.CanInclude))
+        {
+            application.Include = true;
+        }
+    }
+
+    private void ClearApplications_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var application in Applications)
+        {
+            application.Include = false;
+        }
+    }
+
+    private void BrowseTerminal_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: CaptureTerminalRow terminal })
+        {
+            return;
+        }
+
+        var dialog = new OpenFolderDialog
+        {
+            Title = "Select the terminal working directory",
+            Multiselect = false
+        };
+
+        if (!string.IsNullOrWhiteSpace(terminal.Path) && Directory.Exists(terminal.Path))
+        {
+            dialog.InitialDirectory = terminal.Path;
+        }
+
+        if (dialog.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dialog.FolderName))
+        {
+            terminal.Path = dialog.FolderName;
+        }
+    }
+
+    private async void SaveButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!CanSave || _preview is null || SelectedTarget is null)
+        {
+            StatusText = "Choose at least one application or terminal and complete every selected terminal path.";
             return;
         }
 
         var newSetId = NewSetId.Trim();
-        if (SelectedTarget.IsNew)
+        if (SelectedTarget.IsNew && !Regex.IsMatch(newSetId, "^[A-Za-z0-9._-]+$"))
         {
-            if (string.IsNullOrWhiteSpace(newSetId))
-            {
-                StatusText = "Enter a new workspace id.";
-                return;
-            }
-
-            if (!Regex.IsMatch(newSetId, "^[A-Za-z0-9._-]+$"))
-            {
-                StatusText = "The workspace id may contain only letters, digits, '.', '_' and '-'.";
-                return;
-            }
+            StatusText = "The workspace name may contain only letters, digits, '.', '_' and '-'.";
+            return;
         }
 
         var applications = Applications.Where(row => row.Include).ToArray();
@@ -199,21 +519,12 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             return;
         }
 
-        foreach (var terminal in terminals)
-        {
-            if (string.IsNullOrWhiteSpace(terminal.Path))
-            {
-                StatusText = $"Enter a working directory for terminal '{terminal.Title}'.";
-                return;
-            }
-        }
-
         var targetName = SelectedTarget.IsNew ? newSetId : SelectedTarget.Id;
         var confirmation = MessageBox.Show(
             this,
-            $"Create or update workspace '{targetName}' with {applications.Length} application group(s) and {terminals.Length} terminal(s)?\n\n" +
-            "Only the configuration file will be written. Live windows will not be launched, closed, focused or rearranged.",
-            "Confirm capture",
+            $"Save workspace '{targetName}' with {applications.Length} application group(s) and {terminals.Length} terminal(s)?\n\n" +
+            "Only the configuration file is written. Live windows are not launched, closed, focused or moved.",
+            "Save workspace",
             MessageBoxButton.YesNo,
             MessageBoxImage.Question,
             MessageBoxResult.No);
@@ -238,7 +549,8 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                     ["hwnd"] = window.Hwnd,
                     ["pid"] = window.Pid
                 }).ToArray(),
-                ["externalSession"] = application.ExternalSession
+                ["windowHandling"] = application.WindowHandling,
+                ["externalSession"] = application.AppManaged
             }).ToArray(),
             ["terminals"] = terminals.Select(terminal => new Dictionary<string, object?>
             {

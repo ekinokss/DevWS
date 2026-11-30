@@ -188,6 +188,7 @@ public sealed class RelativeLayoutInfo
 public sealed class ProjectedItem
 {
     public string ItemId { get; init; } = "";
+    public string Label { get; init; } = "";
     public string Type { get; init; } = "";
     public bool Enabled { get; init; }
     public string WindowHandling { get; init; } = "single";
