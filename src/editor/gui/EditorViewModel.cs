@@ -187,7 +187,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
     public bool IsNotBusy => !_isBusy;
     public bool HasError => _hasError;
     public string ReadOnlyBadge => "DRAFT-ONLY";
-    public string DevelopmentBadge => "DEVELOPMENT CONFIG";
+    public string DevelopmentBadge => "DEVELOPMENT CONFIG — NOT PRODUCTION";
     public string IntegrityText => $"Integrity: {_integrityLevel}";
     public string BackendText => _backendPid is null
         ? "Backend: not connected"
@@ -199,7 +199,9 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         ? "Config: —"
         : IsBundledDefault
             ? "Config: bundled default (read-only)"
-            : $"Config: {_configSource}";
+            : IsDevelopmentConfig && !string.IsNullOrWhiteSpace(_configEffectivePath)
+                ? $"Config: {_configEffectivePath} (development only)"
+                : $"Config: {_configSource}";
     public string TopologyText => string.IsNullOrWhiteSpace(_topologyFingerprint)
         ? "Topology: unavailable"
         : $"Topology: {_topologyFingerprint[..Math.Min(12, _topologyFingerprint.Length)]}…";

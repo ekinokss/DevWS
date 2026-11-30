@@ -169,13 +169,16 @@ internal static class Program
         Equal(1, preview.Applications.Count, "application count");
         var application = preview.Applications[0];
         Equal("firefox.exe", application.ProcessName, "process name");
+        Equal("app:firefox", application.CandidateId, "application identity");
         Equal(2, application.Windows.Count, "window count");
+        Equal(10, application.Windows[0].Pid, "window pid");
         True(application.Include, "unowned app included by default");
         True(application.ExternalSession, "multi-window app grouped as external session");
         Equal("main/firefox", application.ExistingText, "existing app display");
         True(application.PlacementText.Contains("Left", StringComparison.Ordinal), "monitor display");
         Equal(1, preview.Terminals.Count, "terminal count");
         var terminal = preview.Terminals[0];
+        Equal(11, terminal.Pid, "terminal pid");
         True(!terminal.Managed, "terminal marked unmanaged");
         True(!terminal.Include, "unmanaged terminal excluded by default");
         True(terminal.StateText.Contains("Unmanaged", StringComparison.Ordinal), "unmanaged state text");

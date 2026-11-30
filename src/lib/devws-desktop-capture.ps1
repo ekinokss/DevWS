@@ -472,6 +472,47 @@ function Test-DevWSDesktopCaptureAppMatch {
     return $false
 }
 
+function Get-DevWSDesktopCaptureExpectedWindows {
+    # The reviewed preview supplies the HWND/PID identity of every selected
+    # window. Saving compares those expectations with a fresh enumeration; a
+    # missing or duplicated expectation is refused rather than guessed.
+    param(
+        [Parameter(Mandatory)]$Selection,
+        [Parameter(Mandatory)][string]$Label
+    )
+
+    $windows = if (Test-DevWSProperty -Object $Selection -Name "windows") { @($Selection.windows) } else { @() }
+    if ($windows.Count -eq 0) {
+        throw "The selected $Label has no reviewed window identity. Capture again."
+    }
+
+    $expected = [System.Collections.Generic.List[object]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($window in $windows) {
+        if ($null -eq $window) { continue }
+
+        $hwnd = [string](Get-DevWSProperty -Object $window -Name "hwnd")
+        $processId = [long](Get-DevWSProperty -Object $window -Name "pid")
+
+        if ([string]::IsNullOrWhiteSpace($hwnd) -or $processId -le 0) {
+            throw "The selected $Label has incomplete window identity. Capture again."
+        }
+
+        if (-not $seen.Add($hwnd)) {
+            throw "The selected $Label lists window '$hwnd' more than once. Capture again."
+        }
+
+        $expected.Add([pscustomobject][ordered]@{ Hwnd = $hwnd; Pid = $processId }) | Out-Null
+    }
+
+    if ($expected.Count -eq 0) {
+        throw "The selected $Label has no reviewed window identity. Capture again."
+    }
+
+    return @($expected.ToArray())
+}
+
 function Set-DevWSDesktopCaptureExistingLayout {
     param(
         [Parameter(Mandatory)]$Item,
@@ -516,8 +557,10 @@ function Invoke-DevWSDesktopCaptureSave {
     }
 
     $expectedTopology = [string](Get-DevWSProperty -Object $Payload -Name "topologyFingerprint")
-    if (-not [string]::IsNullOrWhiteSpace($expectedTopology) -and
-        -not [string]::Equals($expectedTopology, [string]$topology.Fingerprint, [StringComparison]::Ordinal)) {
+    if ([string]::IsNullOrWhiteSpace($expectedTopology)) {
+        throw "The capture payload has no monitor topology fingerprint. Refresh and capture again."
+    }
+    if (-not [string]::Equals($expectedTopology, [string]$topology.Fingerprint, [StringComparison]::Ordinal)) {
         throw "The monitor topology changed since the desktop was captured. Refresh and capture again."
     }
 
@@ -560,30 +603,39 @@ function Invoke-DevWSDesktopCaptureSave {
     foreach ($selection in @($Payload.applications)) {
         if ($null -eq $selection) { continue }
 
-        $hwnds = @($selection.hwnds | ForEach-Object { [string]$_ })
-        if ($hwnds.Count -eq 0) { continue }
+        $expectedApplication = [string](Get-DevWSProperty -Object $selection -Name "candidateId")
+        if ([string]::IsNullOrWhiteSpace($expectedApplication)) {
+            throw "The selected application has no reviewed identity. Capture again."
+        }
 
+        $expectedWindows = @(Get-DevWSDesktopCaptureExpectedWindows -Selection $selection -Label "application")
         $selected = [System.Collections.Generic.List[object]]::new()
-        foreach ($hwnd in $hwnds) {
+        $appGroup = $null
+
+        foreach ($expectedWindow in $expectedWindows) {
+            $hwnd = [string]$expectedWindow.Hwnd
             if (-not $appByHwnd.ContainsKey($hwnd)) {
                 throw "The selected application window '$hwnd' is no longer available. Capture again."
             }
-            $selected.Add($appByHwnd[$hwnd].Window) | Out-Null
+
+            $current = $appByHwnd[$hwnd]
+            if (-not [string]::Equals([string]$current.App.candidateId, $expectedApplication, [StringComparison]::Ordinal)) {
+                throw "The selected window '$hwnd' now belongs to a different application. Capture again."
+            }
+            if ([long]$current.Window.pid -ne [long]$expectedWindow.Pid) {
+                throw "The selected application window '$hwnd' changed process since the desktop was captured. Capture again."
+            }
+
+            if ($null -eq $appGroup) { $appGroup = $current.App }
+            if (-not [string]::IsNullOrWhiteSpace([string]$current.Window.ownerError)) {
+                throw "The selected application window '$hwnd' has unreadable DevWS ownership: $($current.Window.ownerError)"
+            }
+
+            $selected.Add($current.Window) | Out-Null
         }
 
-        $first = $selected[0]
-        $appGroup = $appByHwnd[$hwnds[0]].App
         $processName = [string]$appGroup.processName
         $processPath = [string]$appGroup.processPath
-        foreach ($window in $selected) {
-            $windowGroup = $appByHwnd[[string]$window.hwnd].App
-            if (-not [string]::Equals([string]$windowGroup.candidateId, [string]$appGroup.candidateId, [StringComparison]::Ordinal)) {
-                throw "The selected windows do not belong to the same application '$processName'. Capture again."
-            }
-            if (-not [string]::IsNullOrWhiteSpace([string]$window.ownerError)) {
-                throw "The selected application window '$($window.hwnd)' has unreadable DevWS ownership: $($window.ownerError)"
-            }
-        }
 
         $external = [bool](Get-DevWSProperty -Object $selection -Name "externalSession")
         if ($selected.Count -gt 1 -and -not $external) {
@@ -627,7 +679,15 @@ function Invoke-DevWSDesktopCaptureSave {
             if ((Get-DevWSAppInstanceMode -Item $existing) -cne "shared") {
                 throw "Workspace '$([string]$targetSet.id)' already has '$($existing.id)' as a dedicated app; capture only reuses shared apps."
             }
-            Set-DevWSDesktopCaptureExistingLayout -Item $existing -Rect $layout -Topology $topology
+
+            if ($existingHandling -cne "externalSession") {
+                Set-DevWSDesktopCaptureExistingLayout -Item $existing -Rect $layout -Topology $topology
+            }
+            # An external-session group's layout, relative layout and any
+            # profile rectangles are compatibility state only. DevWS never
+            # places that group, so a capture must not replace them with the
+            # union of the observed live windows.
+
             $updated.Add([pscustomobject]@{ setId = [string]$targetSet.id; itemId = [string]$existing.id; type = "app" }) | Out-Null
         }
         else {
@@ -658,6 +718,14 @@ function Invoke-DevWSDesktopCaptureSave {
         }
 
         $terminalCandidate = $termByHwnd[$hwnd]
+        $expectedPid = [long](Get-DevWSProperty -Object $selection -Name "pid")
+        if ($expectedPid -le 0) {
+            throw "The selected terminal window '$hwnd' has no reviewed process identity. Capture again."
+        }
+        if ([long]$terminalCandidate.pid -ne $expectedPid) {
+            throw "The selected terminal window '$hwnd' changed process since the desktop was captured. Capture again."
+        }
+
         $path = [string]$selection.path
         if ([string]::IsNullOrWhiteSpace($path)) {
             throw "Terminal '$($terminalCandidate.title)' has no working directory. Enter a path before saving."

@@ -680,7 +680,8 @@ function Get-DevWSHelpCommandInfo {
                 "Discovery is read-only and reports visible top-level application and terminal windows with monitor placement.",
                 "Multiple windows of one executable are saved as one application-managed external group; individual window rectangles are not saved.",
                 "Unmanaged Windows Terminal windows become new managed definitions only when the user supplies a working directory and optional startup command.",
-                "Saving validates the current configuration revision, preserves other sets and writes atomically; no window is launched, closed, focused or rearranged.",
+                "Saving validates the configuration revision, monitor topology and the reviewed HWND/PID/application identities, preserves other sets and writes atomically; no window is launched, closed, focused or rearranged.",
+                "Existing external-session fallback, relative and profile rectangles are compatibility state only and are never replaced by captured window unions.",
                 "The visual editor exposes the same operation through Capture Current Desktop."
             )
             Examples = @("ws capture-desktop --preview --json", "ws capture-desktop --save --payload .\capture.json --json")

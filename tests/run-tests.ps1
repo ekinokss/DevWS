@@ -8089,9 +8089,9 @@ public sealed class DevWSPhase61BFakeTabCollection
                 [pscustomobject]@{ FriendlyName = "Test"; GdiDeviceName = "DISPLAY1"; IdentityToken = "edid:test"; MonitorRect = [pscustomobject]@{ x = 0; y = 0; w = 1920; h = 1080 } }
             )
         }
-        $appWindow1 = [pscustomobject]@{ hwnd = "hwnd:1001"; rect = [pscustomobject]@{ x = 10; y = 20; w = 800; h = 600 }; ownerKey = ""; ownerError = "" }
-        $appWindow2 = [pscustomobject]@{ hwnd = "hwnd:1002"; rect = [pscustomobject]@{ x = 820; y = 20; w = 800; h = 600 }; ownerKey = ""; ownerError = "" }
-        $terminalWindow = [pscustomobject]@{ hwnd = "hwnd:2001"; rect = [pscustomobject]@{ x = 100; y = 200; w = 500; h = 400 }; title = "Admin"; managed = $false }
+        $appWindow1 = [pscustomobject]@{ hwnd = "hwnd:1001"; pid = 4242; rect = [pscustomobject]@{ x = 10; y = 20; w = 800; h = 600 }; ownerKey = ""; ownerError = "" }
+        $appWindow2 = [pscustomobject]@{ hwnd = "hwnd:1002"; pid = 4242; rect = [pscustomobject]@{ x = 820; y = 20; w = 800; h = 600 }; ownerKey = ""; ownerError = "" }
+        $terminalWindow = [pscustomobject]@{ hwnd = "hwnd:2001"; pid = 5353; rect = [pscustomobject]@{ x = 100; y = 200; w = 500; h = 400 }; title = "Admin"; managed = $false }
         $preview = [pscustomobject]@{
             applications = @([pscustomobject]@{ candidateId = "app:firefox"; processName = "firefox.exe"; processPath = "C:\Program Files\Mozilla Firefox\firefox.exe"; displayName = "firefox"; windows = @($appWindow1, $appWindow2); existing = @() })
             terminals    = @($terminalWindow)
@@ -8102,8 +8102,15 @@ public sealed class DevWSPhase61BFakeTabCollection
             setId               = $null
             newSetId            = "capture-round"
             makeDefault         = $false
-            applications        = @([pscustomobject]@{ hwnds = @("hwnd:1001", "hwnd:1002"); externalSession = $true })
-            terminals           = @([pscustomobject]@{ hwnd = "hwnd:2001"; path = $TestRoot; command = "pwsh"; args = @("-NoLogo") })
+            applications        = @([pscustomobject]@{
+                candidateId     = "app:firefox"
+                windows         = @(
+                    [pscustomobject]@{ hwnd = "hwnd:1001"; pid = 4242 },
+                    [pscustomobject]@{ hwnd = "hwnd:1002"; pid = 4242 }
+                )
+                externalSession = $true
+            })
+            terminals           = @([pscustomobject]@{ hwnd = "hwnd:2001"; pid = 5353; path = $TestRoot; command = "pwsh"; args = @("-NoLogo") })
         }
 
         $result = Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
@@ -8133,6 +8140,165 @@ public sealed class DevWSPhase61BFakeTabCollection
         $afterOther = @($after.sets | Where-Object { $_.id -ne "capture-round" }) | ConvertTo-Json -Depth 20 -Compress
         Assert-Equal $beforeOther $afterOther "other sets preserved"
         Assert-Equal ($before.defaultSet) ($after.defaultSet) "default set unchanged"
+    }
+
+    Test-Case "desktop capture preserves existing external-session fallback and profile geometry" {
+        $dir = Join-Path $TestRoot "desktop-capture-external-preserve"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        Copy-Item -LiteralPath $WorkspaceFixturePath -Destination $target
+
+        $location = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target
+        $config = Get-DevWSConfig -Location $location
+        $main = @($config.sets | Where-Object { $_.id -eq "main" })[0]
+        $group = Add-DevWSApp `
+            -Config $config `
+            -Id "ff-group" `
+            -LaunchKind "exe" `
+            -LaunchValue "C:\Program Files\Mozilla Firefox\firefox.exe" `
+            -MatchKind "exe" `
+            -MatchValue "firefox.exe" `
+            -InstanceMode "shared" `
+            -WindowHandling "externalSession" `
+            -Set $main
+        Set-DevWSLayout -Item $group -Rect ([pscustomobject]@{ x = 1; y = 2; w = 300; h = 400 })
+        $main | Add-Member -NotePropertyName "layoutProfiles" -NotePropertyValue @(
+            [pscustomobject][ordered]@{
+                id      = "docked"
+                match   = [pscustomobject][ordered]@{ mode = "exact"; monitors = @("edid:11223344@0,0,1920x1080") }
+                layouts = [pscustomobject][ordered]@{
+                    "ff-group" = [pscustomobject][ordered]@{ x = 11; y = 22; w = 333; h = 444 }
+                }
+            }
+        ) -Force
+
+        Save-DevWSConfig -Config $config -Location $location
+        $baseSha = Get-DevWSFileSha256 -Path $target
+        $before = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+        $beforeGroup = @(@($before.sets | Where-Object { $_.id -eq "main" })[0].windows | Where-Object { $_.id -eq "ff-group" })[0]
+        $beforeProfiles = @(@($before.sets | Where-Object { $_.id -eq "main" })[0].layoutProfiles) | ConvertTo-Json -Depth 20 -Compress
+
+        $topology = [pscustomobject]@{
+            Available   = $true
+            Fingerprint = "test-topology"
+            Monitors    = @(
+                [pscustomobject]@{ FriendlyName = "Test"; GdiDeviceName = "DISPLAY1"; IdentityToken = "edid:test"; MonitorRect = [pscustomobject]@{ x = 0; y = 0; w = 1920; h = 1080 } }
+            )
+        }
+        $preview = [pscustomobject]@{
+            applications = @([pscustomobject]@{
+                candidateId = "app:testgroup"
+                processName = "testgroup.exe"
+                processPath = "C:\Tools\testgroup.exe"
+                displayName = "testgroup"
+                windows     = @(
+                    [pscustomobject]@{ hwnd = "hwnd:3001"; pid = 6001; rect = [pscustomobject]@{ x = 10; y = 20; w = 800; h = 600 }; ownerKey = ""; ownerError = "" },
+                    [pscustomobject]@{ hwnd = "hwnd:3002"; pid = 6002; rect = [pscustomobject]@{ x = 820; y = 20; w = 800; h = 600 }; ownerKey = ""; ownerError = "" }
+                )
+                existing    = @()
+            })
+            terminals    = @()
+        }
+        $payload = [pscustomobject]@{
+            baseSha256          = $baseSha
+            topologyFingerprint = "test-topology"
+            setId               = "main"
+            newSetId            = $null
+            makeDefault         = $false
+            applications        = @([pscustomobject]@{
+                candidateId     = "app:testgroup"
+                windows         = @(
+                    [pscustomobject]@{ hwnd = "hwnd:3001"; pid = 6001 },
+                    [pscustomobject]@{ hwnd = "hwnd:3002"; pid = 6002 }
+                )
+                externalSession = $true
+            })
+            terminals           = @()
+        }
+
+        $null = Invoke-DevWSDesktopCaptureSave -Context ([pscustomobject]@{ Location = $location; Config = $config }) -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+
+        $after = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+        $afterMain = @($after.sets | Where-Object { $_.id -eq "main" })[0]
+        $afterGroup = @($afterMain.windows | Where-Object { $_.id -eq "ff-group" })[0]
+        $afterProfiles = @($afterMain.layoutProfiles) | ConvertTo-Json -Depth 20 -Compress
+
+        Assert-Equal 1 ($afterGroup.layout.x) "external group fallback x preserved"
+        Assert-Equal 2 ($afterGroup.layout.y) "external group fallback y preserved"
+        Assert-Equal 300 ($afterGroup.layout.w) "external group fallback width preserved"
+        Assert-Equal 400 ($afterGroup.layout.h) "external group fallback height preserved"
+        Assert-Equal $beforeProfiles $afterProfiles "external group profile geometry preserved"
+    }
+
+    Test-Case "desktop capture requires topology and reviewed window identity" {
+        $dir = Join-Path $TestRoot "desktop-capture-identity"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        Copy-Item -LiteralPath $WorkspaceFixturePath -Destination $target
+        $location = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target
+        $config = Get-DevWSConfig -Location $location
+        $context = [pscustomobject]@{ Location = $location; Config = $config }
+        $baseSha = Get-DevWSFileSha256 -Path $target
+        $before = Get-DevWSFileSha256 -Path $target
+        $topology = [pscustomobject]@{
+            Available   = $true
+            Fingerprint = "test-topology"
+            Monitors    = @()
+        }
+        $preview = [pscustomobject]@{
+            applications = @([pscustomobject]@{
+                candidateId = "app:test"
+                processName = "test.exe"
+                processPath = "C:\Test\test.exe"
+                displayName = "test"
+                windows     = @([pscustomobject]@{ hwnd = "hwnd:4001"; pid = 7001; rect = [pscustomobject]@{ x = 0; y = 0; w = 500; h = 400 }; ownerKey = ""; ownerError = "" })
+                existing    = @()
+            })
+            terminals    = @()
+        }
+        $payload = [pscustomobject]@{
+            baseSha256          = $baseSha
+            topologyFingerprint = ""
+            setId               = "main"
+            newSetId            = $null
+            makeDefault         = $false
+            applications        = @([pscustomobject]@{
+                candidateId     = "app:test"
+                windows         = @([pscustomobject]@{ hwnd = "hwnd:4001"; pid = 7001 })
+                externalSession = $false
+            })
+            terminals           = @()
+        }
+
+        Assert-Throws {
+            Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        } "topology fingerprint" "missing topology is refused"
+        Assert-Equal $before (Get-DevWSFileSha256 -Path $target) "missing topology leaves config unchanged"
+
+        $payload.topologyFingerprint = "different-topology"
+        Assert-Throws {
+            Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        } "topology changed" "topology mismatch is refused"
+
+        $payload.topologyFingerprint = "test-topology"
+        $payload.applications = @([pscustomobject]@{
+            candidateId     = "app:other"
+            windows         = @([pscustomobject]@{ hwnd = "hwnd:4001"; pid = 7001 })
+            externalSession = $false
+        })
+        Assert-Throws {
+            Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        } "different application" "application identity mismatch is refused"
+
+        $payload.applications = @([pscustomobject]@{
+            candidateId     = "app:test"
+            windows         = @([pscustomobject]@{ hwnd = "hwnd:4001"; pid = 9999 })
+            externalSession = $false
+        })
+        Assert-Throws {
+            Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        } "changed process" "process identity mismatch is refused"
+        Assert-Equal $before (Get-DevWSFileSha256 -Path $target) "refused identities leave config unchanged"
     }
 
     Test-Case "desktop capture rejects a stale base revision and does not write" {

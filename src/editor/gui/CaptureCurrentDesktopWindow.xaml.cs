@@ -232,12 +232,18 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             ["makeDefault"] = MakeDefault,
             ["applications"] = applications.Select(application => new Dictionary<string, object?>
             {
-                ["hwnds"] = application.Windows.Select(window => window.Hwnd).ToArray(),
+                ["candidateId"] = application.CandidateId,
+                ["windows"] = application.Windows.Select(window => new Dictionary<string, object?>
+                {
+                    ["hwnd"] = window.Hwnd,
+                    ["pid"] = window.Pid
+                }).ToArray(),
                 ["externalSession"] = application.ExternalSession
             }).ToArray(),
             ["terminals"] = terminals.Select(terminal => new Dictionary<string, object?>
             {
                 ["hwnd"] = terminal.Hwnd,
+                ["pid"] = terminal.Pid,
                 ["path"] = terminal.Path.Trim(),
                 ["command"] = terminal.Command.Trim(),
                 ["args"] = CapturePreviewData.SplitArguments(terminal.ArgsText).ToArray()
