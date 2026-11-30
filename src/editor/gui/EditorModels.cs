@@ -190,8 +190,13 @@ public sealed class ProjectedItem
     public string ItemId { get; init; } = "";
     public string Type { get; init; } = "";
     public bool Enabled { get; init; }
+    public string WindowHandling { get; init; } = "single";
+    public bool GeometryControlledByApp { get; init; }
+    public bool EditableGeometry { get; init; } = true;
+    public string? GeometryNote { get; init; }
     public string LayoutMode { get; init; } = "";
-    public RectInfo Rect { get; init; } = new(0, 0, 1, 1);
+    public RectInfo? Rect { get; init; }
+    public RectInfo? OperationalRect { get; init; }
     public string Source { get; init; } = "";
     public string? ProfileId { get; init; }
     public bool ProfileMatched { get; init; }
@@ -214,18 +219,28 @@ public sealed class ProjectedItem
     public int? VisibleWidth { get; init; }
     public int? VisibleHeight { get; init; }
 
-    public string Display => $"{ItemId}  [{Type}]  {Source}  {Rect.Display}";
+    public string Display => $"{ItemId}  [{Type}]  {Source}  {(GeometryControlledByApp ? "external session (application-controlled)" : Rect?.Display ?? "no verified rectangle")}";
     public override string ToString() => Display;
 
     public static ProjectedItem Parse(JsonElement element)
     {
+        var handling = JsonText.String(element, "windowHandling");
+        var controlled = JsonText.Bool(element, "geometryControlledByApp") ||
+                         string.Equals(handling, "externalSession", StringComparison.OrdinalIgnoreCase);
+        var editable = JsonText.NullableBool(element, "editableGeometry");
+
         return new ProjectedItem
         {
             ItemId = JsonText.String(element, "itemId"),
             Type = JsonText.String(element, "type"),
             Enabled = JsonText.Bool(element, "enabled"),
+            WindowHandling = string.IsNullOrWhiteSpace(handling) ? "single" : handling,
+            GeometryControlledByApp = controlled,
+            EditableGeometry = editable ?? !controlled,
+            GeometryNote = JsonText.NullableString(element, "geometryNote"),
             LayoutMode = JsonText.String(element, "layoutMode"),
-            Rect = JsonText.Rect(element, "rect") ?? new RectInfo(0, 0, 1, 1),
+            Rect = JsonText.Rect(element, "rect"),
+            OperationalRect = JsonText.Rect(element, "operationalRect"),
             Source = JsonText.String(element, "source"),
             ProfileId = JsonText.NullableString(element, "profileId"),
             ProfileMatched = JsonText.Bool(element, "profileMatched"),

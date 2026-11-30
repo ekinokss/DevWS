@@ -192,6 +192,7 @@ public sealed class DraftDocument
 
     public void SetAbsoluteLayout(string itemId, RectInfo rect)
     {
+        EnsureGeometryEditable(itemId);
         ValidateRect(rect);
         var item = FindItem(_root, _setId, itemId);
         var layout = item["layout"] as JsonObject
@@ -202,6 +203,7 @@ public sealed class DraftDocument
 
     public void SetProfileEntry(string itemId, string profileId, RectInfo rect)
     {
+        EnsureGeometryEditable(itemId);
         ValidateRect(rect);
         var set = FindSet(_root, _setId);
         var profile = FindProfile(set, profileId)
@@ -224,6 +226,8 @@ public sealed class DraftDocument
 
     public void SetRelativeRect(string itemId, RelativeRectValues rect)
     {
+        EnsureGeometryEditable(itemId);
+
         if (rect.W <= 0 || rect.H <= 0 ||
             !double.IsFinite(rect.X) || !double.IsFinite(rect.Y) ||
             !double.IsFinite(rect.W) || !double.IsFinite(rect.H))
@@ -251,6 +255,8 @@ public sealed class DraftDocument
         string basis,
         RelativeRectValues rect)
     {
+        EnsureGeometryEditable(itemId);
+
         if (string.IsNullOrWhiteSpace(identity))
         {
             throw new EditorException("unsupported-mutation", "A relative mode requires a durable monitor identity.");
@@ -286,6 +292,7 @@ public sealed class DraftDocument
 
     public void SetAbsoluteMode(string itemId, RectInfo layout)
     {
+        EnsureGeometryEditable(itemId);
         ValidateRect(layout);
         var item = FindItem(_root, _setId, itemId);
         var target = item["layout"] as JsonObject
@@ -725,6 +732,20 @@ public sealed class DraftDocument
         }
 
         throw new EditorException("set-not-found", $"The draft does not contain set '{setId}'.");
+    }
+
+    private void EnsureGeometryEditable(string itemId)
+    {
+        var item = FindItem(_root, _setId, itemId);
+        var handling = item["windowHandling"]?.GetValue<string>();
+
+        if (string.Equals(handling, "externalSession", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new EditorException(
+                "external-session-geometry",
+                $"Item '{itemId}' is an external-session application; DevWS does not control its window geometry.",
+                details: "External session — window positions are controlled by the application. Stored fallback/profile rectangles are compatibility data only.");
+        }
     }
 
     private JsonObject FindItem(JsonObject root, string setId, string itemId)

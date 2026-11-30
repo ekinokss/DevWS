@@ -216,6 +216,15 @@ terminal placement transport ignores groups, and the app kick/finalize paths gua
 topology and ownership protections. Empty/single-policy semantics are unchanged: two unowned
 matching windows still cause ambiguity for a legacy single-window app.
 
+The visual editor projects a group with `windowHandling: "externalSession"`,
+`geometryControlledByApp: true`, `editableGeometry: false`, no operational rectangle and a
+`compatibilityGeometry` object retaining the stored fallback, relative and profile data. It
+remains visible and selectable in the item list, but is excluded from canvas drawing,
+hit-testing, handles, numeric fields, relative/absolute conversion and profile-entry editing.
+The editor backend independently refuses any draft geometry mutation addressing a canonical
+group item (`external-session-geometry`), so a crafted or outdated client cannot overwrite
+that compatibility geometry.
+
 Freshness is operation-specific. `ws status` takes one fresh tolerant window enumeration per
 invocation because presence and count are its output; a failed or corrupt observation is
 reported as `error`/`conflict`, never as a false success. `ws focus` takes one shared probe for

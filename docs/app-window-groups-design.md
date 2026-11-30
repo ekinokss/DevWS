@@ -1,9 +1,9 @@
 # DevWS App Window Groups and Current-Desktop Capture â€” R1 Design Gate
 
 **Status:** R1 CONTRACT (unchanged). The R2-A/B configuration contract and classifier, the
-R2-C1 status/geometry-capture integration and the R2-C2 launch/focus integration are
-implemented on this branch; editor and current-desktop-capture work remains NOT IMPLEMENTED /
-NOT TESTED.
+R2-C1 status/geometry-capture integration, the R2-C2 launch/focus integration and the R2-C3
+visual-editor integration are implemented on this branch; current-desktop-capture work
+remains NOT IMPLEMENTED / NOT TESTED.
 **No deployment is authorized by this branch.**
 **Branch:** `design/app-window-groups-r1` (from main `7bed8d3f0f1e44c57f0f26406d18a7c2ada093c0`)
 **User goal:** Make two Firefox windows and multiple OpenCode terminals on a three-monitor desktop easy to capture as a default workspace; retain the user's existing `Alt+Shift+T` owner-managed shortcut.

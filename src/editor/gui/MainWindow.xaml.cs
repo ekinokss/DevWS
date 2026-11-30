@@ -638,8 +638,8 @@ public partial class MainWindow : Window
             var previewWarningCount = _viewModel.PreviewWarningCount;
             var previewWarningDigest = _viewModel.PreviewWarningDigest;
             var previewReviewToken = _viewModel.PreviewReviewToken;
-            var previewSavedRect = _viewModel.GetPreviewSavedItem()?.Rect.Display;
-            var previewProposedRect = _viewModel.GetPreviewDraftItem()?.Rect.Display;
+            var previewSavedRect = _viewModel.GetPreviewSavedItem()?.Rect?.Display;
+            var previewProposedRect = _viewModel.GetPreviewDraftItem()?.Rect?.Display;
             var previewEffectiveChanged = previewSavedRect is null || previewProposedRect is null
                 ? (bool?)null
                 : !string.Equals(previewSavedRect, previewProposedRect, StringComparison.Ordinal);
@@ -659,7 +659,7 @@ public partial class MainWindow : Window
                 saveChanged = _viewModel.SaveResult?.Changed == true;
                 saveError = _viewModel.SaveErrorText;
                 saveNewSha256 = _viewModel.SaveResult?.NewSha256;
-                savePersistedSelectedRect = _viewModel.SelectedItem?.Item.Rect.Display;
+                savePersistedSelectedRect = _viewModel.SelectedItem?.Item.Rect?.Display;
             }
 
             UpdateDraftOverlay();
@@ -722,7 +722,7 @@ public partial class MainWindow : Window
                 selectedItemId = selected?.ItemId,
                 selectedItemSource = selected?.Source,
                 selectedItemPlacement = selected?.PlacementStatus,
-                selectedItemRect = selected?.Rect.Display,
+                selectedItemRect = selected?.Rect?.Display ?? (selected?.GeometryControlledByApp == true ? "application-controlled" : null),
                 editScope,
                 editBefore,
                 editAfter,

@@ -1,5 +1,8 @@
 # R2-C2 implementation evidence — external-session launch and focus
 
+> **Historical round evidence.** This document records R2-C2 (launch and focus). The visual
+> editor was subsequently integrated in R2-C3; see `r2c3-implementation-evidence.md`.
+
 **Status:** offline implementation and test evidence only. No production deployment,
 packaging, release, tag or `main` merge was performed.
 

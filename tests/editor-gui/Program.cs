@@ -42,6 +42,10 @@ internal static class Program
                 ("real backend round trip and non-mutation", RealBackendRoundTrip),
                 ("real backend validate and convert are read-only", RealBackendValidateConvert),
                 ("view model loads sets, monitors, items, warnings", ViewModelLoadAndSelection),
+                ("view model projects external session without geometry control", ViewModelExternalSessionProjection),
+                ("external session item disables all editor geometry paths", ExternalSessionGeometryPaths),
+                ("canvas excludes external-session items from hit-testing", CanvasExternalSession),
+                ("external session accessibility text is explicit", ExternalSessionAccessibility),
                 ("view model rejects revision mismatch", ViewModelRevisionMismatch),
                 ("view model recovers from malformed config", ViewModelMalformedConfigRecovery),
                 ("view model displays ambiguous and unreachable placement", ViewModelPlacementStates),
@@ -1273,7 +1277,7 @@ internal static class Program
         Equal(3, vm.Items.Count, "item count");
         True(vm.Warnings.Count >= 1, "warning count");
         Equal<int?>(-1920, vm.VirtualScreenRect?.X, "negative virtual origin");
-        Equal(-1920, vm.Items.First(item => item.Item.ItemId == "fallback").Item.Rect.X, "negative item origin");
+        Equal(-1920, vm.Items.First(item => item.Item.ItemId == "fallback").Item.Rect!.X, "negative item origin");
         True(vm.DetailRows.Any(row => row.Label == "Placement source"), "details include source");
         True(vm.DetailRows.Any(row => row.Label == "Fallback used"), "details include fallback");
         Equal("profile", vm.DetailRows.First(row => row.Label == "Placement source").Value, "profile source detail");
@@ -1301,6 +1305,318 @@ internal static class Program
         Equal(3, vm.Items.Count, "refresh item count");
         vm.Dispose();
         True(vm.BackendExited, "view model backend exited");
+    }
+
+    private static async Task ViewModelExternalSessionProjection()
+    {
+        var scenario = ExternalSessionScenario();
+        using var client = CreateFakeClient(scenario, TimeSpan.FromSeconds(2));
+        using var session = new EditorSession(client);
+        using var vm = new EditorViewModel(session, false, "Medium");
+        await vm.LoadAsync();
+
+        True(!vm.HasError, "external-session projection loads");
+        var browser = vm.Items.First(item => item.Item.ItemId == "browser");
+        Equal("externalSession", browser.Item.WindowHandling, "window handling is projected");
+        True(browser.Item.GeometryControlledByApp, "group geometry is application-controlled");
+        True(!browser.Item.EditableGeometry, "group geometry is not editable");
+        True(browser.Item.Rect is null, "no fabricated effective rectangle");
+        True(browser.Item.OperationalRect is null, "operational rectangle is absent");
+        True(browser.Item.FallbackRect is not null, "fallback compatibility geometry is preserved");
+        True(browser.Item.ProfileEntry is not null, "profile compatibility geometry is preserved");
+        True(browser.Item.RelativeLayout is not null, "relative compatibility geometry is preserved");
+        True(browser.Display.Contains("external session", StringComparison.Ordinal), "item list labels the group");
+        True(browser.Item.GeometryNote?.Contains("controlled by the application", StringComparison.Ordinal) == true, "projection carries the explanation");
+
+        var terminal = vm.Items.First(item => item.Item.ItemId == "term");
+        True(!terminal.Item.GeometryControlledByApp, "terminal remains DevWS-managed");
+        True(terminal.Item.Rect is not null, "terminal keeps its effective rectangle");
+    }
+
+    private static async Task ExternalSessionGeometryPaths()
+    {
+        var scenario = ExternalSessionScenario();
+        using var client = CreateFakeClient(scenario, TimeSpan.FromSeconds(2));
+        using var session = new EditorSession(client);
+        using var vm = new EditorViewModel(session, false, "Medium");
+        await vm.LoadAsync();
+
+        var browser = vm.Items.First(item => item.Item.ItemId == "browser");
+        vm.SelectItem(browser);
+        var draft = vm.Draft!;
+        var baselineFallback = draft.GetAbsoluteLayout("browser");
+        var baselineProfile = draft.GetProfileEntry("browser", "docked");
+        var baselineRelative = draft.GetRelativeRect("browser");
+
+        True(vm.IsExternalSessionSelected, "group selection is explicit");
+        True(!vm.CanEditGeometry, "numeric/canvas editing disabled");
+        True(!vm.CanEditSelectedScope, "selected scope editing disabled");
+        True(!vm.CanConvertToRelative, "relative conversion disabled");
+        True(!vm.CanConvertToAbsolute, "absolute conversion disabled");
+        Equal(0, vm.GeometryScopes.Count, "no editable geometry scopes");
+        True(vm.ScopeDescription.Contains("controlled by the application", StringComparison.Ordinal), "scope text explains the policy");
+        True(vm.GeometryPolicyText.Contains("Geometry editing is unavailable", StringComparison.Ordinal), "policy text is explicit");
+        Equal("", vm.EditX, "X field is blank");
+        Equal("", vm.EditY, "Y field is blank");
+        Equal("", vm.EditW, "W field is blank");
+        Equal("", vm.EditH, "H field is blank");
+        True(vm.GetScopeEditableRect() is null, "no editable rectangle");
+
+        True(!await vm.ApplyGeometryAsync("1", "2", "300", "200"), "numeric apply is refused");
+        True(vm.HasEditError, "numeric refusal has a diagnostic");
+        True(!await vm.CommitCanvasRectAsync(new RectInfo(1, 2, 300, 200)), "canvas commit is refused");
+        await vm.ConvertToRelativeAsync();
+        True(vm.HasEditError, "relative conversion is refused");
+        await vm.ConvertToAbsoluteAsync();
+        True(vm.HasEditError, "absolute conversion is refused");
+        True(!draft.IsDirty, "refused UI paths leave the draft clean");
+
+        var absoluteError = CatchEditor(() => draft.SetAbsoluteLayout("browser", new RectInfo(1, 2, 300, 200)));
+        Equal("external-session-geometry", absoluteError.Code, "absolute fallback mutation is refused locally");
+        var profileError = CatchEditor(() => draft.SetProfileEntry("browser", "docked", new RectInfo(3, 4, 500, 400)));
+        Equal("external-session-geometry", profileError.Code, "profile entry mutation is refused locally");
+        var relativeError = CatchEditor(() => draft.SetRelativeRect("browser", new RelativeRectValues(0.1, 0.1, 0.2, 0.2)));
+        Equal("external-session-geometry", relativeError.Code, "relative rectangle mutation is refused locally");
+        var modeError = CatchEditor(() => draft.SetRelativeMode("browser", "path:TEST/RIGHT", null, "workArea", new RelativeRectValues(0.1, 0.1, 0.2, 0.2)));
+        Equal("external-session-geometry", modeError.Code, "relative mode conversion is refused locally");
+        var absoluteModeError = CatchEditor(() => draft.SetAbsoluteMode("browser", new RectInfo(5, 6, 700, 600)));
+        Equal("external-session-geometry", absoluteModeError.Code, "absolute mode conversion is refused locally");
+
+        Equal(baselineFallback, draft.GetAbsoluteLayout("browser"), "fallback compatibility geometry unchanged");
+        Equal(baselineProfile, draft.GetProfileEntry("browser", "docked"), "profile compatibility geometry unchanged");
+        Equal(baselineRelative, draft.GetRelativeRect("browser"), "relative compatibility geometry unchanged");
+
+        var terminal = vm.Items.First(item => item.Item.ItemId == "term");
+        vm.SelectItem(terminal);
+        True(vm.CanEditGeometry, "ordinary terminal remains editable");
+        True(vm.GeometryScopes.Count > 0, "ordinary terminal keeps geometry scopes");
+        True(await vm.ApplyGeometryAsync("-90", "30", "800", "600"), "ordinary terminal edit succeeds");
+        True(vm.IsDraftDirty, "ordinary terminal edit marks the draft dirty");
+        Equal(baselineFallback, vm.Draft!.GetAbsoluteLayout("browser"), "ordinary edit leaves group fallback untouched");
+
+        var notes = vm.Items.First(item => item.Item.ItemId == "notes");
+        vm.SelectItem(notes);
+        True(vm.CanEditGeometry, "ordinary single-window app remains editable");
+        True(await vm.ApplyGeometryAsync("120", "110", "500", "400"), "ordinary single-window app edit succeeds");
+        Equal(baselineFallback, vm.Draft.GetAbsoluteLayout("browser"), "single-app edit leaves group fallback untouched");
+    }
+
+    private static Task CanvasExternalSession()
+    {
+        var canvas = new WorkspaceCanvas();
+        var monitors = new[]
+        {
+            new MonitorInfo
+            {
+                Identity = "path:TEST/RIGHT",
+                FriendlyName = "Right",
+                Primary = true,
+                MonitorRect = new RectInfo(0, 0, 2560, 1440),
+                WorkRect = new RectInfo(0, 0, 2560, 1400)
+            }
+        };
+        var items = new[]
+        {
+            new ProjectedItem
+            {
+                ItemId = "term",
+                Type = "terminal",
+                Enabled = true,
+                WindowHandling = "single",
+                LayoutMode = "absolute",
+                Rect = new RectInfo(100, 100, 500, 400),
+                Source = "fallback",
+                PlacementStatus = "fallback"
+            },
+            new ProjectedItem
+            {
+                ItemId = "browser",
+                Type = "app",
+                Enabled = true,
+                WindowHandling = "externalSession",
+                GeometryControlledByApp = true,
+                EditableGeometry = false,
+                GeometryNote = "External session — window positions are controlled by the application.",
+                LayoutMode = "external",
+                Rect = null,
+                FallbackRect = new RectInfo(700, 0, 600, 500),
+                Source = "external-session",
+                PlacementStatus = "external-session"
+            }
+        };
+
+        canvas.SetData(monitors, items, new RectInfo(0, 0, 2560, 1440), null);
+        canvas.Measure(new Size(1000, 700));
+        canvas.Arrange(new Rect(0, 0, 1000, 700));
+        canvas.Fit();
+
+        canvas.SelectItem(1);
+        Equal(1, canvas.SelectedItemIndex, "group remains selectable");
+        True(canvas.GetSelectedDisplayRect() is null, "group has no draggable rectangle");
+        True(canvas.SelectionAutomationText.Contains("controlled by the application", StringComparison.Ordinal), "canvas accessibility explains the group");
+        True(canvas.SelectionAutomationText.Contains("geometry editing is unavailable", StringComparison.Ordinal), "canvas accessibility states editing is unavailable");
+
+        canvas.SetDraftRects(new Dictionary<string, RectInfo>(StringComparer.Ordinal)
+        {
+            ["browser"] = new RectInfo(700, 0, 600, 500)
+        });
+        Equal(1, canvas.SelectedItemIndex, "draft overlay cannot select the group");
+        True(canvas.GetSelectedDisplayRect() is null, "draft overlay cannot create a group rectangle");
+
+        var browserHit = (int)InvokePrivate(canvas, "HitTestItem", canvas.Transform.WorldToScreen(new Point(800, 200)))!;
+        Equal(-1, browserHit, "group is excluded from canvas hit-testing");
+        var terminalHit = (int)InvokePrivate(canvas, "HitTestItem", canvas.Transform.WorldToScreen(new Point(200, 200)))!;
+        Equal(0, terminalHit, "ordinary item remains hit-testable");
+        return Task.CompletedTask;
+    }
+
+    private static async Task ExternalSessionAccessibility()
+    {
+        var scenario = ExternalSessionScenario();
+        using var client = CreateFakeClient(scenario, TimeSpan.FromSeconds(2));
+        using var session = new EditorSession(client);
+        using var vm = new EditorViewModel(session, false, "Medium");
+        await vm.LoadAsync();
+
+        var browser = vm.Items.First(item => item.Item.ItemId == "browser");
+        vm.SelectItem(browser);
+
+        True(browser.Display.Contains("external session", StringComparison.Ordinal), "item display names the external session");
+        True(vm.GeometryPolicyText.Contains("positions are controlled by the application", StringComparison.Ordinal), "policy text names the controlling application");
+        True(vm.GeometryPolicyText.Contains("Geometry editing is unavailable", StringComparison.Ordinal), "policy text names the disabled action");
+        Equal("external session", vm.DetailRows.First(row => row.Label == "Layout mode").Value, "details label the mode");
+        Equal("application", vm.DetailRows.First(row => row.Label == "Geometry owner").Value, "details name the owner");
+        Equal("unavailable (application-controlled)", vm.DetailRows.First(row => row.Label == "Geometry editing").Value, "details state editing is unavailable");
+        True(vm.DetailRows.First(row => row.Label == "External session").Value.Contains("controlled by the application", StringComparison.Ordinal), "details carry the explanation");
+    }
+
+    private static Dictionary<string, object?> ExternalSessionScenario()
+    {
+        var scenario = NormalScenario();
+        var projects = (Dictionary<string, object?>)scenario["projects"]!;
+        var main = (Dictionary<string, object?>)projects["main"]!;
+        var set = (Dictionary<string, object?>)main["set"]!;
+        var relativeLayout = new Dictionary<string, object?>
+        {
+            ["monitor"] = new Dictionary<string, object?> { ["identity"] = "path:TEST/RIGHT" },
+            ["basis"] = "workArea",
+            ["rect"] = new Dictionary<string, object?> { ["x"] = 0.1, ["y"] = 0.1, ["w"] = 0.4, ["h"] = 0.4 }
+        };
+
+        set["items"] = new object?[]
+        {
+            Item("term", "terminal", "fallback", Rect(-100, 20, 800, 600), "fallback", "absolute"),
+            Item("notes", "app", "fallback", Rect(100, 100, 500, 400), "fallback", "absolute"),
+            Item(
+                "browser",
+                "app",
+                "external-session",
+                null,
+                "external-session",
+                "external",
+                profileId: "docked",
+                profileEntry: Rect(900, 0, 600, 500),
+                fallbackRect: Rect(700, 0, 300, 400),
+                applyGeometry: false,
+                reachable: null,
+                windowHandling: "externalSession",
+                geometryNote: "External session — window positions are controlled by the application.",
+                relativeCompatibility: true)
+        };
+
+        var browserItem = (Dictionary<string, object?>)((object?[])set["items"]!)[2]!;
+        browserItem["relativeLayout"] = relativeLayout;
+        ((Dictionary<string, object?>)browserItem["compatibilityGeometry"]!)["relativeLayout"] = relativeLayout;
+
+        var readConfig = (Dictionary<string, object?>)scenario["readConfig"]!;
+        var document = (Dictionary<string, object?>)readConfig["document"]!;
+        var documentSets = (object?[])document["sets"]!;
+        var documentMain = (Dictionary<string, object?>)documentSets[0]!;
+
+        documentMain["windows"] = new object?[]
+        {
+            new Dictionary<string, object?>
+            {
+                ["id"] = "term",
+                ["type"] = "terminal",
+                ["enabled"] = true,
+                ["windowId"] = "DEVWS-R2C3-TERM",
+                ["path"] = @"C:\Windows",
+                ["elevated"] = true,
+                ["tabs"] = new object?[]
+                {
+                    new Dictionary<string, object?> { ["command"] = null, ["args"] = Array.Empty<object?>() }
+                },
+                ["activeTab"] = 0,
+                ["layout"] = Rect(-100, 20, 800, 600)
+            },
+            new Dictionary<string, object?>
+            {
+                ["id"] = "notes",
+                ["type"] = "app",
+                ["enabled"] = true,
+                ["match"] = new Dictionary<string, object?> { ["kind"] = "exe", ["value"] = "notes.exe" },
+                ["launch"] = new Dictionary<string, object?>
+                {
+                    ["kind"] = "exe",
+                    ["value"] = @"C:\Windows\System32\notepad.exe",
+                    ["args"] = Array.Empty<object?>()
+                },
+                ["instanceMode"] = "dedicated",
+                ["layout"] = Rect(100, 100, 500, 400)
+            },
+            new Dictionary<string, object?>
+            {
+                ["id"] = "browser",
+                ["type"] = "app",
+                ["enabled"] = true,
+                ["match"] = new Dictionary<string, object?> { ["kind"] = "exe", ["value"] = "firefox.exe" },
+                ["launch"] = new Dictionary<string, object?>
+                {
+                    ["kind"] = "exe",
+                    ["value"] = @"C:\Program Files\Mozilla Firefox\firefox.exe",
+                    ["args"] = Array.Empty<object?>()
+                },
+                ["instanceMode"] = "shared",
+                ["windowHandling"] = "externalSession",
+                ["layoutMode"] = "relative",
+                ["layoutRelative"] = relativeLayout,
+                ["layout"] = Rect(700, 0, 300, 400)
+            }
+        };
+
+        documentMain["layoutProfiles"] = new object?[]
+        {
+            new Dictionary<string, object?>
+            {
+                ["id"] = "docked",
+                ["match"] = new Dictionary<string, object?>
+                {
+                    ["mode"] = "exact",
+                    ["monitors"] = new object?[]
+                    {
+                        "path:TEST/LEFT@-1920,0,1920x1080",
+                        "path:TEST/RIGHT@0,0,2560x1440"
+                    }
+                },
+                ["layouts"] = new Dictionary<string, object?>
+                {
+                    ["browser"] = Rect(900, 0, 600, 500),
+                    ["term"] = Rect(-90, 30, 800, 600)
+                }
+            }
+        };
+
+        return scenario;
+    }
+
+    private static object? InvokePrivate(object target, string methodName, params object?[] args)
+    {
+        var method = target.GetType().GetMethod(
+            methodName,
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        True(method is not null, $"private method {methodName} exists");
+        return method!.Invoke(target, args);
     }
 
     private static async Task ViewModelRevisionMismatch()
@@ -2046,7 +2362,7 @@ internal static class Program
         string itemId,
         string type,
         string source,
-        Dictionary<string, object?> rect,
+        Dictionary<string, object?>? rect,
         string placementStatus,
         string layoutMode,
         string? profileId = null,
@@ -2060,22 +2376,35 @@ internal static class Program
         string? relativeReason = null,
         string? relativeMessage = null,
         bool applyGeometry = true,
-        bool? reachable = true)
+        bool? reachable = true,
+        string windowHandling = "single",
+        bool? geometryControlledByApp = null,
+        bool? editableGeometry = null,
+        string? geometryNote = null,
+        bool relativeCompatibility = false)
     {
         var isRelative = string.Equals(layoutMode, "relative", StringComparison.Ordinal);
+        var hasRelativeData = isRelative || relativeCompatibility;
+        var controlled = geometryControlledByApp ??
+                         string.Equals(windowHandling, "externalSession", StringComparison.OrdinalIgnoreCase);
         return new Dictionary<string, object?>
         {
             ["itemId"] = itemId,
             ["type"] = type,
             ["enabled"] = true,
+            ["windowHandling"] = windowHandling,
+            ["geometryControlledByApp"] = controlled,
+            ["editableGeometry"] = editableGeometry ?? !controlled,
+            ["geometryNote"] = geometryNote,
             ["layoutMode"] = layoutMode,
             ["rect"] = rect,
+            ["operationalRect"] = rect,
             ["source"] = source,
             ["profileId"] = profileId,
             ["profileMatched"] = profileId is not null,
             ["profileOverridesRelative"] = profileOverridesRelative,
             ["profileEntry"] = profileEntry,
-            ["relativeLayout"] = isRelative
+            ["relativeLayout"] = hasRelativeData
                 ? new Dictionary<string, object?>
                 {
                     ["monitor"] = new Dictionary<string, object?> { ["identity"] = "path:TEST/RIGHT" },
@@ -2091,6 +2420,17 @@ internal static class Program
             ["fallbackRect"] = fallbackRect ?? rect,
             ["fallbackReachable"] = fallbackReachable,
             ["fallbackUsed"] = fallbackUsed,
+            ["compatibilityGeometry"] = new Dictionary<string, object?>
+            {
+                ["kind"] = "stored-compatibility",
+                ["fallbackRect"] = fallbackRect ?? rect,
+                ["relativeLayout"] = hasRelativeData ? new Dictionary<string, object?> { ["basis"] = "workArea" } : null,
+                ["profileEntry"] = profileEntry,
+                ["profileId"] = profileId,
+                ["note"] = controlled
+                    ? "Stored fallback, relative and profile rectangles are compatibility data only."
+                    : null
+            },
             ["applyGeometry"] = applyGeometry,
             ["placementStatus"] = placementStatus,
             ["placementReason"] = placementStatus,

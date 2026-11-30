@@ -61,7 +61,9 @@ public sealed class ItemOption
     }
 
     public ProjectedItem Item { get; }
-    public string Display => $"{Item.ItemId}  [{Item.Type}]  {Item.Source}";
+    public string Display => Item.GeometryControlledByApp
+        ? $"{Item.ItemId}  [{Item.Type}]  external session (application-controlled)"
+        : $"{Item.ItemId}  [{Item.Type}]  {Item.Source}";
     public override string ToString() => Display;
 }
 
@@ -349,7 +351,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         ? $"{_draftConflictCode}: {_draftConflictMessage}"
         : "";
     public bool CanDiscardDraft => HasDraft && (IsDraftDirty || HasDraftConflict);
-    public bool CanEditGeometry => HasDraft && !HasDraftConflict && !_isBusy && _selectedItem is not null;
+    public bool CanEditGeometry => HasDraft && !HasDraftConflict && !_isBusy && _selectedItem is not null &&
+        !_selectedItem.Item.GeometryControlledByApp;
     public bool CanEditSelectedScope => CanEditGeometry &&
         (_selectedScope?.Kind != GeometryScopeKind.Relative || !_relativeCommitBlocked) &&
         (_selectedScope?.Kind != GeometryScopeKind.ProfileEntry || !_relativeCommitBlocked);
@@ -439,11 +442,18 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
                 return EmptyRectDictionary;
             }
 
-            var saved = _preview.SavedSet.Items.ToDictionary(item => item.ItemId, item => item.Rect, StringComparer.Ordinal);
+            var saved = _preview.SavedSet.Items
+                .Where(item => item.Rect is not null)
+                .ToDictionary(item => item.ItemId, item => item.Rect!, StringComparer.Ordinal);
             var proposed = new Dictionary<string, RectInfo>(StringComparer.Ordinal);
 
             foreach (var item in _preview.DraftSet.Items)
             {
+                if (item.Rect is null)
+                {
+                    continue;
+                }
+
                 if (!saved.TryGetValue(item.ItemId, out var savedRect) || !Equals(savedRect, item.Rect))
                 {
                     proposed[item.ItemId] = item.Rect;
@@ -454,7 +464,9 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         }
     }
     public string ScopeDescription => _selectedScope is null
-        ? "Select an item to edit its geometry."
+        ? (IsExternalSessionSelected
+            ? ExternalSessionNote
+            : "Select an item to edit its geometry.")
         : _selectedScope.Kind switch
         {
             GeometryScopeKind.AbsoluteFallback => $"Stored scope: item.layout (absolute fallback) for '{SelectedItem?.Item.ItemId}'",
@@ -462,6 +474,13 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             GeometryScopeKind.Relative => $"Stored scope: layoutRelative for '{SelectedItem?.Item.ItemId}' • anchor {RelativeAnchorSummary()}",
             _ => ""
         };
+    public bool IsExternalSessionSelected => _selectedItem?.Item.GeometryControlledByApp == true;
+    public string ExternalSessionNote =>
+        _selectedItem?.Item.GeometryNote ??
+        "External session — window positions are controlled by the application.";
+    public string GeometryPolicyText => IsExternalSessionSelected
+        ? "External session — window positions are controlled by the application. Geometry editing is unavailable; stored fallback/profile rectangles are compatibility data only."
+        : "";
     public string DraftValidationText => _draft is null
         ? "Draft: not loaded"
         : _draftValidation is null
@@ -543,6 +562,14 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             if (Set(ref _selectedItem, value))
             {
                 OnPropertyChanged(nameof(SelectedItem));
+                OnPropertyChanged(nameof(IsExternalSessionSelected));
+                OnPropertyChanged(nameof(ExternalSessionNote));
+                OnPropertyChanged(nameof(GeometryPolicyText));
+                OnPropertyChanged(nameof(CanEditGeometry));
+                OnPropertyChanged(nameof(CanEditSelectedScope));
+                OnPropertyChanged(nameof(CanConvertToRelative));
+                OnPropertyChanged(nameof(CanConvertToAbsolute));
+                OnPropertyChanged(nameof(ScopeDescription));
             }
         }
     }
@@ -793,6 +820,22 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
 
     public void RefreshEditFields()
     {
+        if (IsExternalSessionSelected)
+        {
+            EditX = "";
+            EditY = "";
+            EditW = "";
+            EditH = "";
+
+            OnPropertyChanged(nameof(CanEditGeometry));
+            OnPropertyChanged(nameof(CanEditSelectedScope));
+            OnPropertyChanged(nameof(CanConvertToRelative));
+            OnPropertyChanged(nameof(CanConvertToAbsolute));
+            OnPropertyChanged(nameof(ScopeDescription));
+            OnPropertyChanged(nameof(GeometryPolicyText));
+            return;
+        }
+
         var rect = GetScopeEditableRect();
 
         if (rect is null)
@@ -819,7 +862,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
 
     public RectInfo? GetScopeEditableRect()
     {
-        if (_draft is null || SelectedItem is null || SelectedScope is null)
+        if (_draft is null || SelectedItem is null || SelectedScope is null ||
+            SelectedItem.Item.GeometryControlledByApp)
         {
             return null;
         }
@@ -842,6 +886,12 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
     public async Task<bool> ApplyGeometryAsync(string xText, string yText, string wText, string hText)
     {
         ClearEditError();
+
+        if (IsExternalSessionSelected)
+        {
+            SetEditError(ExternalSessionNote + " Geometry editing is unavailable.");
+            return false;
+        }
 
         if (!CanEditSelectedScope)
         {
@@ -872,6 +922,12 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
     {
         ClearEditError();
 
+        if (IsExternalSessionSelected)
+        {
+            SetEditError(ExternalSessionNote + " Geometry editing is unavailable.");
+            return false;
+        }
+
         if (!CanEditSelectedScope)
         {
             SetEditError("The selected geometry scope cannot be committed in the current state.");
@@ -892,6 +948,12 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         if (_draft is null || SelectedItem is null || SelectedScope is null)
         {
             SetEditError("No editable geometry scope is selected.");
+            return false;
+        }
+
+        if (SelectedItem.Item.GeometryControlledByApp)
+        {
+            SetEditError(ExternalSessionNote + " Geometry editing is unavailable.");
             return false;
         }
 
@@ -1451,6 +1513,12 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
     {
         ClearEditError();
 
+        if (IsExternalSessionSelected)
+        {
+            SetEditError(ExternalSessionNote + " Mode conversion is unavailable.");
+            return;
+        }
+
         if (!CanConvertToRelative || _draft is null || SelectedItem is null)
         {
             SetEditError("The selected item is not an absolute item that can be converted to relative mode.");
@@ -1516,6 +1584,12 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
     public async Task ConvertToAbsoluteAsync()
     {
         ClearEditError();
+
+        if (IsExternalSessionSelected)
+        {
+            SetEditError(ExternalSessionNote + " Mode conversion is unavailable.");
+            return;
+        }
 
         if (!CanConvertToAbsolute || _draft is null || SelectedItem is null)
         {
@@ -1793,6 +1867,17 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             return;
         }
 
+        if (item.GeometryControlledByApp)
+        {
+            SelectedScope = null;
+            OnPropertyChanged(nameof(GeometryScopes));
+            OnPropertyChanged(nameof(ScopeDescription));
+            OnPropertyChanged(nameof(IsExternalSessionSelected));
+            OnPropertyChanged(nameof(ExternalSessionNote));
+            OnPropertyChanged(nameof(GeometryPolicyText));
+            return;
+        }
+
         var absoluteRect = _draft.GetAbsoluteLayout(item.ItemId);
         GeometryScopes.Add(new GeometryScopeOption(
             GeometryScopeKind.AbsoluteFallback,
@@ -1865,11 +1950,24 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         DetailRows.Add(new DetailRow("Item", item.ItemId));
         DetailRows.Add(new DetailRow("Type", item.Type));
         DetailRows.Add(new DetailRow("Enabled", YesNo(item.Enabled)));
-        DetailRows.Add(new DetailRow("Layout mode", item.LayoutMode));
-        DetailRows.Add(new DetailRow("Draft mode", _draft?.GetLayoutMode(item.ItemId) ?? item.LayoutMode));
-        DetailRows.Add(new DetailRow("Saved effective rect", item.Rect.Display));
+        DetailRows.Add(new DetailRow("Window handling", item.WindowHandling));
+        DetailRows.Add(new DetailRow("Layout mode", item.GeometryControlledByApp ? "external session" : item.LayoutMode));
+        DetailRows.Add(new DetailRow(
+            "Draft mode",
+            item.GeometryControlledByApp
+                ? "external session"
+                : _draft?.GetLayoutMode(item.ItemId) ?? item.LayoutMode));
+        DetailRows.Add(new DetailRow(
+            "Saved effective rect",
+            item.GeometryControlledByApp
+                ? "application-controlled (no DevWS rectangle)"
+                : item.Rect?.Display ?? "no verified geometry"));
         DetailRows.Add(new DetailRow("Placement source", item.Source));
         DetailRows.Add(new DetailRow("Placement status", $"{item.PlacementStatus} ({item.PlacementReason})"));
+        DetailRows.Add(new DetailRow("Geometry owner", item.GeometryControlledByApp ? "application" : "DevWS"));
+        DetailRows.Add(new DetailRow(
+            "Geometry editing",
+            item.GeometryControlledByApp ? "unavailable (application-controlled)" : "available"));
         var setProfile = _projectedSet?.ProfileMatch;
         DetailRows.Add(new DetailRow(
             "Set profile",
@@ -1881,16 +1979,28 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         DetailRows.Add(new DetailRow("Relative anchor", RelativeText(item)));
         DetailRows.Add(new DetailRow("Relative rect", item.RelativeRect?.Display ?? "—"));
         DetailRows.Add(new DetailRow("Relative reachability", YesNo(item.RelativeReachable)));
-        DetailRows.Add(new DetailRow("Fallback rect", item.FallbackRect?.Display ?? "—"));
+        DetailRows.Add(new DetailRow(
+            item.GeometryControlledByApp ? "Fallback rect (compatibility)" : "Fallback rect",
+            item.FallbackRect?.Display ?? "—"));
         DetailRows.Add(new DetailRow("Fallback used", YesNo(item.FallbackUsed)));
         DetailRows.Add(new DetailRow("Fallback reachable", YesNo(item.FallbackReachable)));
         DetailRows.Add(new DetailRow("Reachable", YesNo(item.Reachable)));
         DetailRows.Add(new DetailRow("Visible ratio", item.VisibleRatio is null ? "—" : $"{item.VisibleRatio:0.###}"));
         DetailRows.Add(new DetailRow("Apply geometry", YesNo(item.ApplyGeometry)));
 
+        if (item.GeometryControlledByApp)
+        {
+            DetailRows.Add(new DetailRow("Compatibility geometry", "stored fallback / relative / profile data only"));
+            DetailRows.Add(new DetailRow("External session", item.GeometryNote ?? ExternalSessionNote));
+        }
+
         DetailRows.Add(new DetailRow("Draft state", IsDraftDirty ? "UNSAVED — in memory only" : "clean"));
         DetailRows.Add(new DetailRow("Edit scope", SelectedScope?.Display ?? "—"));
-        DetailRows.Add(new DetailRow("Stored geometry", GetScopeEditableRect()?.Display ?? "—"));
+        DetailRows.Add(new DetailRow(
+            "Stored geometry",
+            item.GeometryControlledByApp
+                ? "compatibility only (not applied)"
+                : GetScopeEditableRect()?.Display ?? "—"));
         DetailRows.Add(new DetailRow(
             "Local draft",
             _draftPreviewRects.TryGetValue(item.ItemId, out var preview) ? preview.Display : "—"));
@@ -1916,12 +2026,12 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
 
         if (_preview is not null)
         {
-            DetailRows.Add(new DetailRow("Preview saved effective", previewSaved?.Rect.Display ?? "—"));
-            DetailRows.Add(new DetailRow("Preview proposed effective", previewDraft?.Rect.Display ?? "—"));
+            DetailRows.Add(new DetailRow("Preview saved effective", previewSaved?.Rect?.Display ?? "-"));
+            DetailRows.Add(new DetailRow("Preview proposed effective", previewDraft?.Rect?.Display ?? "-"));
             DetailRows.Add(new DetailRow(
                 "Effective placement changed",
                 previewSaved is null || previewDraft is null
-                    ? "—"
+                    ? "-"
                     : Equals(previewSaved.Rect, previewDraft.Rect) ? "no" : "yes"));
             DetailRows.Add(new DetailRow("Preview active source", previewDraft?.Source ?? "—"));
             DetailRows.Add(new DetailRow("Preview warnings", _preview.Warnings.Count.ToString()));
@@ -2075,6 +2185,9 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(CanEditSelectedScope));
         OnPropertyChanged(nameof(CanConvertToRelative));
         OnPropertyChanged(nameof(CanConvertToAbsolute));
+        OnPropertyChanged(nameof(IsExternalSessionSelected));
+        OnPropertyChanged(nameof(ExternalSessionNote));
+        OnPropertyChanged(nameof(GeometryPolicyText));
         OnPropertyChanged(nameof(DraftValidationText));
         OnPropertyChanged(nameof(IsDraftValid));
         OnPropertyChanged(nameof(ScopeDescription));

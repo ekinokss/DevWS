@@ -1417,6 +1417,128 @@ try {
         Stop-Backend -Process $warnProcess
     }
 
+    # External-session editor contract: projection, server-side refusal of
+    # crafted group geometry, and mixed-workspace preservation.
+    $externalRoot = New-TempRoot
+    $externalApp = [pscustomobject][ordered]@{
+        id = 'ext-browser'
+        type = 'app'
+        enabled = $true
+        match = [pscustomobject][ordered]@{ kind = 'exe'; value = 'firefox.exe' }
+        launch = [pscustomobject][ordered]@{ kind = 'exe'; value = 'C:\Program Files\Mozilla Firefox\firefox.exe'; args = @() }
+        instanceMode = 'shared'
+        windowHandling = 'externalSession'
+        layoutMode = 'relative'
+        layoutRelative = [pscustomobject][ordered]@{
+            monitor = [pscustomobject][ordered]@{ identity = 'path:DEVWS-R2C3/1' }
+            basis = 'workArea'
+            rect = [pscustomobject][ordered]@{ x = 0.1; y = 0.1; w = 0.4; h = 0.4 }
+        }
+        layout = [pscustomobject][ordered]@{ x = 700; y = 0; w = 300; h = 400 }
+    }
+    $externalConfig = New-Config -Windows @(
+        (New-Terminal -Id 'ext-term' -WindowId 'DEVWS-R2C3-TERM' -Layout ([pscustomobject][ordered]@{ x = -90; y = 30; w = 800; h = 600 })),
+        $externalApp
+    ) -Profiles @(
+        (New-Profile -Id 'r2c3' -Tokens @('path:DEVWS-R2C3/1@0,0,1920x1080') -Layouts @{
+            'ext-term'    = [pscustomobject][ordered]@{ x = -90; y = 30; w = 800; h = 600 }
+            'ext-browser' = [pscustomobject][ordered]@{ x = 900; y = 0; w = 600; h = 500 }
+        })
+    )
+    $externalPath = Write-TestConfig -Config $externalConfig -Directory $externalRoot
+    $externalProcess = Start-Backend -ConfigPath $externalPath
+
+    try {
+        $externalInspect = Send-Request -Process $externalProcess -Id 'ex-i' -Op 'inspect'
+        $externalBase = [string]$externalInspect.result.config.sha256
+        $externalRead = Send-Request -Process $externalProcess -Id 'ex-r' -Op 'read-config' -Params @{ expectedSha256 = $externalBase }
+        $externalDocument = ($externalRead.result.document | ConvertTo-Json -Depth 40 | ConvertFrom-Json)
+        $externalProject = Send-Request -Process $externalProcess -Id 'ex-p' -Op 'project'
+
+        $browserItem = @($externalProject.result.set.items | Where-Object { $_.itemId -eq 'ext-browser' })[0]
+        $termItem = @($externalProject.result.set.items | Where-Object { $_.itemId -eq 'ext-term' })[0]
+        Assert-True ($null -ne $browserItem) 'external group is projected'
+        Assert-Equal 'externalSession' ([string]$browserItem.windowHandling) 'projection exposes windowHandling'
+        Assert-Equal $true ([bool]$browserItem.geometryControlledByApp) 'projection marks application-controlled geometry'
+        Assert-Equal $false ([bool]$browserItem.editableGeometry) 'projection marks group geometry non-editable'
+        Assert-True ($null -eq $browserItem.rect) 'projection does not fabricate a group rectangle'
+        Assert-True ($null -eq $browserItem.operationalRect) 'projection has no operational group rectangle'
+        Assert-Equal 300 ([int]$browserItem.fallbackRect.w) 'fallback compatibility geometry preserved'
+        Assert-Equal 0.4 ([double]$browserItem.relativeLayout.rect.w) 'relative compatibility geometry preserved'
+        Assert-Equal 'r2c3' ([string]@($browserItem.profileEntries)[0].profileId) 'all stored profile entries are exposed'
+        Assert-Equal 900 ([int]@($browserItem.profileEntries)[0].rect.x) 'stored profile compatibility geometry preserved'
+        Assert-Equal 'stored-compatibility' ([string]$browserItem.compatibilityGeometry.kind) 'compatibility geometry is distinguished'
+        Assert-Equal 'single' ([string]$termItem.windowHandling) 'ordinary items project the single policy'
+        Assert-Equal $true ([bool]$termItem.editableGeometry) 'ordinary items remain editable'
+
+        $browserIndex = -1
+        $termIndex = -1
+        for ($i = 0; $i -lt @($externalDocument.sets[0].windows).Count; $i++) {
+            if ([string]$externalDocument.sets[0].windows[$i].id -eq 'ext-browser') { $browserIndex = $i }
+            if ([string]$externalDocument.sets[0].windows[$i].id -eq 'ext-term') { $termIndex = $i }
+        }
+        Assert-True ($browserIndex -ge 0 -and $termIndex -ge 0) 'external fixture item indices resolved'
+
+        $before = Get-FileSha $externalPath
+        $rejections = @(
+            @{ Id = 'ex-abs'; Name = 'absolute fallback'; Mutate = { param($d) $d.sets[0].windows[$browserIndex].layout.x = 5 }; Path = 'layout' }
+            @{ Id = 'ex-rel'; Name = 'relative geometry'; Mutate = { param($d) $d.sets[0].windows[$browserIndex].layoutRelative.rect.x = 0.25 }; Path = 'layoutRelative' }
+            @{ Id = 'ex-mode'; Name = 'layout mode'; Mutate = { param($d) $d.sets[0].windows[$browserIndex].layoutMode = 'absolute'; $d.sets[0].windows[$browserIndex].PSObject.Properties.Remove('layoutRelative') }; Path = 'layoutMode' }
+            @{ Id = 'ex-prof'; Name = 'profile geometry'; Mutate = { param($d) $d.sets[0].layoutProfiles[0].layouts.'ext-browser'.x = 910 }; Path = 'layoutProfiles' }
+        )
+
+        foreach ($case in $rejections) {
+            $draft = ($externalDocument | ConvertTo-Json -Depth 40 | ConvertFrom-Json)
+            & $case.Mutate $draft
+            $response = Send-Request -Process $externalProcess -Id ([string]$case.Id) -Op 'preview' -Params @{
+                draft = $draft
+                baseSha256 = $externalBase
+            }
+
+            Assert-Equal 'external-session-geometry' ([string]$response.error.code) ("server rejects crafted {0} mutation" -f $case.Name)
+            Assert-Contains ([string]$response.error.details.path) $case.Path ("rejection names the {0} path" -f $case.Name)
+            Assert-Equal $before (Get-FileSha $externalPath) ("rejected {0} leaves canonical bytes unchanged" -f $case.Name)
+            Assert-True (-not (Test-Path -LiteralPath "$externalPath.tmp")) ("rejected {0} leaves no temporary file" -f $case.Name)
+        }
+
+        # The save operation independently rejects the same crafted mutation.
+        $craftedSaveDraft = ($externalDocument | ConvertTo-Json -Depth 40 | ConvertFrom-Json)
+        $craftedSaveDraft.sets[0].windows[$browserIndex].layout.y = 9
+        $craftedSave = Send-Request -Process $externalProcess -Id 'ex-save-group' -Op 'save' -Params @{
+            draft = $craftedSaveDraft
+            baseSha256 = $externalBase
+            confirm = $true
+        }
+        Assert-Equal 'external-session-geometry' ([string]$craftedSave.error.code) 'crafted save of group geometry is refused'
+        Assert-Equal $before (Get-FileSha $externalPath) 'crafted group save leaves canonical bytes unchanged'
+        Assert-True (-not (Test-Path -LiteralPath "$externalPath.tmp")) 'crafted group save leaves no temporary file'
+
+        # Ordinary terminal geometry remains editable in the same mixed set.
+        $mixedDraft = ($externalDocument | ConvertTo-Json -Depth 40 | ConvertFrom-Json)
+        $mixedDraft.sets[0].windows[$termIndex].layout.x = -50
+        $mixedPreview = Send-Request -Process $externalProcess -Id 'ex-mp' -Op 'preview' -Params @{ draft = $mixedDraft; baseSha256 = $externalBase }
+        Assert-True $mixedPreview.ok 'mixed terminal preview succeeds'
+        $mixedSave = Send-Request -Process $externalProcess -Id 'ex-ms' -Op 'save' -Params @{ draft = $mixedDraft; baseSha256 = $externalBase; confirm = $true }
+        Assert-True $mixedSave.ok 'mixed terminal save succeeds'
+
+        $persisted = Read-DevWSConfigFile -Path $externalPath
+        $persistedBrowser = @($persisted.sets[0].windows | Where-Object { $_.id -eq 'ext-browser' })[0]
+        $persistedTerm = @($persisted.sets[0].windows | Where-Object { $_.id -eq 'ext-term' })[0]
+        Assert-Equal -50 ([int]$persistedTerm.layout.x) 'ordinary terminal geometry persisted'
+        Assert-Equal 700 ([int]$persistedBrowser.layout.x) 'group fallback geometry untouched'
+        Assert-Equal 300 ([int]$persistedBrowser.layout.w) 'group fallback width untouched'
+        Assert-Equal 0.1 ([double]$persistedBrowser.layoutRelative.rect.x) 'group relative geometry untouched'
+        Assert-Equal 900 ([int]$persisted.sets[0].layoutProfiles[0].layouts.'ext-browser'.x) 'group profile geometry untouched'
+        Assert-Equal 'externalSession' ([string]$persistedBrowser.windowHandling) 'windowHandling preserved'
+        Assert-Equal 'shared' ([string]$persistedBrowser.instanceMode) 'instance mode preserved'
+
+        Send-Request -Process $externalProcess -Id 'ex-x' -Op 'shutdown' | Out-Null
+        $externalProcess.WaitForExit(10000) | Out-Null
+    }
+    finally {
+        Stop-Backend -Process $externalProcess
+    }
+
     # Profile-entry and relative saves use the host topology when available. The
     # pure preview tests above already cover resolver behavior with synthetic
     # topology; here the same shapes are persisted through the backend.

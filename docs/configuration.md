@@ -275,10 +275,10 @@ windows; a present group is never launched again, moved or given a primary HWND.
 an explicit no-op for a group with a diagnostic, and conflict/ownership errors refuse the app
 operation. Other workspace items keep their existing launch, placement and focus behavior.
 
-> **Implementation status (R2-C2).** Configuration, status, geometry capture, launch and focus
-> are integrated for external-session groups. Editor annotations and current-desktop capture
-> are not integrated yet. `ws show-layout` is read-only, and Firefox remains responsible for its
-> own tabs and session restoration.
+> **Implementation status (R2-C3).** Configuration, status, geometry capture, launch, focus
+> and the visual editor are integrated for external-session groups. Current-desktop capture
+> is not integrated yet. Firefox remains responsible for its own tabs and session
+> restoration.
 
 ## 8. Layout
 

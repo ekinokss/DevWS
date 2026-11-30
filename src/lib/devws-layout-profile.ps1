@@ -513,7 +513,7 @@ function Get-DevWSEffectiveLayout {
                 ProfileId                 = $null
                 ProfileMatched            = $false
                 ProfileOverridesRelative  = $false
-                RelativeLayout            = $null
+                RelativeLayout            = Get-DevWSProperty -Object $item -Name "layoutRelative"
                 RelativeStatus            = "not-applicable"
                 RelativeReason            = $null
                 RelativeMessage           = $null

@@ -243,7 +243,7 @@
                 <ListBox x:Name="ItemList" Grid.Row="5" Margin="0,0,0,8"
                          ItemsSource="{Binding Items}" SelectionChanged="ItemList_SelectionChanged"
                          AutomationProperties.Name="Configured item list"
-                         AutomationProperties.HelpText="Use arrow keys to select an item; select an item to inspect and edit its geometry." />
+                         AutomationProperties.HelpText="Use arrow keys to select an item; select an item to inspect its geometry. Items labeled external session are application-controlled and are not geometry-editable." />
 
                 <GroupBox Grid.Row="6" Header="Edit geometry — in-memory draft only"
                           BorderBrush="#3A3A42" Foreground="#EBEBF0" Padding="6" Margin="0,0,0,6">
@@ -258,6 +258,11 @@
                         </DockPanel>
                         <TextBlock Text="{Binding ScopeDescription}" Foreground="#A5AAB4" TextWrapping="Wrap"
                                    Margin="0,0,0,6" AutomationProperties.Name="Geometry scope description" />
+                        <TextBlock Text="{Binding GeometryPolicyText}" Foreground="#FFD479" TextWrapping="Wrap"
+                                   Margin="0,0,0,6" FontWeight="SemiBold"
+                                   Visibility="{Binding IsExternalSessionSelected, Converter={StaticResource BoolToVisibility}}"
+                                   AutomationProperties.Name="External session window policy"
+                                   AutomationProperties.HelpText="{Binding GeometryPolicyText}" />
 
                         <Grid Margin="0,0,0,6">
                             <Grid.ColumnDefinitions>

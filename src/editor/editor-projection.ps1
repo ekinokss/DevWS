@@ -703,17 +703,49 @@ function Get-EditorProjection {
             $null
         }
 
+        $windowHandling = [string]$item.WindowHandling
+
+        if ([string]::IsNullOrWhiteSpace($windowHandling)) {
+            $windowHandling = 'single'
+        }
+
+        $geometryControlledByApp = ($windowHandling -ceq 'externalSession')
+        $geometryNote = if ($geometryControlledByApp) {
+            'External session — window positions are controlled by the application.'
+        } else {
+            $null
+        }
+
+        $profileEntries = [System.Collections.Generic.List[object]]::new()
+
+        foreach ($profileObject in @(Get-DevWSLayoutProfiles -Set $Set)) {
+            $entry = Get-DevWSLayoutProfileEntry -Profile $profileObject -ItemId ([string]$item.ItemId)
+
+            if ($null -ne $entry) {
+                $profileEntries.Add([pscustomobject][ordered]@{
+                    profileId = [string]$profileObject.id
+                    rect      = $entry
+                }) | Out-Null
+            }
+        }
+
         $items.Add([pscustomobject][ordered]@{
             itemId                    = [string]$item.ItemId
             type                      = [string]$item.Type
             enabled                   = [bool]$item.Enabled
+            windowHandling            = $windowHandling
+            geometryControlledByApp   = $geometryControlledByApp
+            editableGeometry          = (-not $geometryControlledByApp)
+            geometryNote              = $geometryNote
             layoutMode                = [string]$item.LayoutMode
             rect                      = $item.Rect
+            operationalRect           = $item.Rect
             source                    = [string]$item.Source
             profileId                 = $item.ProfileId
             profileMatched            = [bool]$item.ProfileMatched
             profileOverridesRelative  = [bool]$item.ProfileOverridesRelative
             profileEntry              = $profileEntry
+            profileEntries            = @($profileEntries.ToArray())
             relativeLayout            = $item.RelativeLayout
             relativeStatus            = [string]$item.RelativeStatus
             relativeReason            = $item.RelativeReason
@@ -723,6 +755,19 @@ function Get-EditorProjection {
             fallbackRect              = $item.FallbackRect
             fallbackReachable         = $item.FallbackReachable
             fallbackUsed              = [bool]$item.FallbackUsed
+            compatibilityGeometry     = [pscustomobject][ordered]@{
+                kind           = 'stored-compatibility'
+                fallbackRect   = $item.FallbackRect
+                relativeLayout = $item.RelativeLayout
+                profileEntry   = $profileEntry
+                profileId      = $item.ProfileId
+                profileEntries = @($profileEntries.ToArray())
+                note           = if ($geometryControlledByApp) {
+                    'Stored fallback, relative and profile rectangles are compatibility data only. DevWS does not apply them to an external-session application.'
+                } else {
+                    $null
+                }
+            }
             applyGeometry             = [bool]$item.ApplyGeometry
             placementStatus           = [string]$item.PlacementStatus
             placementReason           = [string]$item.PlacementReason
@@ -1009,6 +1054,50 @@ function Test-EditorAllowedMutationPath {
     return $false
 }
 
+function Get-EditorExternalSessionGeometryTarget {
+    # Resolve the CANONICAL item addressed by an allowed geometry path and
+    # return it only when its authoritative windowHandling is externalSession.
+    # The client's declaration is never consulted.
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)]$CanonicalSet,
+        [Parameter(Mandatory)][int]$TargetSetIndex
+    )
+
+    $prefix = "/sets/$TargetSetIndex"
+    $canonicalItems = @($CanonicalSet.windows)
+    $item = $null
+
+    if ($Path -match "^$prefix/windows/(\d+)/(?:layout(?:/|$)|layoutMode(?:$|/)|layoutRelative(?:$|/))") {
+        $index = [int]$Matches[1]
+
+        if ($index -ge 0 -and $index -lt $canonicalItems.Count) {
+            $item = $canonicalItems[$index]
+        }
+    }
+    elseif ($Path -match "^$prefix/layoutProfiles/\d+/layouts/([^/]+)(?:/|$)") {
+        $itemId = ([string]$Matches[1]).Replace('~1', '/').Replace('~0', '~')
+
+        foreach ($candidate in $canonicalItems) {
+            if ($null -ne $candidate -and
+                ([string](Get-DevWSProperty -Object $candidate -Name 'id')) -ieq $itemId) {
+                $item = $candidate
+                break
+            }
+        }
+    }
+
+    if ($null -eq $item) {
+        return $null
+    }
+
+    if ((Get-DevWSAppWindowHandling -Item $item) -eq 'externalSession') {
+        return $item
+    }
+
+    return $null
+}
+
 function Get-EditorDraftAudit {
     param(
         [Parameter(Mandatory)]$CanonicalConfig,
@@ -1048,8 +1137,25 @@ function Get-EditorDraftAudit {
     Compare-EditorJson -Left $canonical -Right $draft -Path '' -Differences $differences
     $violations = [System.Collections.Generic.List[object]]::new()
     $requiresTopology = $false
+    $canonicalSet = @($canonical.sets)[$targetIndex]
 
     foreach ($difference in $differences) {
+        $externalTarget = Get-EditorExternalSessionGeometryTarget `
+            -Path ([string]$difference.path) `
+            -CanonicalSet $canonicalSet `
+            -TargetSetIndex $targetIndex
+
+        if ($null -ne $externalTarget) {
+            $violations.Add([pscustomobject][ordered]@{
+                path   = [string]$difference.path
+                reason = 'external-session-geometry'
+                itemId = [string](Get-DevWSProperty -Object $externalTarget -Name 'id')
+                before = $difference.before
+                after  = $difference.after
+            }) | Out-Null
+            continue
+        }
+
         if (-not (Test-EditorAllowedMutationPath -Path ([string]$difference.path) -TargetSetIndex $targetIndex)) {
             $violations.Add($difference) | Out-Null
             continue
@@ -1096,6 +1202,31 @@ function Get-EditorDraftAudit {
         $itemIndex++
     }
 
+    $externalViolations = @($violations | Where-Object {
+        [string](Get-DevWSProperty -Object $_ -Name 'reason') -eq 'external-session-geometry'
+    })
+
+    if ($externalViolations.Count -gt 0) {
+        $first = $externalViolations[0]
+
+        return [pscustomobject][ordered]@{
+            Ok              = $false
+            Code            = 'external-session-geometry'
+            Message         = "The draft modifies geometry for external-session item '$([string]$first.itemId)'. Window positions for this application are controlled by the application, not by DevWS. Nothing was saved."
+            Details         = [ordered]@{
+                path           = [string]$first.path
+                reason         = 'external-session-geometry'
+                differenceReason = 'value'
+                itemId         = [string]$first.itemId
+                targetSetId    = $SetId
+                allowedScopes  = @('geometry', 'relative-geometry', 'existing-profile-entry-geometry')
+            }
+            Diff            = @()
+            Violations      = @($externalViolations)
+            RequiresTopology = $false
+        }
+    }
+
     if ($violations.Count -gt 0) {
         $first = $violations[0]
         $reasonCode = switch ([string]$first.reason) {
@@ -1103,6 +1234,7 @@ function Get-EditorDraftAudit {
             'presence'     { 'structural-identity' }
             'array-length' { 'structural-identity' }
             'mode-incoherent' { 'mode-incoherent' }
+            'external-session-geometry' { 'external-session-geometry' }
             default        { 'field-not-allowed' }
         }
 

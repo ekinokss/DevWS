@@ -87,6 +87,31 @@ public sealed class WorkspaceCanvas : FrameworkElement
     public long RenderCount { get; private set; }
     public int CachedTextCount => _textCache.Count;
 
+    public string SelectionAutomationText
+    {
+        get
+        {
+            var selectedItem = SelectedItemIndex >= 0 && SelectedItemIndex < _items.Count
+                ? _items[SelectedItemIndex]
+                : null;
+
+            if (selectedItem is null)
+            {
+                return "No item selected.";
+            }
+
+            if (selectedItem.GeometryControlledByApp)
+            {
+                return $"Selected {selectedItem.ItemId} (external session). Window positions are controlled by the application; geometry editing is unavailable.";
+            }
+
+            var rect = GetSelectedDisplayRect();
+            return rect is null
+                ? $"Selected {selectedItem.ItemId} with no verified rectangle."
+                : $"Selected {selectedItem.ItemId} at {rect.Display}.";
+        }
+    }
+
     public event EventHandler? SelectionChanged;
     public event EventHandler<Point>? PointerWorldChanged;
     public event EventHandler<RectInfo>? DraftRectChanging;
@@ -203,6 +228,11 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
         var item = _items[SelectedItemIndex];
 
+        if (item.GeometryControlledByApp)
+        {
+            return null;
+        }
+
         if (_interactiveRect is not null)
         {
             return _interactiveRect;
@@ -262,10 +292,22 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
         var draftCount = _draftRects.Count;
         var previewCount = _previewRects.Count;
+        var externalCount = _items.Count(item => item.GeometryControlledByApp);
         var header = $"{_monitors.Count} monitors  |  {_items.Count} items  |  {Transform.Describe()}" +
+                     (externalCount > 0 ? $"  |  {externalCount} external session" : "") +
                      (draftCount > 0 ? $"  |  {draftCount} local draft" : "") +
                      (previewCount > 0 ? $"  |  {previewCount} preview change(s)" : "");
         DrawText(drawingContext, header, new Point(12, 8), 12, MutedTextBrush);
+
+        if (externalCount > 0)
+        {
+            DrawText(
+                drawingContext,
+                "External session items are not drawn: window positions are controlled by the application.",
+                new Point(12, 26),
+                11,
+                WarningBrush);
+        }
         DrawText(
             drawingContext,
             previewCount > 0
@@ -275,13 +317,9 @@ public sealed class WorkspaceCanvas : FrameworkElement
             11,
             MutedTextBrush);
 
-        var selectedRect = GetSelectedDisplayRect();
         AutomationProperties.SetHelpText(
             this,
-            $"Workspace canvas. {Transform.Describe()}. " +
-            (selectedRect is null
-                ? "No item selected."
-                : $"Selected {_items[SelectedItemIndex].ItemId} at {selectedRect.Display}."));
+            $"Workspace canvas. {Transform.Describe()}. {SelectionAutomationText}");
 
         renderWatch.Stop();
         RecordRender(renderWatch);
@@ -342,6 +380,13 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
     private void DrawItem(DrawingContext drawingContext, ProjectedItem item, int index)
     {
+        if (item.GeometryControlledByApp || item.Rect is null)
+        {
+            // External-session items are intentionally not drawn as positioned
+            // rectangles; they remain selectable from the item list.
+            return;
+        }
+
         var savedRect = WorldRectToScreen(item.Rect.ToRect());
         var selected = index == SelectedItemIndex;
         _draftRects.TryGetValue(item.ItemId, out var draftRect);
@@ -794,13 +839,19 @@ public sealed class WorkspaceCanvas : FrameworkElement
         for (var index = _items.Count - 1; index >= 0; index--)
         {
             var item = _items[index];
+
+            if (item.GeometryControlledByApp)
+            {
+                continue;
+            }
+
             var rect = _draftRects.TryGetValue(item.ItemId, out var draft)
                 ? draft
                 : _previewRects.TryGetValue(item.ItemId, out var preview)
                     ? preview
                     : item.Rect;
 
-            if (rect.ToRect().Contains(world))
+            if (rect is not null && rect.ToRect().Contains(world))
             {
                 return index;
             }
@@ -832,7 +883,7 @@ public sealed class WorkspaceCanvas : FrameworkElement
         }
 
         var rects = _monitors.Select(monitor => monitor.MonitorRect)
-            .Concat(_items.Select(item => item.Rect))
+            .Concat(_items.Where(item => !item.GeometryControlledByApp && item.Rect is not null).Select(item => item.Rect!))
             .Concat(_draftRects.Values)
             .Concat(_previewRects.Values)
             .ToList();
