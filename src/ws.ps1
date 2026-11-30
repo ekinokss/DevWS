@@ -332,6 +332,33 @@ function Invoke-DevWSFocus {
         $initialAppProbe = @(Get-DevWSAppWindowProbe -Config $context.Config)
 
         foreach ($app in $apps) {
+            $appRef = "$($target.SetId)/$([string]$app.id)"
+
+            if ((Get-DevWSAppWindowHandling -Item $app) -eq "externalSession") {
+                $group = Resolve-DevWSAppWindowGroup `
+                    -Probed $initialAppProbe `
+                    -SetId $target.SetId `
+                    -ItemId ([string]$app.id) `
+                    -Match $app.match `
+                    -WindowHandling "externalSession"
+
+                switch ([string]$group.Status) {
+                    "present" {
+                        Write-Host ("App '{0}' is an external-session group ({1} window(s)); focus is a no-op because the application controls its window positions." -f $appRef, [int]$group.WindowCount) -ForegroundColor DarkGray
+                    }
+
+                    "missing" {
+                        Write-Host ("App '{0}' is an external-session group with no visible matching windows; nothing to focus." -f $appRef) -ForegroundColor DarkGray
+                    }
+
+                    default {
+                        throw $group.Message
+                    }
+                }
+
+                continue
+            }
+
             $hwnd = Resolve-DevWSAppLifecycleWindow `
                 -Config $context.Config `
                 -SetId $target.SetId `
@@ -340,7 +367,7 @@ function Invoke-DevWSFocus {
                 -InitialProbe $initialAppProbe
 
             if ($hwnd -gt 0) {
-                Focus-DevWSWindowHwnd -Hwnd $hwnd -Context "app '$($target.SetId)/$($app.id)'"
+                Focus-DevWSWindowHwnd -Hwnd $hwnd -Context "app '$appRef'"
             }
         }
     }

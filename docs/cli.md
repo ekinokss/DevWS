@@ -77,8 +77,9 @@ ignore it.
 Ensure all enabled items exist and restore their saved layout.
 
 - Existing terminal sessions are preserved; only missing items are created.
+- An `externalSession` app is never moved or assigned a primary window. A present group is left untouched; a genuinely missing group is launched at most once and accepted with one or more visible windows. Conflict/ownership errors refuse that app without launching.
 - Placement uses the effective layout: the exact topology layout profile when the current monitors match one, otherwise each item's fallback layout.
-- A profile-aware set refuses the launch before any side effect when the topology is unsafe or a matched profile rectangle is unreachable; an unreachable fallback rectangle is reported and that item is left unmoved.
+- A profile-aware set refuses the launch before any side effect when the topology is unsafe or a matched profile rectangle is unreachable; an unreachable fallback rectangle is reported and that item is left unmoved. A group's stored geometry never participates in this decision.
 - No monitor watcher and no automatic retile: the next explicit launch observes a new topology.
 - Omitting [set] uses defaultSet.
 
@@ -93,6 +94,7 @@ ws launch secondary
 Bring existing items forward without creating or repositioning anything.
 
 - Does not launch missing items and does not move or resize windows.
+- An `externalSession` group is an explicit no-op: DevWS never chooses or activates one of its windows. A present or missing group produces a diagnostic; conflict/ownership errors refuse the app operation. Other apps and terminals still focus normally.
 
 ```powershell
 ws focus

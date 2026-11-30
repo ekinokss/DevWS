@@ -198,18 +198,33 @@ no canonical write or profile creation.
 
 `ws show-layout` annotates the group as `external session — positions controlled by the
 application` and displays no effective rectangle for it; it never presents the stored fallback
-as a live Firefox position. Launch and focus integration remains a later round; see
-[configuration.md](configuration.md) for the current implementation status.
+as a live Firefox position.
+
+Launch integrates the group classifier into the canonical app lifecycle. A present group is
+never launched again, moved, resized, minimized or closed. A group pending at prepare is
+reclassified from one fresh probe immediately before the launch decision: a group that
+appeared is left untouched, one that disappeared may be launched once, and conflict/ownership
+errors refuse that app without launching. Finalization accepts one or more eligible visible
+windows; it never requires a new PID or a distinct primary window. A timeout returns a bounded
+failure and schedules no retry. Focus treats a group as an explicit no-op with a diagnostic and
+never activates one member arbitrarily.
+
+Placement protection is enforced at every layer: the frozen lifecycle plan records groups with
+`ApplyGeometry=false`, plan validation refuses a group record that would apply geometry,
+terminal placement transport ignores groups, and the app kick/finalize paths guard on
+`windowHandling` before any move. Ordinary managed apps retain their geometry, relative-layout,
+topology and ownership protections. Empty/single-policy semantics are unchanged: two unowned
+matching windows still cause ambiguity for a legacy single-window app.
 
 Freshness is operation-specific. `ws status` takes one fresh tolerant window enumeration per
 invocation because presence and count are its output; a failed or corrupt observation is
-reported as `error`/`conflict`, never as a false success. `ws save` and `ws save-layout` need
-no group snapshot at all: the group is excluded by policy before app enumeration, so a
-disappearing or multi-window browser cannot turn terminal capture into a false failure or a
-false success. Managed single-window apps and terminals still require the existing fresh
-capture and all-or-nothing gates. `ws show-layout` is configuration-only and reads no live
-windows. A future launch/focus transaction will need a fresh group snapshot; no stale status
-or layout model may be reused for it.
+reported as `error`/`conflict`, never as a false success. `ws focus` takes one shared probe for
+the whole app pass. `ws launch` classifies from its prepare snapshot, refreshes pending apps
+once, rechecks every group from one fresh probe immediately before the launch decision, and
+polls groups with one shared probe per finalization tick. `ws save` and `ws save-layout` need
+no group snapshot at all: the group is excluded by policy before app enumeration. `ws
+show-layout` is configuration-only and reads no live windows. No stale status or layout model
+is reused for a launch or focus decision.
 
 ## 6. Lifecycle semantics
 

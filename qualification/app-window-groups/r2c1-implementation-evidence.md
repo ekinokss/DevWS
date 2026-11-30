@@ -1,5 +1,9 @@
 # R2-C1 implementation evidence — external-session status and geometry capture
 
+> **Historical round evidence.** This document records R2-C1 (status and geometry capture).
+> Launch and focus were subsequently integrated in R2-C2; see
+> `r2c2-implementation-evidence.md` for the current lifecycle behavior.
+
 **Status:** offline implementation and test evidence only. No production deployment,
 packaging, release, tag or `main` merge was performed.
 

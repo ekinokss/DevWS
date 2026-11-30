@@ -24,4 +24,4 @@ foreach ($area in $required) {
     }
 }
 Write-Output "CONTRACT MATRIX PASS: $($scenarios.Count) unique scenarios spanning $($required.Count) required areas."
-Write-Output "WARNING: Design-vector validation ONLY; runtime launch/focus multi-window integration and desktop capture NOT IMPLEMENTED / NOT TESTED."
+Write-Output "WARNING: Design-vector validation ONLY; live Firefox qualification and desktop capture NOT TESTED."

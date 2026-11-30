@@ -57,6 +57,35 @@ function Get-DevWSLifecycleTopologyRefusalMessage {
     }
 }
 
+function New-DevWSLifecycleExternalSessionItem {
+    # A frozen placement record for an application-managed group. It exists so
+    # plan validation can account for every target item, but it can NEVER
+    # authorize geometry: ApplyGeometry is false and the consumers guard on
+    # WindowHandling as well.
+    param(
+        [Parameter(Mandatory)][string]$ItemId,
+        [Parameter(Mandatory)][string]$Type
+    )
+
+    return [pscustomobject]@{
+        ItemId           = $ItemId
+        Type             = $Type
+        WindowHandling   = "externalSession"
+        Source           = "external-session"
+        ProfileId        = $null
+        ApplyGeometry    = $false
+        Layout           = $null
+        Reachable        = $null
+        VisibleRatio     = $null
+        VisibleWidth     = $null
+        VisibleHeight    = $null
+        PlacementStatus  = "external-session"
+        PlacementReason  = "application-controlled"
+        RelativeRect     = $null
+        FallbackUsed     = $false
+    }
+}
+
 function New-DevWSLifecycleLayoutPlan {
     # One frozen, read-only lifecycle placement decision for one explicit
     # operation. See the file header for the full policy.
@@ -128,11 +157,16 @@ function New-DevWSLifecycleLayoutPlan {
 
     $profileAware  = Test-DevWSSetHasLayoutProfiles -Set $setValue
     $relativeTarget = $false
+    $externalTargetCount = 0
 
     foreach ($window in @($targetItems)) {
+        if ([string]$window.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $window) -eq "externalSession") {
+            $externalTargetCount++
+            continue
+        }
+
         if ((Get-DevWSProperty -Object $window -Name "layoutMode") -ceq "relative") {
             $relativeTarget = $true
-            break
         }
     }
 
@@ -152,6 +186,32 @@ function New-DevWSLifecycleLayoutPlan {
         }
     }
 
+    # ---- only application-managed groups: no DevWS placement at all --------
+    # A groups-only workspace must launch the application even when the monitor
+    # topology is unusable; no profile or relative geometry may block it. The
+    # records keep the plan complete for API validation and are always
+    # ApplyGeometry=false.
+    if ($externalTargetCount -eq $targetItems.Count) {
+        $externalItems = [System.Collections.Generic.List[object]]::new()
+
+        foreach ($window in $targetItems) {
+            $externalItems.Add((New-DevWSLifecycleExternalSessionItem -ItemId ([string]$window.id) -Type ([string]$window.type))) | Out-Null
+        }
+
+        return [pscustomobject]@{
+            SetId               = $setIdValue
+            ProfileAware        = $profileAware
+            RelativeAware       = $false
+            Source              = "external-session"
+            ProfileId           = $null
+            Reason              = "external-session"
+            TopologySignature   = $null
+            TopologyFingerprint = $null
+            Items               = @($externalItems.ToArray())
+            Warnings            = @()
+        }
+    }
+
     # ---- profile-free, all-absolute: the hard legacy fast path ------------
     # No monitor snapshot, no topology dependency, no reachability gate; every
     # target keeps its fallback item.layout with movement enabled. Disabled
@@ -160,9 +220,15 @@ function New-DevWSLifecycleLayoutPlan {
         $legacyItems = [System.Collections.Generic.List[object]]::new()
 
         foreach ($window in $targetItems) {
+            if ([string]$window.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $window) -eq "externalSession") {
+                $legacyItems.Add((New-DevWSLifecycleExternalSessionItem -ItemId ([string]$window.id) -Type ([string]$window.type))) | Out-Null
+                continue
+            }
+
             $legacyItems.Add([pscustomobject]@{
                 ItemId           = [string]$window.id
                 Type             = [string]$window.type
+                WindowHandling   = "single"
                 Source           = "fallback"
                 ProfileId        = $null
                 ApplyGeometry    = $true
@@ -235,6 +301,12 @@ function New-DevWSLifecycleLayoutPlan {
     if (-not $profileAware) {
         foreach ($window in $targetItems) {
             $itemId = [string]$window.id
+
+            if ([string]$window.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $window) -eq "externalSession") {
+                $planItems.Add((New-DevWSLifecycleExternalSessionItem -ItemId $itemId -Type ([string]$window.type))) | Out-Null
+                continue
+            }
+
             $layoutMode = if ((Get-DevWSProperty -Object $window -Name "layoutMode") -ceq "relative") { "relative" } else { "absolute" }
 
             if ($layoutMode -eq "relative") {
@@ -319,6 +391,12 @@ function New-DevWSLifecycleLayoutPlan {
 
     foreach ($window in $targetItems) {
         $itemId     = [string]$window.id
+
+        if ([string]$window.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $window) -eq "externalSession") {
+            $planItems.Add((New-DevWSLifecycleExternalSessionItem -ItemId $itemId -Type ([string]$window.type))) | Out-Null
+            continue
+        }
+
         $layoutMode = if ((Get-DevWSProperty -Object $window -Name "layoutMode") -ceq "relative") { "relative" } else { "absolute" }
         $profileId  = $null
         $effective  = $window.layout
@@ -462,6 +540,10 @@ function Assert-DevWSLifecycleLayoutPlan {
 
         if (-not $seen.Add($itemId)) {
             throw "The supplied lifecycle layout plan contains duplicate item '$itemId'. Nothing was launched."
+        }
+
+        if ([string](Get-DevWSProperty -Object $item -Name "WindowHandling") -eq "externalSession" -and [bool]$item.ApplyGeometry) {
+            throw "The supplied lifecycle layout plan would apply DevWS geometry to external-session item '$itemId'. Nothing was launched."
         }
 
         if ([bool]$item.ApplyGeometry) {

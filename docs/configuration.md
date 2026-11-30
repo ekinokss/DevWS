@@ -270,11 +270,15 @@ terminals and single-window apps. A set containing only external-session apps re
 `No managed geometry targets` and writes nothing. Stored fallback and profile rectangles for
 the group are preserved unchanged.
 
-> **Implementation status (R2-C1).** Status and geometry capture are integrated for
-> external-session groups. Launch, focus, editor annotations and current-desktop capture are
-> not integrated yet. `ws launch` and `ws focus` still evaluate such an app through the legacy
-> single-window path, and `ws show-layout` is read-only, so do not rely on `externalSession`
-> for automatic window restoration. Firefox remains responsible for its own tabs and session.
+`ws launch` launches a genuinely missing group at most once and accepts one or more visible
+windows; a present group is never launched again, moved or given a primary HWND. `ws focus` is
+an explicit no-op for a group with a diagnostic, and conflict/ownership errors refuse the app
+operation. Other workspace items keep their existing launch, placement and focus behavior.
+
+> **Implementation status (R2-C2).** Configuration, status, geometry capture, launch and focus
+> are integrated for external-session groups. Editor annotations and current-desktop capture
+> are not integrated yet. `ws show-layout` is read-only, and Firefox remains responsible for its
+> own tabs and session restoration.
 
 ## 8. Layout
 

@@ -37,6 +37,111 @@
 # Write-DevWSLaunchTrace lives in devws-paths.ps1 (shared by the CLI, the
 # coordinator, every worker and the elevated broker).
 
+function Get-DevWSAppLaunchClassification {
+    # One app's launch-preflight classification. Single-window apps retain the
+    # existing ownership/ambiguity/adoption path; external-session apps use the
+    # pure group classifier and NEVER a single HWND.
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][string]$SetId,
+        [Parameter(Mandatory)]$App,
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [object[]]$Probed = @()
+    )
+
+    $handling = Get-DevWSAppWindowHandling -Item $App
+
+    if ($handling -eq "externalSession") {
+        $group = Resolve-DevWSAppWindowGroup `
+            -Probed $Probed `
+            -SetId $SetId `
+            -ItemId ([string]$App.id) `
+            -Match $App.match `
+            -WindowHandling "externalSession"
+
+        switch ([string]$group.Status) {
+            "present" {
+                return [pscustomobject]@{
+                    Status         = "present"
+                    Kind           = "present"
+                    Hwnd           = [long]0
+                    Hwnds          = @($group.Hwnds)
+                    WindowCount    = [int]$group.WindowCount
+                    WindowHandling = "externalSession"
+                    Message        = $null
+                }
+            }
+
+            "missing" {
+                return [pscustomobject]@{
+                    Status         = "missing"
+                    Kind           = "missing"
+                    Hwnd           = [long]0
+                    Hwnds          = @()
+                    WindowCount    = 0
+                    WindowHandling = "externalSession"
+                    Message        = $null
+                }
+            }
+
+            default {
+                return [pscustomobject]@{
+                    Status         = "error"
+                    Kind           = [string]$group.Status
+                    Hwnd           = [long]0
+                    Hwnds          = @()
+                    WindowCount    = 0
+                    WindowHandling = "externalSession"
+                    Message        = [string]$group.Message
+                }
+            }
+        }
+    }
+
+    try {
+        $hwnd = [long](Resolve-DevWSAppLifecycleWindow `
+            -Config $Config `
+            -SetId $SetId `
+            -App $App `
+            -Operation "classify" `
+            -InitialProbe $Probed)
+    }
+    catch {
+        return [pscustomobject]@{
+            Status         = "error"
+            Kind           = "single-window-error"
+            Hwnd           = [long]0
+            Hwnds          = @()
+            WindowCount    = 0
+            WindowHandling = "single"
+            Message        = [string]$_.Exception.Message
+        }
+    }
+
+    if ($hwnd -gt 0) {
+        return [pscustomobject]@{
+            Status         = "present"
+            Kind           = "present"
+            Hwnd           = $hwnd
+            Hwnds          = @()
+            WindowCount    = 1
+            WindowHandling = "single"
+            Message        = $null
+        }
+    }
+
+    return [pscustomobject]@{
+        Status         = "missing"
+        Kind           = "missing"
+        Hwnd           = [long]0
+        Hwnds          = @()
+        WindowCount    = 0
+        WindowHandling = "single"
+        Message        = $null
+    }
+}
+
 function New-DevWSAppLaunchPlan {
     # App PREPARE: exactly the historic Phase A (one shared probe, classify
     # every app) plus Phase B (exactly one fresh batch refresh when anything is
@@ -84,24 +189,31 @@ function New-DevWSAppLaunchPlan {
     foreach ($app in $appList) {
         $appRef = "$SetId/$([string]$app.id)"
 
-        try {
-            $hwnd = [long](Resolve-DevWSAppLifecycleWindow `
-                -Config $Config `
-                -SetId $SetId `
-                -App $app `
-                -Operation "classify" `
-                -InitialProbe $sharedProbe)
-        }
-        catch {
-            $failures.Add([pscustomobject]@{ Ref = $appRef; Message = $_.Exception.Message }) | Out-Null
-            continue
-        }
+        $classification = Get-DevWSAppLaunchClassification -Config $Config -SetId $SetId -App $app -Probed $sharedProbe
 
-        if ($hwnd -gt 0) {
-            $present.Add([pscustomobject]@{ Ref = $appRef; App = $app; Hwnd = $hwnd }) | Out-Null
-        }
-        else {
-            $pending.Add($app)
+        switch ([string]$classification.Status) {
+            "present" {
+                $present.Add([pscustomobject]@{
+                    Ref            = $appRef
+                    App            = $app
+                    Hwnd           = [long]$classification.Hwnd
+                    Hwnds          = @($classification.Hwnds)
+                    WindowCount    = [int]$classification.WindowCount
+                    WindowHandling = [string]$classification.WindowHandling
+                }) | Out-Null
+            }
+
+            "missing" {
+                $pending.Add($app) | Out-Null
+            }
+
+            default {
+                $failures.Add([pscustomobject]@{
+                    Ref     = $appRef
+                    Kind    = [string]$classification.Kind
+                    Message = [string]$classification.Message
+                }) | Out-Null
+            }
         }
     }
 
@@ -118,24 +230,31 @@ function New-DevWSAppLaunchPlan {
         foreach ($app in $pending) {
             $appRef = "$SetId/$([string]$app.id)"
 
-            try {
-                $hwnd = [long](Resolve-DevWSAppLifecycleWindow `
-                    -Config $Config `
-                    -SetId $SetId `
-                    -App $app `
-                    -Operation "classify" `
-                    -InitialProbe $freshProbe)
-            }
-            catch {
-                $failures.Add([pscustomobject]@{ Ref = $appRef; Message = $_.Exception.Message }) | Out-Null
-                continue
-            }
+            $classification = Get-DevWSAppLaunchClassification -Config $Config -SetId $SetId -App $app -Probed $freshProbe
 
-            if ($hwnd -gt 0) {
-                $present.Add([pscustomobject]@{ Ref = $appRef; App = $app; Hwnd = $hwnd }) | Out-Null
-            }
-            else {
-                $missing.Add($app)
+            switch ([string]$classification.Status) {
+                "present" {
+                    $present.Add([pscustomobject]@{
+                        Ref            = $appRef
+                        App            = $app
+                        Hwnd           = [long]$classification.Hwnd
+                        Hwnds          = @($classification.Hwnds)
+                        WindowCount    = [int]$classification.WindowCount
+                        WindowHandling = [string]$classification.WindowHandling
+                    }) | Out-Null
+                }
+
+                "missing" {
+                    $missing.Add($app) | Out-Null
+                }
+
+                default {
+                    $failures.Add([pscustomobject]@{
+                        Ref     = $appRef
+                        Kind    = [string]$classification.Kind
+                        Message = [string]$classification.Message
+                    }) | Out-Null
+                }
             }
         }
     }
@@ -194,24 +313,31 @@ function Update-DevWSAppLaunchPlan {
         foreach ($app in @($Plan.Missing)) {
             $appRef = "$SetId/$([string]$app.id)"
 
-            try {
-                $hwnd = [long](Resolve-DevWSAppLifecycleWindow `
-                    -Config $Config `
-                    -SetId $SetId `
-                    -App $app `
-                    -Operation "classify" `
-                    -InitialProbe $freshProbe)
-            }
-            catch {
-                $failures.Add([pscustomobject]@{ Ref = $appRef; Message = $_.Exception.Message }) | Out-Null
-                continue
-            }
+            $classification = Get-DevWSAppLaunchClassification -Config $Config -SetId $SetId -App $app -Probed $freshProbe
 
-            if ($hwnd -gt 0) {
-                $present.Add([pscustomobject]@{ Ref = $appRef; App = $app; Hwnd = $hwnd }) | Out-Null
-            }
-            else {
-                $missing.Add($app) | Out-Null
+            switch ([string]$classification.Status) {
+                "present" {
+                    $present.Add([pscustomobject]@{
+                        Ref            = $appRef
+                        App            = $app
+                        Hwnd           = [long]$classification.Hwnd
+                        Hwnds          = @($classification.Hwnds)
+                        WindowCount    = [int]$classification.WindowCount
+                        WindowHandling = [string]$classification.WindowHandling
+                    }) | Out-Null
+                }
+
+                "missing" {
+                    $missing.Add($app) | Out-Null
+                }
+
+                default {
+                    $failures.Add([pscustomobject]@{
+                        Ref     = $appRef
+                        Kind    = [string]$classification.Kind
+                        Message = [string]$classification.Message
+                    }) | Out-Null
+                }
             }
         }
     }
@@ -257,18 +383,42 @@ function Get-DevWSAppLaunchPlacement {
 }
 
 function Start-DevWSAppLaunchPlan {
-    # App KICK: move every present app, then invoke every genuinely missing
-    # app's launch command back-to-back. One app's launch failure never blocks
-    # later independent apps. Movement uses the FROZEN plan placement; a
-    # skipped (unreachable fallback) placement never fails the app.
-    param([Parameter(Mandatory)]$Plan)
+    # App KICK: move every present single-window app, then invoke every
+    # genuinely missing app's launch command back-to-back. One app's launch
+    # failure never blocks later independent apps. Movement uses the FROZEN
+    # plan placement; a skipped (unreachable fallback) placement never fails
+    # the app.
+    #
+    # External-session groups are never moved and never receive a primary
+    # HWND. When -Config is supplied, every present-or-missing group is
+    # reclassified from ONE fresh probe immediately before the launch decision:
+    # a group that appeared is not launched; a group that disappeared is
+    # launched at most once; conflict/error refuses without launching.
+    param(
+        [Parameter(Mandatory)]$Plan,
+        [AllowNull()]$Config = $null,
+        [int]$LaunchTimeoutSeconds = $script:DevWSAppLaunchTimeoutSecondsDefault
+    )
 
     $failures = [System.Collections.Generic.List[object]]::new()
     $moved = [System.Collections.Generic.List[string]]::new()
     $skipped = [System.Collections.Generic.List[string]]::new()
+    $external = [System.Collections.Generic.List[object]]::new()
     $kicks = [System.Collections.Generic.List[object]]::new()
 
+    $presentSingles = [System.Collections.Generic.List[object]]::new()
+    $presentGroups  = [System.Collections.Generic.List[object]]::new()
+
     foreach ($entry in @($Plan.Present)) {
+        if ([string](Get-DevWSAppWindowHandling -Item $entry.App) -eq "externalSession") {
+            $presentGroups.Add($entry) | Out-Null
+        }
+        else {
+            $presentSingles.Add($entry) | Out-Null
+        }
+    }
+
+    foreach ($entry in $presentSingles) {
         $placement = Get-DevWSAppLaunchPlacement -Plan $Plan -App $entry.App
 
         try {
@@ -286,22 +436,168 @@ function Start-DevWSAppLaunchPlan {
             }
         }
         catch {
-            $failures.Add([pscustomobject]@{ Ref = [string]$entry.Ref; Message = $_.Exception.Message }) | Out-Null
+            $failures.Add([pscustomobject]@{ Ref = [string]$entry.Ref; Kind = "move"; Message = $_.Exception.Message }) | Out-Null
         }
     }
 
-    foreach ($app in @($Plan.Missing)) {
+    $missingApps = @($Plan.Missing)
+    $missingGroups = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($app in $missingApps) {
+        if ([string](Get-DevWSAppWindowHandling -Item $app) -eq "externalSession") {
+            $missingGroups.Add([pscustomobject]@{
+                Ref = "$($Plan.SetId)/$([string]$app.id)"
+                App = $app
+            }) | Out-Null
+        }
+    }
+
+    # One fresh group-observation snapshot immediately before launch. The
+    # result supersedes the earlier plan status for groups in both directions.
+    $launchGroupIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    if (($presentGroups.Count + $missingGroups.Count) -gt 0) {
+        $groupProbe = $null
+        $groupProbeFailed = $false
+
+        if ($null -ne $Config) {
+            try {
+                $groupProbe = @(Get-DevWSAppWindowProbe -Config $Config)
+            }
+            catch {
+                $groupProbeFailed = $true
+                $groupProbeMessage = [string]$_.Exception.Message
+
+                foreach ($entry in @($presentGroups) + @($missingGroups)) {
+                    $failures.Add([pscustomobject]@{
+                        Ref     = [string]$entry.Ref
+                        Kind    = "external-session-observation-error"
+                        Message = "External-session app '$($entry.Ref)' could not be reclassified immediately before launch ($groupProbeMessage). It was not launched or moved."
+                    }) | Out-Null
+                }
+            }
+        }
+
+        if (-not $groupProbeFailed) {
+            foreach ($entry in $presentGroups) {
+                if ($null -eq $groupProbe) {
+                    $external.Add([pscustomobject]@{
+                        Ref         = [string]$entry.Ref
+                        App         = $entry.App
+                        WindowCount = [int]$entry.WindowCount
+                    }) | Out-Null
+                    continue
+                }
+
+                $classification = Get-DevWSAppLaunchClassification -Config $Config -SetId $Plan.SetId -App $entry.App -Probed $groupProbe
+
+                switch ([string]$classification.Status) {
+                    "present" {
+                        $external.Add([pscustomobject]@{
+                            Ref         = [string]$entry.Ref
+                            App         = $entry.App
+                            WindowCount = [int]$classification.WindowCount
+                        }) | Out-Null
+
+                        Write-DevWSLaunchTrace -Event "external-session-present" -Data ([ordered]@{
+                            set    = [string]$Plan.SetId
+                            app    = [string]$entry.App.id
+                            windows = [int]$classification.WindowCount
+                        })
+                    }
+
+                    "missing" {
+                        $launchGroupIds.Add([string]$entry.App.id) | Out-Null
+
+                        Write-DevWSLaunchTrace -Event "external-session-disappeared" -Data ([ordered]@{
+                            set = [string]$Plan.SetId
+                            app = [string]$entry.App.id
+                        })
+                    }
+
+                    default {
+                        $failures.Add([pscustomobject]@{
+                            Ref     = [string]$entry.Ref
+                            Kind    = [string]$classification.Kind
+                            Message = [string]$classification.Message
+                        }) | Out-Null
+                    }
+                }
+            }
+
+            foreach ($entry in $missingGroups) {
+                if ($null -eq $groupProbe) {
+                    $launchGroupIds.Add([string]$entry.App.id) | Out-Null
+                    continue
+                }
+
+                $classification = Get-DevWSAppLaunchClassification -Config $Config -SetId $Plan.SetId -App $entry.App -Probed $groupProbe
+
+                switch ([string]$classification.Status) {
+                    "present" {
+                        $external.Add([pscustomobject]@{
+                            Ref         = [string]$entry.Ref
+                            App         = $entry.App
+                            WindowCount = [int]$classification.WindowCount
+                        }) | Out-Null
+
+                        Write-DevWSLaunchTrace -Event "external-session-appeared" -Data ([ordered]@{
+                            set     = [string]$Plan.SetId
+                            app     = [string]$entry.App.id
+                            windows = [int]$classification.WindowCount
+                        })
+                    }
+
+                    "missing" {
+                        $launchGroupIds.Add([string]$entry.App.id) | Out-Null
+                    }
+
+                    default {
+                        $failures.Add([pscustomobject]@{
+                            Ref     = [string]$entry.Ref
+                            Kind    = [string]$classification.Kind
+                            Message = [string]$classification.Message
+                        }) | Out-Null
+                    }
+                }
+            }
+        }
+    }
+
+    $missingIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($app in $missingApps) { $missingIds.Add([string]$app.id) | Out-Null }
+
+    $planApps = @($Plan.Apps)
+
+    if ($planApps.Count -eq 0) {
+        $planApps = @($missingApps) + @($presentGroups | ForEach-Object { $_.App })
+    }
+
+    foreach ($app in $planApps) {
         $appRef = "$($Plan.SetId)/$([string]$app.id)"
+        $handling = Get-DevWSAppWindowHandling -Item $app
+
+        if ($handling -eq "externalSession") {
+            if (-not $launchGroupIds.Contains([string]$app.id)) {
+                continue
+            }
+        }
+        elseif (-not $missingIds.Contains([string]$app.id)) {
+            continue
+        }
+
         $record = [pscustomobject]@{
-            Ref            = $appRef
-            App            = $app
-            PreLaunchHwnds = @($Plan.ProbeHwnds)
-            Deadline       = $null
+            Ref                  = $appRef
+            App                  = $app
+            WindowHandling       = if ($handling -eq "externalSession") { "externalSession" } else { "single" }
+            PreLaunchHwnds       = @($Plan.ProbeHwnds)
+            Deadline             = $null
+            LaunchTimeoutSeconds = $LaunchTimeoutSeconds
         }
 
         try {
             Invoke-DevWSAppLaunchCommand -App $app
-            $record.Deadline = (Get-Date).AddSeconds($script:DevWSAppLaunchTimeoutSecondsDefault)
+            $record.Deadline = (Get-Date).AddSeconds($LaunchTimeoutSeconds)
             $kicks.Add($record) | Out-Null
 
             Write-DevWSLaunchTrace -Event "app-kickoff" -Data ([ordered]@{
@@ -310,13 +606,14 @@ function Start-DevWSAppLaunchPlan {
             })
         }
         catch {
-            $failures.Add([pscustomobject]@{ Ref = $appRef; Message = $_.Exception.Message }) | Out-Null
+            $failures.Add([pscustomobject]@{ Ref = $appRef; Kind = "launch"; Message = $_.Exception.Message }) | Out-Null
         }
     }
 
     return [pscustomobject]@{
         Moved    = $moved.ToArray()
         Skipped  = $skipped.ToArray()
+        External = $external.ToArray()
         Kicks    = $kicks.ToArray()
         Failures = $failures.ToArray()
     }
@@ -325,12 +622,14 @@ function Start-DevWSAppLaunchPlan {
 function Complete-DevWSAppLaunchPlan {
     # App FINALIZE: one shared polling loop for every kicked app (one probe per
     # tick), with the existing pre-launch evidence, deadlines, adoption and
-    # move semantics.
+    # move semantics. External-session groups finalize on one or more eligible
+    # visible windows and are never moved or assigned a primary HWND.
     param(
         [Parameter(Mandatory)]$Plan,
         [Parameter(Mandatory)]$Config,
         [AllowEmptyCollection()][object[]]$Kicks = @(),
-        [int]$PollMilliseconds = $script:DevWSAppLaunchPollMillisecondsDefault
+        [int]$PollMilliseconds = $script:DevWSAppLaunchPollMillisecondsDefault,
+        [int]$LaunchTimeoutSeconds = $script:DevWSAppLaunchTimeoutSecondsDefault
     )
 
     $failures = [System.Collections.Generic.List[object]]::new()
@@ -342,6 +641,64 @@ function Complete-DevWSAppLaunchPlan {
         $remaining = [System.Collections.Generic.List[object]]::new()
 
         foreach ($record in $active) {
+            $recordTimeout = if (Test-DevWSProperty -Object $record -Name "LaunchTimeoutSeconds") {
+                [int]$record.LaunchTimeoutSeconds
+            }
+            else {
+                $LaunchTimeoutSeconds
+            }
+
+            if ([string](Get-DevWSAppWindowHandling -Item $record.App) -eq "externalSession") {
+                $group = Resolve-DevWSAppWindowGroup `
+                    -Probed $postProbe `
+                    -SetId $Plan.SetId `
+                    -ItemId ([string]$record.App.id) `
+                    -Match $record.App.match `
+                    -WindowHandling "externalSession"
+
+                switch ([string]$group.Status) {
+                    "present" {
+                        $finalized.Add([string]$record.Ref) | Out-Null
+
+                        Write-DevWSLaunchTrace -Event "external-session-finalized" -Data ([ordered]@{
+                            set     = [string]$Plan.SetId
+                            app     = [string]$record.App.id
+                            windows = [int]$group.WindowCount
+                        })
+                    }
+
+                    "missing" {
+                        $deadline = if ($null -ne $record.Deadline) {
+                            [datetime]$record.Deadline
+                        }
+                        else {
+                            (Get-Date).AddSeconds($recordTimeout)
+                        }
+
+                        if ((Get-Date) -ge $deadline) {
+                            $failures.Add([pscustomobject]@{
+                                Ref     = [string]$record.Ref
+                                Kind    = "external-session-timeout"
+                                Message = "External-session app '$($record.Ref)' did not produce at least one visible matching window within $recordTimeout seconds. The application was launched once and will not be launched again automatically."
+                            }) | Out-Null
+                        }
+                        else {
+                            $remaining.Add($record) | Out-Null
+                        }
+                    }
+
+                    default {
+                        $failures.Add([pscustomobject]@{
+                            Ref     = [string]$record.Ref
+                            Kind    = [string]$group.Status
+                            Message = [string]$group.Message
+                        }) | Out-Null
+                    }
+                }
+
+                continue
+            }
+
             $attempt = $null
 
             try {
@@ -351,10 +708,10 @@ function Complete-DevWSAppLaunchPlan {
                     -Probed $postProbe `
                     -PreLaunchHwnds $record.PreLaunchHwnds `
                     -Deadline $record.Deadline `
-                    -LaunchTimeoutSeconds $script:DevWSAppLaunchTimeoutSecondsDefault
+                    -LaunchTimeoutSeconds $recordTimeout
             }
             catch {
-                $failures.Add([pscustomobject]@{ Ref = [string]$record.Ref; Message = $_.Exception.Message }) | Out-Null
+                $failures.Add([pscustomobject]@{ Ref = [string]$record.Ref; Kind = "finalize"; Message = $_.Exception.Message }) | Out-Null
                 continue
             }
 
@@ -383,7 +740,7 @@ function Complete-DevWSAppLaunchPlan {
                     })
                 }
                 catch {
-                    $failures.Add([pscustomobject]@{ Ref = [string]$record.Ref; Message = $_.Exception.Message }) | Out-Null
+                    $failures.Add([pscustomobject]@{ Ref = [string]$record.Ref; Kind = "move"; Message = $_.Exception.Message }) | Out-Null
                 }
 
                 continue
@@ -721,7 +1078,7 @@ function Invoke-DevWSLaunchTransaction {
             $completeResult = $null
 
             if ($null -ne $appPlan) {
-                $startResult = Start-DevWSAppLaunchPlan -Plan $appPlan
+                $startResult = Start-DevWSAppLaunchPlan -Plan $appPlan -Config $Config
                 $completeResult = Complete-DevWSAppLaunchPlan -Plan $appPlan -Config $Config -Kicks $startResult.Kicks
             }
 
@@ -781,6 +1138,7 @@ function Invoke-DevWSLaunchTransaction {
 
             $state.AppSummary = [pscustomobject]@{
                 Present   = @($startResult.Moved)
+                External  = @($startResult.External)
                 Launched  = @($startResult.Kicks | ForEach-Object { [string]$_.Ref })
                 Finalized = @($completeResult.Finalized)
                 Failures  = @($state.AppFailures)
@@ -822,7 +1180,7 @@ function Invoke-DevWSLaunchTransaction {
                 $completeResult = $null
 
                 if ($null -ne $appPlan) {
-                    $startResult = Start-DevWSAppLaunchPlan -Plan $appPlan
+                    $startResult = Start-DevWSAppLaunchPlan -Plan $appPlan -Config $Config
                     $completeResult = Complete-DevWSAppLaunchPlan -Plan $appPlan -Config $Config -Kicks $startResult.Kicks
                 }
 
@@ -847,6 +1205,7 @@ function Invoke-DevWSLaunchTransaction {
                 if ($null -ne $appPlan) {
                     $state.AppSummary = [pscustomobject]@{
                         Present   = @($startResult.Moved)
+                        External  = @($startResult.External)
                         Launched  = @($startResult.Kicks | ForEach-Object { [string]$_.Ref })
                         Finalized = @($completeResult.Finalized)
                         Failures  = @($state.AppFailures)

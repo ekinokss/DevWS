@@ -66,6 +66,7 @@ $script:TestGroupCatalog = [ordered]@{
     'selection'           = 'Selection and references'
     'window-groups'       = 'External-session app window groups (R2-A/B)'
     'window-group-integration' = 'External-session status and geometry capture (R2-C1)'
+    'window-group-lifecycle' = 'External-session launch and focus (R2-C2)'
     'app-dispatch'        = 'App dispatch'
     'terminal-dispatch'   = 'Terminal dispatch'
     'runtime-state'       = 'Runtime state'
@@ -4499,6 +4500,465 @@ try {
         }
 
         Assert-Equal $before (Get-FileBase64 -Path $configPath) "ambiguous managed app left the canonical file untouched"
+    }
+
+    Write-Host ""
+    Start-TestGroup -Name 'window-group-lifecycle' -Title 'External-session launch and focus (R2-C2)'
+
+    function New-WindowGroupLifecycleConfig {
+        param([object[]]$Windows)
+
+        return (ConvertTo-TestConfig -Sets @((New-TestSet -Id "main" -Windows @($Windows))) -DefaultSet "main")
+    }
+
+    function Get-WindowGroupLifecycleApps {
+        param($Config)
+
+        return @(Get-DevWSWindows -Config $Config -Type "app" -EnabledOnly -Set $Config.sets[0])
+    }
+
+    Test-Case "C14 present group never launches or moves and accepts same-PID windows" {
+        $config = New-WindowGroupLifecycleConfig -Windows @((New-WindowGroupFirefoxApp))
+        $apps = Get-WindowGroupLifecycleApps -Config $config
+
+        $script:wgLaunchCount = 0
+        $script:wgMoveCount = 0
+
+        function Get-DevWSAppWindowProbe {
+            param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+            return @(
+                (New-TestGroupWindow -Hwnd 201 -ProcessId 4242),
+                (New-TestGroupWindow -Hwnd 202 -ProcessId 4242)
+            )
+        }
+
+        function Invoke-DevWSAppLaunchCommand { param($App) $script:wgLaunchCount++ }
+        function Move-DevWSWindowHwnd { param([long]$Hwnd, $Layout, [string]$Context) $script:wgMoveCount++ }
+        function Set-DevWSAppOwnership { throw "group launch must never tag ownership" }
+        function Set-DevWSProbedWindowOwnership { throw "group launch must never tag a probed window" }
+
+        $plan = New-DevWSAppLaunchPlan -Config $config -SetId "main" -Apps $apps
+
+        Assert-Equal 1 @($plan.Present).Count "the group is present"
+        Assert-Equal 0 @($plan.Missing).Count "the group is not missing"
+        Assert-Equal 0 @($plan.Failures).Count "no preflight failure"
+
+        $entry = @($plan.Present)[0]
+        Assert-Equal "externalSession" ([string]$entry.WindowHandling) "group policy is preserved in the plan"
+        Assert-Equal 0 ([long]$entry.Hwnd) "no primary hwnd is chosen"
+        Assert-Equal 2 ([int]$entry.WindowCount) "the exact group count is recorded"
+
+        $start = Start-DevWSAppLaunchPlan -Plan $plan -Config $config
+
+        Assert-Equal 0 $script:wgLaunchCount "a present group is never launched"
+        Assert-Equal 0 $script:wgMoveCount "a present group is never moved"
+        Assert-Equal 0 @($start.Kicks).Count "no launch kick is scheduled"
+        Assert-Equal 1 @($start.External).Count "the group is reported as application-managed"
+
+        $complete = Complete-DevWSAppLaunchPlan -Plan $plan -Config $config -Kicks @()
+        Assert-Equal 0 @($complete.Finalized).Count "nothing to finalize"
+        Assert-Equal 0 @($complete.Failures).Count "no finalization failure"
+    }
+
+    Test-Case "C15 absent group launches once and accepts one or two windows" {
+        foreach ($windowCount in @(1, 2)) {
+            $config = New-WindowGroupLifecycleConfig -Windows @((New-WindowGroupFirefoxApp))
+            $apps = Get-WindowGroupLifecycleApps -Config $config
+
+            $script:wgLaunchCount = 0
+            $script:wgMoveCount = 0
+            $script:wgProbeTick = 0
+            $script:wgFinalRows = @()
+
+            for ($i = 0; $i -lt $windowCount; $i++) {
+                $script:wgFinalRows += (New-TestGroupWindow -Hwnd (300 + $i) -ProcessId 4242)
+            }
+
+            function Get-DevWSAppWindowProbe {
+                param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+                $script:wgProbeTick++
+
+                if ($script:wgProbeTick -le 3) {
+                    return @()
+                }
+
+                return @($script:wgFinalRows)
+            }
+
+            function Invoke-DevWSAppLaunchCommand { param($App) $script:wgLaunchCount++ }
+            function Move-DevWSWindowHwnd { param([long]$Hwnd, $Layout, [string]$Context) $script:wgMoveCount++ }
+            function Set-DevWSAppOwnership { throw "group launch must never tag ownership" }
+            function Set-DevWSProbedWindowOwnership { throw "group launch must never tag a probed window" }
+
+            $plan = New-DevWSAppLaunchPlan -Config $config -SetId "main" -Apps $apps
+
+            Assert-Equal 0 @($plan.Present).Count "group starts missing ($windowCount)"
+            Assert-Equal 1 @($plan.Missing).Count "group is pending launch ($windowCount)"
+            Assert-Equal 0 @($plan.Failures).Count "no preflight failure ($windowCount)"
+
+            $start = Start-DevWSAppLaunchPlan -Plan $plan -Config $config
+
+            Assert-Equal 1 $script:wgLaunchCount "exactly one launch ($windowCount)"
+            Assert-Equal 1 @($start.Kicks).Count "one group kick ($windowCount)"
+            Assert-Equal "externalSession" ([string]@($start.Kicks)[0].WindowHandling) "the kick is group-typed ($windowCount)"
+
+            $complete = Complete-DevWSAppLaunchPlan -Plan $plan -Config $config -Kicks $start.Kicks -LaunchTimeoutSeconds 1 -PollMilliseconds 10
+
+            Assert-Equal 1 @($complete.Finalized).Count "group finalizes with $windowCount window(s)"
+            Assert-Equal 0 @($complete.Failures).Count "no finalization failure ($windowCount)"
+            Assert-Equal 1 $script:wgLaunchCount "no automatic retry ($windowCount)"
+            Assert-Equal 0 $script:wgMoveCount "no group member is moved ($windowCount)"
+        }
+    }
+
+    Test-Case "canonical transaction launches a missing group once without moving it" {
+        $configPath = New-WindowGroupConfigFile -Name "launch-transaction" -Windows @((New-WindowGroupFirefoxApp))
+
+        Invoke-WindowGroupFixture -ConfigPath $configPath -Body {
+            $script:wgLaunchCount = 0
+            $script:wgMoveCount = 0
+            $script:wgProbeTick = 0
+
+            function Get-DevWSAppWindowProbe {
+                param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+                $script:wgProbeTick++
+
+                if ($script:wgProbeTick -le 3) {
+                    return @()
+                }
+
+                return @((New-TestGroupWindow -Hwnd 901 -ProcessId 4242))
+            }
+
+            function Invoke-DevWSAppLaunchCommand { param($App) $script:wgLaunchCount++ }
+            function Move-DevWSWindowHwnd { param([long]$Hwnd, $Layout, [string]$Context) $script:wgMoveCount++ }
+            function Set-DevWSAppOwnership { throw "group launch must never tag ownership" }
+            function Set-DevWSProbedWindowOwnership { throw "group launch must never tag a probed window" }
+            function New-DevWSElevatedBrokerPrepare { throw "a terminal-free group set must not contact the broker" }
+            function Start-DevWSWorkerRequest { throw "a terminal-free group set must not start a terminal worker" }
+
+            $config = Read-DevWSConfigFile -Path $configPath
+            $result = Invoke-DevWSLaunchTransaction -Config $config -SetId "main"
+
+            Assert-Equal 1 $script:wgLaunchCount "the canonical transaction launches the missing group once"
+            Assert-Equal 0 $script:wgMoveCount "the canonical transaction never moves a group member"
+            Assert-Equal 1 @($result.AppSummary.Finalized).Count "the group finalizes after one eligible window appears"
+            Assert-Contains ([string]($result.AppSummary.Launched -join ",")) "main/browser" "the group is recorded as launched, not as a moved single-window app"
+        }
+    }
+
+    Test-Case "C16 no verifiable group window fails boundedly without retry" {
+        $config = New-WindowGroupLifecycleConfig -Windows @((New-WindowGroupFirefoxApp))
+        $apps = Get-WindowGroupLifecycleApps -Config $config
+
+        $script:wgLaunchCount = 0
+        $script:wgMoveCount = 0
+
+        function Get-DevWSAppWindowProbe {
+            param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+            return @()
+        }
+
+        function Invoke-DevWSAppLaunchCommand { param($App) $script:wgLaunchCount++ }
+        function Move-DevWSWindowHwnd { param([long]$Hwnd, $Layout, [string]$Context) $script:wgMoveCount++ }
+
+        $plan = New-DevWSAppLaunchPlan -Config $config -SetId "main" -Apps $apps
+        $start = Start-DevWSAppLaunchPlan -Plan $plan -Config $config
+        $complete = Complete-DevWSAppLaunchPlan -Plan $plan -Config $config -Kicks $start.Kicks -LaunchTimeoutSeconds 0 -PollMilliseconds 1
+
+        Assert-Equal 1 $script:wgLaunchCount "the missing group was launched once"
+        Assert-Equal 0 @($complete.Finalized).Count "no window means no success"
+        Assert-Equal 1 @($complete.Failures).Count "bounded failure is reported"
+        Assert-Equal "external-session-timeout" ([string]@($complete.Failures)[0].Kind) "timeout is explicit"
+        Assert-Contains ([string]@($complete.Failures)[0].Message) "will not be launched again automatically" "no-retry policy is stated"
+        Assert-Equal 1 $script:wgLaunchCount "no automatic retry after timeout"
+        Assert-Equal 0 $script:wgMoveCount "no group member is moved"
+    }
+
+    Test-Case "group conflict or ownership error refuses without launching" {
+        $config = New-WindowGroupLifecycleConfig -Windows @((New-WindowGroupFirefoxApp))
+        $apps = Get-WindowGroupLifecycleApps -Config $config
+
+        $script:wgLaunchCount = 0
+        function Invoke-DevWSAppLaunchCommand { param($App) $script:wgLaunchCount++ }
+
+        $cases = @(
+            @{ Name = "conflict"; Row = (New-TestGroupWindow -Hwnd 401 -ProcessId 4242 -OwnerKey "main/editor"); Kind = "conflict"; Needle = "never owns or claims windows" }
+            @{ Name = "ownership error"; Row = (New-TestGroupWindow -Hwnd 402 -ProcessId 4242 -OwnerError "multiple DevWS ownership properties"); Kind = "error"; Needle = "ownership is unreadable" }
+        )
+
+        foreach ($case in $cases) {
+            $script:wgProbeRow = $case.Row
+
+            function Get-DevWSAppWindowProbe {
+                param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+                return @($script:wgProbeRow)
+            }
+
+            $script:wgLaunchCount = 0
+            $plan = New-DevWSAppLaunchPlan -Config $config -SetId "main" -Apps $apps
+
+            Assert-Equal 0 @($plan.Present).Count "$($case.Name) is not present"
+            Assert-Equal 0 @($plan.Missing).Count "$($case.Name) is not treated as missing"
+            Assert-Equal 1 @($plan.Failures).Count "$($case.Name) is a preflight failure"
+            Assert-Equal $case.Kind ([string]@($plan.Failures)[0].Kind) "$($case.Name) kind"
+            Assert-Contains ([string]@($plan.Failures)[0].Message) $case.Needle "$($case.Name) diagnostic"
+
+            $start = Start-DevWSAppLaunchPlan -Plan $plan -Config $config
+
+            Assert-Equal 0 @($start.Kicks).Count "$($case.Name) never gets a launch kick"
+            Assert-Equal 0 $script:wgLaunchCount "$($case.Name) never launches"
+        }
+    }
+
+    Test-Case "window disappears during preflight reclassifies and launches at most once" {
+        $config = New-WindowGroupLifecycleConfig -Windows @((New-WindowGroupFirefoxApp))
+        $apps = Get-WindowGroupLifecycleApps -Config $config
+
+        $script:wgLaunchCount = 0
+        $script:wgMoveCount = 0
+        $script:wgProbeTick = 0
+
+        function Get-DevWSAppWindowProbe {
+            param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+            $script:wgProbeTick++
+
+            switch ($script:wgProbeTick) {
+                1 { return @((New-TestGroupWindow -Hwnd 501 -ProcessId 4242), (New-TestGroupWindow -Hwnd 502 -ProcessId 4242)) }
+                2 { return @() }
+                default { return @((New-TestGroupWindow -Hwnd 503 -ProcessId 4242)) }
+            }
+        }
+
+        function Invoke-DevWSAppLaunchCommand { param($App) $script:wgLaunchCount++ }
+        function Move-DevWSWindowHwnd { param([long]$Hwnd, $Layout, [string]$Context) $script:wgMoveCount++ }
+
+        $plan = New-DevWSAppLaunchPlan -Config $config -SetId "main" -Apps $apps
+        Assert-Equal 1 @($plan.Present).Count "the group is present in Phase A"
+
+        $start = Start-DevWSAppLaunchPlan -Plan $plan -Config $config
+        Assert-Equal 1 $script:wgLaunchCount "a group that disappeared before kick is launched once"
+        Assert-Equal 1 @($start.Kicks).Count "one kick is scheduled"
+
+        $complete = Complete-DevWSAppLaunchPlan -Plan $plan -Config $config -Kicks $start.Kicks -LaunchTimeoutSeconds 1 -PollMilliseconds 10
+        Assert-Equal 1 @($complete.Finalized).Count "the reappeared group finalizes"
+        Assert-Equal 0 $script:wgMoveCount "no member was moved"
+        Assert-Equal 1 $script:wgLaunchCount "no duplicate launch"
+    }
+
+    Test-Case "group recheck enumeration failure refuses without masking single apps" {
+        $browser = New-WindowGroupFirefoxApp
+        $notes   = New-TestMatchedAppDefinition -Id "notes" -MatchKind "exe" -MatchValue "notes.exe" -InstanceMode "shared"
+        $config  = New-WindowGroupLifecycleConfig -Windows @($browser, $notes)
+        $apps    = Get-WindowGroupLifecycleApps -Config $config
+
+        $script:wgLaunchCount = 0
+        $script:wgMoves = [System.Collections.Generic.List[string]]::new()
+        $script:wgProbeTick = 0
+
+        function Get-DevWSAppWindowProbe {
+            param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+            $script:wgProbeTick++
+
+            if ($script:wgProbeTick -eq 1) {
+                return @(
+                    (New-TestGroupWindow -Hwnd 651 -ProcessId 4242),
+                    (New-TestProbedWindow -Hwnd 652 -ProcessName "notes.exe" -ProcessPath "C:\Status\notes.exe")
+                )
+            }
+
+            throw "group enumeration failed"
+        }
+
+        function Invoke-DevWSAppLaunchCommand { param($App) $script:wgLaunchCount++ }
+        function Move-DevWSWindowHwnd { param([long]$Hwnd, $Layout, [string]$Context) $script:wgMoves.Add("$Hwnd") | Out-Null }
+
+        $plan = New-DevWSAppLaunchPlan -Config $config -SetId "main" -Apps $apps
+        Assert-Equal 2 @($plan.Present).Count "both apps classify as present before the recheck"
+
+        $start = Start-DevWSAppLaunchPlan -Plan $plan -Config $config
+
+        Assert-Equal 0 $script:wgLaunchCount "a failed group recheck never launches"
+        Assert-Equal 1 @($start.Moved).Count "the unrelated single-window app is still positioned"
+        Assert-Equal 1 $script:wgMoves.Count "exactly one managed move"
+        Assert-Equal 1 @($start.Failures).Count "the group observation failure is reported"
+        Assert-Equal "external-session-observation-error" ([string]@($start.Failures)[0].Kind) "the failure is distinguished from missing"
+    }
+
+    Test-Case "group and terminal placement plans keep the group geometry-free" {
+        $terminal = New-TerminalDefinition -Id "term" -Path $TestRoot
+        $browser  = New-WindowGroupFirefoxApp
+        $config   = New-WindowGroupLifecycleConfig -Windows @($terminal, $browser)
+        $items    = @(Get-DevWSEnabledItems -Config $config -Set $config.sets[0])
+
+        $plan = New-DevWSLifecycleLayoutPlan `
+            -Config $config `
+            -SetId "main" `
+            -Set $config.sets[0] `
+            -Items $items `
+            -TopologyProvider { throw "an absolute terminal plus a group needs no topology" }
+
+        $rows = @{}
+        foreach ($item in $plan.Items) { $rows[[string]$item.ItemId] = $item }
+
+        Assert-Equal 2 @($plan.Items).Count "every target keeps a plan record"
+        Assert-Equal $true ([bool]$rows["term"].ApplyGeometry) "the terminal keeps managed geometry"
+        Assert-Equal $false ([bool]$rows["browser"].ApplyGeometry) "the group never receives geometry"
+        Assert-Equal "externalSession" ([string]$rows["browser"].WindowHandling) "the group record is explicit"
+        Assert-Equal "external-session" ([string]$rows["browser"].Source) "the group source is explicit"
+
+        $terminalPlacements = @(Get-DevWSLifecycleTerminalPlacementRecords -Plan $plan)
+        Assert-Equal 1 $terminalPlacements.Count "only the terminal is transported to the broker"
+        Assert-Equal "term" ([string]$terminalPlacements[0].id) "terminal placement identity"
+
+        Assert-DevWSLifecycleLayoutPlan -Plan $plan -SetId "main" -Items $items
+
+        $tampered = $plan.PSObject.Copy()
+        foreach ($item in @($tampered.Items)) {
+            if ([string]$item.ItemId -eq "browser") {
+                $item.ApplyGeometry = $true
+                $item.Layout = $browser.layout
+            }
+        }
+
+        Assert-Throws {
+            Assert-DevWSLifecycleLayoutPlan -Plan $tampered -SetId "main" -Items $items
+        } "would apply DevWS geometry to external-session item 'browser'" "a tampered plan can never place a group"
+    }
+
+    Test-Case "group-only launch plan needs no topology and places nothing" {
+        $browser = New-WindowGroupFirefoxApp
+        $config  = New-WindowGroupLifecycleConfig -Windows @($browser)
+        $items   = @(Get-DevWSEnabledItems -Config $config -Set $config.sets[0])
+
+        $plan = New-DevWSLifecycleLayoutPlan `
+            -Config $config `
+            -SetId "main" `
+            -Set $config.sets[0] `
+            -Items $items `
+            -TopologyProvider { throw "a group-only launch must not sample topology" }
+
+        Assert-Equal "external-session" ([string]$plan.Source) "group-only source"
+        Assert-Equal 1 @($plan.Items).Count "one group record"
+        Assert-Equal $false ([bool]@($plan.Items)[0].ApplyGeometry) "the group is never placed"
+        Assert-Equal $null $plan.TopologySignature "no topology signature is required"
+        Assert-DevWSLifecycleLayoutPlan -Plan $plan -SetId "main" -Items $items
+    }
+
+    Test-Case "group and single-window app: only the single app is positioned" {
+        $browser = New-WindowGroupFirefoxApp
+        $notes   = New-TestMatchedAppDefinition -Id "notes" -MatchKind "exe" -MatchValue "notes.exe" -InstanceMode "shared"
+        $config  = New-WindowGroupLifecycleConfig -Windows @($browser, $notes)
+        $apps    = Get-WindowGroupLifecycleApps -Config $config
+
+        $script:wgLaunchCount = 0
+        $script:wgMoves = [System.Collections.Generic.List[string]]::new()
+
+        function Get-DevWSAppWindowProbe {
+            param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+            return @(
+                (New-TestProbedWindow -Hwnd 601 -ProcessName "notes.exe" -ProcessPath "C:\Status\notes.exe"),
+                (New-TestGroupWindow -Hwnd 602 -ProcessId 4242),
+                (New-TestGroupWindow -Hwnd 603 -ProcessId 4242)
+            )
+        }
+
+        function Invoke-DevWSAppLaunchCommand { param($App) $script:wgLaunchCount++ }
+        function Move-DevWSWindowHwnd { param([long]$Hwnd, $Layout, [string]$Context) $script:wgMoves.Add("$Hwnd|$Context") | Out-Null }
+
+        $plan = New-DevWSAppLaunchPlan -Config $config -SetId "main" -Apps $apps
+        Assert-Equal 2 @($plan.Present).Count "both apps are present"
+
+        $start = Start-DevWSAppLaunchPlan -Plan $plan -Config $config
+
+        Assert-Equal 0 $script:wgLaunchCount "present apps are not launched"
+        Assert-Equal 1 @($start.Moved).Count "only the single-window app is moved"
+        Assert-Equal 1 $script:wgMoves.Count "exactly one move"
+        Assert-Contains ([string]$script:wgMoves[0]) "601|" "the moved hwnd is the single app"
+        Assert-Contains ([string]$script:wgMoves[0]) "main/notes" "the moved app is the single-window app"
+        Assert-Equal 1 @($start.External).Count "the group remains application-managed"
+    }
+
+    Test-Case "C22 group focus is a no-op with a diagnostic; single apps still focus" {
+        $browser = New-WindowGroupFirefoxApp
+        $notes   = New-TestMatchedAppDefinition -Id "notes" -MatchKind "exe" -MatchValue "notes.exe" -InstanceMode "shared"
+        $configPath = New-WindowGroupConfigFile -Name "focus-group" -Windows @($browser, $notes)
+
+        Invoke-WindowGroupFixture -ConfigPath $configPath -Body {
+            $script:wgFocused = [System.Collections.Generic.List[long]]::new()
+            function Focus-DevWSWindowHwnd { param([long]$Hwnd, [string]$Context) $script:wgFocused.Add($Hwnd) | Out-Null }
+
+            function Get-DevWSAppWindowProbe {
+                param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+                return @(
+                    (New-TestGroupWindow -Hwnd 701 -ProcessId 4242),
+                    (New-TestGroupWindow -Hwnd 702 -ProcessId 4242),
+                    (New-TestProbedWindow -Hwnd 703 -ProcessName "notes.exe" -ProcessPath "C:\Status\notes.exe")
+                )
+            }
+
+            $output = (& { Invoke-DevWSFocus -SetId "main" } 6>&1 | Out-String)
+
+            Assert-Contains $output "focus is a no-op" "present group focus is an explicit no-op"
+            Assert-Contains $output "application controls its window positions" "group focus diagnostic explains why"
+            Assert-Equal 1 $script:wgFocused.Count "only the single-window app is focused"
+            Assert-Equal 703 $script:wgFocused[0] "the focused hwnd belongs to the single app"
+
+            # Missing group: no-op with a diagnostic; the single app still focuses.
+            $script:wgFocused.Clear()
+
+            function Get-DevWSAppWindowProbe {
+                param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+                return @((New-TestProbedWindow -Hwnd 704 -ProcessName "notes.exe" -ProcessPath "C:\Status\notes.exe"))
+            }
+
+            $missingOutput = (& { Invoke-DevWSFocus -SetId "main" } 6>&1 | Out-String)
+            Assert-Contains $missingOutput "nothing to focus" "missing group has an explicit diagnostic"
+            Assert-Equal 704 $script:wgFocused[0] "single app still focuses when the group is missing"
+
+            # Conflict: refuse the app operation, never activate a member.
+            $script:wgFocused.Clear()
+
+            function Get-DevWSAppWindowProbe {
+                param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+                return @(
+                    (New-TestGroupWindow -Hwnd 705 -ProcessId 4242 -OwnerKey "main/editor"),
+                    (New-TestProbedWindow -Hwnd 706 -ProcessName "notes.exe" -ProcessPath "C:\Status\notes.exe")
+                )
+            }
+
+            $message = Get-ThrownMessage { Invoke-DevWSFocus -SetId "main" }
+            Assert-Contains $message "never owns or claims windows" "focus refuses a group conflict"
+            Assert-Equal 0 $script:wgFocused.Count "no window is activated on a group conflict"
+        }
+    }
+
+    Test-Case "legacy single-window launch ambiguity remains unchanged" {
+        $notes  = New-TestMatchedAppDefinition -Id "notes" -MatchKind "exe" -MatchValue "notes.exe" -InstanceMode "shared"
+        $config = New-WindowGroupLifecycleConfig -Windows @($notes)
+        $apps   = Get-WindowGroupLifecycleApps -Config $config
+
+        $script:wgLaunchCount = 0
+        function Invoke-DevWSAppLaunchCommand { param($App) $script:wgLaunchCount++ }
+
+        function Get-DevWSAppWindowProbe {
+            param($Config, [object[]]$Candidates, [switch]$TolerantOwnership)
+            return @(
+                (New-TestProbedWindow -Hwnd 801 -ProcessName "notes.exe" -ProcessPath "C:\Status\notes.exe"),
+                (New-TestProbedWindow -Hwnd 802 -ProcessName "notes.exe" -ProcessPath "C:\Status\notes.exe")
+            )
+        }
+
+        $plan = New-DevWSAppLaunchPlan -Config $config -SetId "main" -Apps $apps
+
+        Assert-Equal 0 @($plan.Present).Count "ambiguous single app is not present"
+        Assert-Equal 0 @($plan.Missing).Count "ambiguous single app is not treated as missing"
+        Assert-Equal 1 @($plan.Failures).Count "ambiguity is a preflight failure"
+        Assert-Contains ([string]@($plan.Failures)[0].Message) "configured shared but 2 eligible matching windows exist" "legacy ambiguity message is unchanged"
+
+        $start = Start-DevWSAppLaunchPlan -Plan $plan -Config $config
+        Assert-Equal 0 @($start.Kicks).Count "ambiguous single app is never launched"
+        Assert-Equal 0 $script:wgLaunchCount "no launch command ran"
     }
 
     Write-Host ""
@@ -23605,15 +24065,15 @@ Invoke-DevWSWithLifecycleLock -MutexName $MutexName -TimeoutSeconds $TimeoutSeco
         $launch = Get-SourceOf "src\lib\devws-launch.ps1"
         $appWindow = Get-SourceOf "src\lib\devws-app-window.ps1"
 
-        # The canonical transaction batch has exactly four probe call sites:
+        # The canonical transaction batch has exactly five probe call sites:
         # Phase A (shared classification), Phase B (one fresh refresh), the
-        # Stage 2 age-guard refresh (exactly once) and Phase D (one shared
-        # probe per finalization tick).
-        Assert-Equal 4 ([regex]::Matches($launch, "Get-DevWSAppWindowProbe")).Count "four batch probe call sites"
-        Assert-Equal 3 ([regex]::Matches($launch, "-InitialProbe")).Count "shared, fresh and age-guard probes passed to classification"
+        # Stage 2 age-guard refresh (exactly once), the group launch-decision
+        # recheck, and Phase D (one shared probe per finalization tick).
+        Assert-Equal 5 ([regex]::Matches($launch, "Get-DevWSAppWindowProbe")).Count "five batch probe call sites (including the group launch-decision recheck)"
+        Assert-Equal 1 ([regex]::Matches($launch, "-InitialProbe")).Count "the shared classification helper passes its supplied probe to the single-window resolver"
         Assert-Contains $launch "one shared snapshot classifies every app" "Phase A documented"
         Assert-Contains $launch "exactly one fresh batch refresh" "Phase B documented"
-        Assert-Contains $launch "move every present app, then invoke every genuinely missing" "Phase C documented"
+        Assert-Contains $launch "App KICK: move every present single-window app" "Phase C documented"
         Assert-Contains $launch "one shared polling loop for every kicked app" "Phase D documented"
         Assert-Equal 1 ([regex]::Matches($launch, "Start-Sleep")).Count "one shared finalization tick sleep"
         Assert-Contains $ws "Invoke-DevWSLaunchTransaction" "CLI uses the canonical transaction"
@@ -23623,7 +24083,8 @@ Invoke-DevWSWithLifecycleLock -MutexName $MutexName -TimeoutSeconds $TimeoutSeco
         Assert-Equal 1 ([regex]::Matches($appWindow, "Start-Sleep")).Count "only the existing resolver poll sleep remains"
         Assert-Contains $appWindow "DevWSAppLaunchTimeoutSecondsDefault = 12" "app launch ceiling unchanged"
         Assert-Contains $appWindow "DevWSAppLaunchPollMillisecondsDefault = 500" "app poll unchanged"
-        Assert-Contains $launch "-LaunchTimeoutSeconds `$script:DevWSAppLaunchTimeoutSecondsDefault" "canonical finalization honors the app launch ceiling"
+        Assert-Contains $launch '-LaunchTimeoutSeconds $recordTimeout' "canonical finalization passes the bounded launch ceiling"
+        Assert-Contains $launch '[int]$LaunchTimeoutSeconds = $script:DevWSAppLaunchTimeoutSecondsDefault' "the launch ceiling default is unchanged"
         Assert-NotContains $launch "Invoke-DevWSAppBatch" "the dead compatibility wrapper stays removed"
 
         foreach ($forbidden in @("Start-Job", "ThreadJob", "Runspace", "ForEach-Object -Parallel", "Start-ThreadJob")) {
@@ -24071,7 +24532,7 @@ Invoke-DevWSWithLifecycleLock -MutexName $MutexName -TimeoutSeconds $TimeoutSeco
         Assert-Equal 0 ([regex]::Matches($launchRegion, "Get-DevWSAppWindowProbe").Count) "the CLI wrapper owns no probe; the canonical batch does"
 
         $launchLib = Get-SourceOf "src\lib\devws-launch.ps1"
-        Assert-Equal 4 ([regex]::Matches($launchLib, "Get-DevWSAppWindowProbe").Count) "batch probes: shared classification, exactly one fresh refresh, the bounded age-guard refresh, and one shared per-tick probe"
+        Assert-Equal 5 ([regex]::Matches($launchLib, "Get-DevWSAppWindowProbe").Count) "batch probes: shared classification, one fresh refresh, the bounded age-guard refresh, one shared per-tick probe, and the group launch-decision recheck"
 
         $appWindow = Get-SourceOf "src\lib\devws-app-window.ps1"
         Assert-Contains $appWindow 'if ($selection.Status -eq "missing" -and $Operation -eq "launch" -and $hasInitialProbe)' "non-launch operations never refresh from a hidden probe"
@@ -43107,8 +43568,8 @@ exit 0
     }
 
     Test-Case "test group catalog is complete, ordered, and fully registered" {
-        Assert-Equal 71 $script:TestGroupCatalog.Count "catalog covers every section group including the harness"
-        Assert-Equal 71 $script:TestGroupsStarted.Count "every catalog group was started exactly once"
+        Assert-Equal 72 $script:TestGroupCatalog.Count "catalog covers every section group including the harness"
+        Assert-Equal 72 $script:TestGroupsStarted.Count "every catalog group was started exactly once"
         Assert-Equal (($script:TestGroupCatalog.Keys) -join ",") ($script:TestGroupsStarted -join ",") "group execution order matches the catalog"
     }
 
