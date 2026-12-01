@@ -308,6 +308,12 @@ public sealed class CaptureTerminalRow : ObservableObject
     public string ConfiguredPath { get; init; } = "";
     public string SuggestedPath { get; init; } = "";
     public IReadOnlyList<TerminalDirectorySuggestion> SuggestedDirectories { get; init; } = Array.Empty<TerminalDirectorySuggestion>();
+    public static string DirectoryCacheKey(string hwnd, string title) => $"{hwnd}|{title}";
+
+    public string LastCwdStatus { get; private set; } = "";
+    public string LastSuggestedPath { get; private set; } = "";
+    public IReadOnlyList<TerminalDirectorySuggestion> LastDirectoryCandidates { get; private set; } =
+        Array.Empty<TerminalDirectorySuggestion>();
 
     public CaptureTerminalRow(bool include)
     {
@@ -321,13 +327,7 @@ public sealed class CaptureTerminalRow : ObservableObject
     {
         var detectionText = Managed
             ? "Loaded from the saved terminal definition."
-            : CwdStatus switch
-            {
-                "detected" => "Detected from the OpenCode process.",
-                "suggested" => "Suggested from a matching process or folder. Verify it before saving.",
-                "multiple" => "Multiple folders detected. Choose one below.",
-                _ => "No folder detected. Enter one manually."
-            };
+            : DirectoryDetectionText(CwdStatus);
 
         _tabsEditor = new TerminalTabsEditor(Managed, IsOpenCode, detectionText, SuggestedDirectories);
         _tabsEditor.Changed += (_, _) =>
@@ -365,6 +365,33 @@ public sealed class CaptureTerminalRow : ObservableObject
             _tabsEditor.SelectedSuggestion = _tabsEditor.SuggestedDirectories[0];
         }
     }
+
+    public void ApplyDirectoryInfo(CaptureDirectorySuggestion suggestion)
+    {
+        if (Managed)
+        {
+            return;
+        }
+
+        LastCwdStatus = suggestion.CwdStatus;
+        LastSuggestedPath = suggestion.SuggestedPath;
+        LastDirectoryCandidates = suggestion.Candidates;
+        TabsEditor.ApplyDirectoryInfo(
+            DirectoryDetectionText(suggestion.CwdStatus),
+            suggestion.SuggestedPath,
+            suggestion.Candidates);
+        OnPropertyChanged(nameof(NeedsPath));
+        OnPropertyChanged(nameof(CanSaveRow));
+    }
+
+    private static string DirectoryDetectionText(string status) => status switch
+    {
+        "detected" => "Detected from the OpenCode process.",
+        "suggested" => "Suggested from a matching process or folder. Verify it before saving.",
+        "multiple" => "Multiple folders detected. Choose one below.",
+        "pending" => "Finding a working directory in the background...",
+        _ => "No folder detected. Enter one manually."
+    };
 
     public bool Include
     {
@@ -422,16 +449,90 @@ public sealed class CaptureSetOption
     public override string ToString() => Display;
 }
 
+public sealed class CaptureDirectorySuggestion
+{
+    public string Hwnd { get; init; } = "";
+    public bool IsOpenCode { get; init; }
+    public string SuggestedPath { get; init; } = "";
+    public string CwdStatus { get; init; } = "";
+    public IReadOnlyList<TerminalDirectorySuggestion> Candidates { get; init; } =
+        Array.Empty<TerminalDirectorySuggestion>();
+
+    public static CaptureDirectorySuggestion Parse(JsonElement element)
+    {
+        var candidates = new List<TerminalDirectorySuggestion>();
+
+        foreach (var candidate in JsonText.ArrayElements(element, "cwdCandidates"))
+        {
+            var path = JsonText.String(candidate, "path");
+
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                candidates.Add(new TerminalDirectorySuggestion
+                {
+                    Path = path,
+                    Source = JsonText.String(candidate, "source")
+                });
+            }
+        }
+
+        return new CaptureDirectorySuggestion
+        {
+            Hwnd = JsonText.String(element, "hwnd"),
+            IsOpenCode = JsonText.Bool(element, "isOpenCode"),
+            SuggestedPath = JsonText.String(element, "suggestedPath"),
+            CwdStatus = JsonText.String(element, "cwdStatus"),
+            Candidates = candidates
+        };
+    }
+}
+
+public sealed class CaptureDirectoryDiscoveryResult
+{
+    public IReadOnlyList<CaptureDirectorySuggestion> Suggestions { get; init; } =
+        Array.Empty<CaptureDirectorySuggestion>();
+    public CaptureTopologyUpdate Topology { get; init; } = new();
+}
+
+public sealed class CaptureTopologyUpdate
+{
+    public bool Available { get; init; }
+    public string Fingerprint { get; init; } = "";
+    public IReadOnlyList<MonitorInfo> Monitors { get; init; } = Array.Empty<MonitorInfo>();
+    public RectInfo? VirtualScreenRect { get; init; }
+    public string Error { get; init; } = "";
+
+    public static CaptureTopologyUpdate Parse(JsonElement element)
+    {
+        var monitors = new List<MonitorInfo>();
+
+        foreach (var monitor in JsonText.ArrayElements(element, "monitors"))
+        {
+            monitors.Add(MonitorInfo.Parse(monitor));
+        }
+
+        return new CaptureTopologyUpdate
+        {
+            Available = JsonText.Bool(element, "available"),
+            Fingerprint = JsonText.String(element, "fingerprint"),
+            Monitors = monitors,
+            VirtualScreenRect = JsonText.Rect(element, "virtualScreenRect"),
+            Error = JsonText.String(element, "error")
+        };
+    }
+}
+
 public sealed class CapturePreviewData
 {
     public string BaseSha256 { get; init; } = "";
-    public string? TopologyFingerprint { get; init; }
-    public bool TopologyAvailable { get; init; }
+    public string? TopologyFingerprint { get; set; }
+    public bool TopologyAvailable { get; set; }
     public string DefaultSet { get; init; } = "";
     public string SuggestedSetId { get; init; } = "captured-desktop";
+    public bool CwdPending { get; set; }
     public IReadOnlyList<CaptureSetOption> Sets { get; init; } = Array.Empty<CaptureSetOption>();
-    public IReadOnlyList<MonitorInfo> Monitors { get; init; } = Array.Empty<MonitorInfo>();
-    public RectInfo? VirtualScreenRect { get; init; }
+    public IReadOnlyList<MonitorInfo> Monitors { get; set; } = Array.Empty<MonitorInfo>();
+    public RectInfo? VirtualScreenRect { get; set; }
     public IReadOnlyList<CaptureApplicationRow> Applications { get; init; } = Array.Empty<CaptureApplicationRow>();
     public IReadOnlyList<CaptureTerminalRow> Terminals { get; init; } = Array.Empty<CaptureTerminalRow>();
 
@@ -611,6 +712,7 @@ public sealed class CapturePreviewData
             TopologyAvailable = JsonText.Bool(root, "topologyAvailable"),
             DefaultSet = JsonText.String(root, "defaultSet"),
             SuggestedSetId = JsonText.String(root, "suggestedSetId"),
+            CwdPending = JsonText.Bool(root, "cwdPending"),
             Sets = sets.ToArray(),
             Monitors = monitors.ToArray(),
             VirtualScreenRect = JsonText.Rect(root, "virtualScreenRect"),

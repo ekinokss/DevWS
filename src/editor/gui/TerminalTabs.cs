@@ -96,6 +96,7 @@ public sealed class TerminalTabsEditor : ObservableObject
 {
     private readonly List<TerminalDirectorySuggestion> _suggestedDirectories;
     private string _workingDirectory = "";
+    private string _detectionText;
     private TerminalTabEdit? _activeTab;
     private TerminalDirectorySuggestion? _selectedSuggestion;
     private bool _loading;
@@ -108,14 +109,25 @@ public sealed class TerminalTabsEditor : ObservableObject
     {
         IsManaged = isManaged;
         IsOpenCode = isOpenCode;
-        DetectionText = detectionText;
+        _detectionText = detectionText;
         _suggestedDirectories = suggestedDirectories?.ToList() ?? new List<TerminalDirectorySuggestion>();
     }
 
     public ObservableCollection<TerminalTabEdit> Tabs { get; } = new();
     public bool IsManaged { get; }
     public bool IsOpenCode { get; }
-    public string DetectionText { get; }
+    public string DetectionText
+    {
+        get => _detectionText;
+        private set
+        {
+            if (Set(ref _detectionText, value))
+            {
+                OnPropertyChanged(nameof(DetectionText));
+            }
+        }
+    }
+
     public IReadOnlyList<TerminalDirectorySuggestion> SuggestedDirectories => _suggestedDirectories;
     public bool HasSuggestions => _suggestedDirectories.Count > 0;
     public bool HasAtLeastOneTab => Tabs.Count >= 1;
@@ -234,6 +246,27 @@ public sealed class TerminalTabsEditor : ObservableObject
         {
             _loading = false;
         }
+    }
+
+    public void ApplyDirectoryInfo(
+        string detectionText,
+        string suggestedPath,
+        IEnumerable<TerminalDirectorySuggestion> suggestions)
+    {
+        _suggestedDirectories.Clear();
+        _suggestedDirectories.AddRange(suggestions);
+        DetectionText = detectionText;
+        OnPropertyChanged(nameof(SuggestedDirectories));
+        OnPropertyChanged(nameof(HasSuggestions));
+
+        if (!string.IsNullOrWhiteSpace(WorkingDirectory) || string.IsNullOrWhiteSpace(suggestedPath))
+        {
+            return;
+        }
+
+        WorkingDirectory = suggestedPath;
+        SelectedSuggestion = _suggestedDirectories.FirstOrDefault(candidate =>
+            string.Equals(candidate.Path, suggestedPath, StringComparison.OrdinalIgnoreCase));
     }
 
     public TerminalTabEdit AddTab(string command = "", string argsText = "", string pathOverride = "")

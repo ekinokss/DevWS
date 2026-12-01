@@ -53,6 +53,51 @@ function Test-DevWSDesktopCaptureShellWindow {
     return $false
 }
 
+function Get-DevWSDesktopCaptureLightTopology {
+    # Immediate display bounds for the preview. Identity/fingerprint work is
+    # deliberately deferred; the async directory/topology pass supplies the
+    # authoritative topology before save.
+    Add-Type -AssemblyName System.Windows.Forms
+
+    $monitors = [System.Collections.Generic.List[object]]::new()
+    $left = [int]::MaxValue
+    $top = [int]::MaxValue
+    $right = [int]::MinValue
+    $bottom = [int]::MinValue
+
+    foreach ($screen in @([System.Windows.Forms.Screen]::AllScreens)) {
+        $bounds = $screen.Bounds
+        $work = $screen.WorkingArea
+        $left = [Math]::Min($left, [int]$bounds.X)
+        $top = [Math]::Min($top, [int]$bounds.Y)
+        $right = [Math]::Max($right, [int]($bounds.X + $bounds.Width))
+        $bottom = [Math]::Max($bottom, [int]($bounds.Y + $bounds.Height))
+
+        $monitors.Add([pscustomobject][ordered]@{
+            FriendlyName     = ""
+            Primary          = [bool]$screen.Primary
+            MonitorRect      = [pscustomobject][ordered]@{ x = [int]$bounds.X; y = [int]$bounds.Y; w = [int]$bounds.Width; h = [int]$bounds.Height }
+            WorkRect         = [pscustomobject][ordered]@{ x = [int]$work.X; y = [int]$work.Y; w = [int]$work.Width; h = [int]$work.Height }
+            ScalePercent     = 100
+            OutputTechnology = ""
+            IdentityToken    = ""
+            DevicePath       = ""
+        }) | Out-Null
+    }
+
+    if ($monitors.Count -eq 0) {
+        $left = 0; $top = 0; $right = 1; $bottom = 1
+    }
+
+    return [pscustomobject][ordered]@{
+        Available         = $true
+        Fingerprint       = $null
+        Monitors          = @($monitors.ToArray())
+        VirtualScreenRect = [pscustomobject][ordered]@{ x = $left; y = $top; w = ($right - $left); h = ($bottom - $top) }
+        Error             = $null
+    }
+}
+
 function Get-DevWSDesktopCaptureMonitorPlacement {
     param(
         [Parameter(Mandatory)]$Rect,
@@ -220,6 +265,118 @@ function Get-DevWSDesktopCaptureManagedTerminals {
     return $map
 }
 
+function Test-DevWSDesktopCaptureManagedTitle {
+    param(
+        [string]$Title,
+        $Terminal
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Title)) {
+        return $false
+    }
+
+    $windowId = [string](Get-DevWSProperty -Object $Terminal -Name "windowId")
+
+    if ([string]::IsNullOrWhiteSpace($windowId)) {
+        return $false
+    }
+
+    $tabCount = if (Test-DevWSProperty -Object $Terminal -Name "tabs") { @($Terminal.tabs).Count } else { 1 }
+    $tabCount = [Math]::Max(1, $tabCount)
+
+    for ($tabIndex = 0; $tabIndex -lt $tabCount; $tabIndex++) {
+        if ($Title -ieq (Get-DevWSTerminalTabTitle -WindowId $windowId -TabIndex $tabIndex)) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
+function Get-DevWSDesktopCaptureManagedTerminalsFast {
+    # Fast capture preview mapping: runtime state plus the active window title
+    # only. It deliberately does not traverse UI Automation; an unmatched
+    # managed definition stays a new terminal in the preview. Save-time
+    # matching performs the same title check against the target set, so a
+    # visible managed terminal keeps its identity even if this preview missed it.
+    param(
+        [Parameter(Mandatory)]$Config,
+        $State,
+        [AllowEmptyCollection()][object[]]$Windows = @()
+    )
+
+    $map = @{}
+    $terminalWindows = @($Windows | Where-Object {
+        $null -ne $_ -and
+        ([string]$_.class -eq "CASCADIA_HOSTING_WINDOW_CLASS" -or
+         [string]$_.processName -eq "WindowsTerminal.exe")
+    })
+
+    foreach ($set in @(Get-DevWSSets -Config $Config)) {
+        if ($null -eq $set) { continue }
+
+        foreach ($terminal in @($set.windows)) {
+            if ($null -eq $terminal -or [string]$terminal.type -ne "terminal") { continue }
+
+            $windowId = [string](Get-DevWSProperty -Object $terminal -Name "windowId")
+
+            if ([string]::IsNullOrWhiteSpace($windowId)) { continue }
+
+            $hwnd = 0
+
+            if ($null -ne $State) {
+                $entry = Get-DevWSRuntimeTerminal -State $State -SetId ([string]$set.id) -Id ([string]$terminal.id)
+
+                if ($null -ne $entry -and [long]$entry.hwnd -gt 0) {
+                    $entryHwnd = [long]$entry.hwnd
+
+                    if (@($terminalWindows | Where-Object { [long]$_.hwnd -eq $entryHwnd }).Count -gt 0) {
+                        $hwnd = $entryHwnd
+                    }
+                }
+            }
+
+            if ($hwnd -eq 0) {
+                foreach ($window in $terminalWindows) {
+                    if (Test-DevWSDesktopCaptureManagedTitle -Title ([string]$window.title) -Terminal $terminal) {
+                        $hwnd = [long]$window.hwnd
+                        break
+                    }
+                }
+            }
+
+            if ($hwnd -le 0) { continue }
+
+            $tabs = @($terminal.tabs)
+            $command = ""
+            $arguments = @()
+
+            if ($tabs.Count -gt 0 -and $null -ne $tabs[0]) {
+                $command = [string](Get-DevWSProperty -Object $tabs[0] -Name "command")
+                $arguments = @($tabs[0].args)
+            }
+
+            $map[$hwnd] = [pscustomobject][ordered]@{
+                Managed     = $true
+                SetId       = [string]$set.id
+                TerminalId  = [string]$terminal.id
+                WindowId    = $windowId
+                Path        = [string](Get-DevWSProperty -Object $terminal -Name "path")
+                Cwd         = $null
+                CwdStatus   = "pending"
+                CwdReason   = "deferred"
+                Command     = $command
+                Args        = @($arguments)
+                Tabs        = @($tabs)
+                ActiveTab   = [int](Get-DevWSProperty -Object $terminal -Name "activeTab")
+                TabCount    = $tabs.Count
+            }
+        }
+    }
+
+    return $map
+}
+
 function Get-DevWSDesktopCaptureAppGroupKey {
     param($Window)
 
@@ -252,14 +409,20 @@ function Get-DevWSDesktopCaptureUnionRect {
 
 function Get-DevWSDesktopCapturePreview {
     param(
-        [Parameter(Mandatory)]$Context
+        [Parameter(Mandatory)]$Context,
+        [switch]$Basic
     )
 
     $config = $Context.Config
-    $topology = Get-DevWSMonitorTopology
+    $topology = if ($Basic) { Get-DevWSDesktopCaptureLightTopology } else { Get-DevWSMonitorTopology }
     $state = Read-DevWSRuntimeState
     $probed = @(Get-DevWSAppWindowProbe -Config $config -Candidates @(Get-DevWSAppWindowCandidates))
-    $managedTerminals = Get-DevWSDesktopCaptureManagedTerminals -Config $config -State $state
+    $managedTerminals = if ($Basic) {
+        Get-DevWSDesktopCaptureManagedTerminalsFast -Config $config -State $state -Windows $probed
+    }
+    else {
+        Get-DevWSDesktopCaptureManagedTerminals -Config $config -State $state
+    }
     $applications = [ordered]@{}
     $terminals = [System.Collections.Generic.List[object]]::new()
 
@@ -329,8 +492,8 @@ function Get-DevWSDesktopCapturePreview {
                 managedSetId     = $(if ($null -ne $managed) { [string]$managed.SetId } else { $null })
                 managedTerminalId = $(if ($null -ne $managed) { [string]$managed.TerminalId } else { $null })
                 managedWindowId  = $(if ($null -ne $managed) { [string]$managed.WindowId } else { $null })
-                cwdStatus        = $(if ($null -ne $managed) { [string]$managed.CwdStatus } else { "unavailable" })
-                cwdReason        = $(if ($null -ne $managed) { [string]$managed.CwdReason } else { "unmanaged" })
+                cwdStatus        = $(if ($null -ne $managed) { [string]$managed.CwdStatus } elseif ($Basic) { "pending" } else { "unavailable" })
+                cwdReason        = $(if ($null -ne $managed) { [string]$managed.CwdReason } elseif ($Basic) { "deferred" } else { "unmanaged" })
                 defaultPath      = $(if ($null -ne $managed) { [string]$managed.Path } else { "" })
                 command          = $(if ($null -ne $managed) { [string]$managed.Command } else { "" })
                 args             = $(if ($null -ne $managed) { @($managed.Args) } else { @() })
@@ -377,7 +540,7 @@ function Get-DevWSDesktopCapturePreview {
 
     $unmanagedTerminals = @($terminals | Where-Object { -not [bool]$_.managed })
 
-    if ($unmanagedTerminals.Count -gt 0) {
+    if (-not $Basic -and $unmanagedTerminals.Count -gt 0) {
         $directorySuggestions = Get-DevWSDesktopCaptureDirectorySuggestions -TerminalWindows $unmanagedTerminals
 
         foreach ($terminal in $unmanagedTerminals) {
@@ -457,10 +620,17 @@ function Get-DevWSDesktopCapturePreview {
         $suffix++
     }
 
+    $topologyFingerprint = if ($null -ne $topology -and [bool]$topology.Available) {
+        [string](Get-DevWSProperty -Object $topology -Name "Fingerprint")
+    }
+    else {
+        ""
+    }
+
     return [pscustomobject][ordered]@{
         baseSha256            = (Get-DevWSFileSha256 -Path $Context.Location.Path)
-        topologyFingerprint   = $(if ($null -ne $topology -and [bool]$topology.Available) { [string]$topology.Fingerprint } else { $null })
-        topologyAvailable     = ($null -ne $topology -and [bool]$topology.Available)
+        topologyFingerprint   = $(if ([string]::IsNullOrWhiteSpace($topologyFingerprint)) { $null } else { $topologyFingerprint })
+        topologyAvailable     = (-not [string]::IsNullOrWhiteSpace($topologyFingerprint))
         defaultSet            = [string]$config.defaultSet
         suggestedSetId        = $suggestedSetId
         sets                  = @($setModels)
@@ -468,6 +638,7 @@ function Get-DevWSDesktopCapturePreview {
         virtualScreenRect     = $virtualScreenRect
         applications          = @($applications.Values | Sort-Object displayName)
         terminals             = @($terminals.ToArray() | Sort-Object title)
+        cwdPending            = [bool]$Basic
     }
 }
 
@@ -903,6 +1074,17 @@ function Invoke-DevWSDesktopCaptureSave {
             [string]::Equals($managedSetId, [string]$targetSet.id, [StringComparison]::OrdinalIgnoreCase)) {
             $terminalExisting = @(@($targetSet.windows) | Where-Object {
                 [string]$_.type -eq "terminal" -and [string]$_.id -ieq $managedTerminalId
+            }) | Select-Object -First 1
+        }
+
+        if ($null -eq $terminalExisting -and -not [bool]$terminalCandidate.managed) {
+            # The fast preview may not have resolved a managed definition when
+            # the managed tab is not the window's active title. Recover the
+            # same identity from the target set here so save never creates a
+            # duplicate for a visible managed terminal.
+            $terminalExisting = @(@($targetSet.windows) | Where-Object {
+                [string]$_.type -eq "terminal" -and
+                (Test-DevWSDesktopCaptureManagedTitle -Title ([string]$terminalCandidate.title) -Terminal $_)
             }) | Select-Object -First 1
         }
 

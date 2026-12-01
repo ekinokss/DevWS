@@ -161,6 +161,22 @@ function Get-DevWSNativeRuntimeLayout {
     }
 }
 
+function Get-DevWSNativeRepositoryCachePath {
+    param([Parameter(Mandatory)][string]$NativeRoot)
+
+    $parts = foreach ($fileName in $script:DevWSNativeSourceFileNames) {
+        $sourcePath = Join-Path $NativeRoot $fileName
+        $sourceHash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash
+        "$fileName`:$sourceHash"
+    }
+
+    $keyBytes = [Text.Encoding]::UTF8.GetBytes(($parts -join ";"))
+    $keyHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($keyBytes)).Substring(0, 20)
+    $cacheRoot = Join-Path $env:LOCALAPPDATA "DevWS\native-cache"
+    $null = New-Item -ItemType Directory -Path $cacheRoot -Force
+    return (Join-Path $cacheRoot "DevWS.Native.$keyHash.dll")
+}
+
 function Initialize-DevWSNativeRuntime {
     # Loads/compiles the single native assembly at most once per process. The
     # fast path is a type-presence check; every subsystem initializer delegates
@@ -189,10 +205,63 @@ function Initialize-DevWSNativeRuntime {
             }
         }
 
-        # One Add-Type for every missing source: a cold process compiles the
-        # whole native set together, and repeated initialization never reaches
-        # this branch.
-        if ($sourcesToCompile.Count -gt 0) {
+        # A cold repository process compiles the whole native set. Cache the
+        # generated assembly under LOCALAPPDATA so later capture processes load
+        # it by bytes instead of recompiling. The cache key covers every
+        # source file's content.
+        if ($sourcesToCompile.Count -eq $script:DevWSNativeSourceFileNames.Count) {
+            $cachePath = Get-DevWSNativeRepositoryCachePath -NativeRoot $layout.NativeRoot
+            $loadedFromCache = $false
+
+            if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
+                try {
+                    $cacheAssembly = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($cachePath))
+                    $cacheMissing = @(Get-DevWSNativeRequiredTypeNames | Where-Object {
+                        $null -eq $cacheAssembly.GetType($_, $false)
+                    })
+                    $cacheTerminalType = $cacheAssembly.GetType("DevWSTerminalNative", $false)
+
+                    if ($cacheMissing.Count -eq 0 -and
+                        (Test-DevWSTerminalNativeMethodSurface -Type $cacheTerminalType)) {
+                        $loadedFromCache = $true
+                    }
+                }
+                catch {
+                    $loadedFromCache = $false
+                }
+
+                if (-not $loadedFromCache) {
+                    Remove-Item -LiteralPath $cachePath -Force -ErrorAction SilentlyContinue
+                }
+            }
+
+            if (-not $loadedFromCache) {
+                $temporaryDll = Join-Path (Split-Path -Parent $cachePath) ("DevWS.Native.{0}.{1}.tmp.dll" -f $PID, [Guid]::NewGuid().ToString("N"))
+
+                try {
+                    Add-Type -Path @($sourcesToCompile) -OutputAssembly $temporaryDll -ErrorAction Stop
+                    $assemblyBytes = [System.IO.File]::ReadAllBytes($temporaryDll)
+                }
+                finally {
+                    Remove-Item -LiteralPath $temporaryDll -Force -ErrorAction SilentlyContinue
+                }
+
+                if ($assemblyBytes.Length -gt 0) {
+                    $null = [System.Reflection.Assembly]::Load($assemblyBytes)
+                    $temporaryCache = "$cachePath.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+
+                    try {
+                        [System.IO.File]::WriteAllBytes($temporaryCache, $assemblyBytes)
+                        Move-Item -LiteralPath $temporaryCache -Destination $cachePath -Force
+                    }
+                    catch {
+                        Remove-Item -LiteralPath $temporaryCache -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        }
+        elseif ($sourcesToCompile.Count -gt 0) {
+            # Partial loads (unusual) keep the in-memory compile path.
             Add-Type -Path @($sourcesToCompile) -ErrorAction Stop
         }
     }

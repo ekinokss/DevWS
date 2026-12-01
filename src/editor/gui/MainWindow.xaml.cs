@@ -25,6 +25,8 @@ public partial class MainWindow : Window
     private bool _liveBusy;
     private int _liveWindowCount;
     private string _liveStatusText = "";
+    private readonly Dictionary<string, CaptureDirectorySuggestion> _directorySuggestionCache =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private enum CanvasMode
     {
@@ -202,7 +204,7 @@ public partial class MainWindow : Window
 
     private async void CaptureDesktopButton_Click(object sender, RoutedEventArgs e)
     {
-        await OpenCaptureAsync(null);
+        await OpenCaptureAsync(GetRecentCapturePreview());
     }
 
     private async void CaptureLiveArrangement_Click(object sender, RoutedEventArgs e)
@@ -212,7 +214,47 @@ public partial class MainWindow : Window
             return;
         }
 
-        await OpenCaptureAsync(_livePreview);
+        await OpenCaptureAsync(GetRecentCapturePreview());
+    }
+
+    private CapturePreviewData? GetRecentCapturePreview()
+    {
+        return _livePreview is not null &&
+               _liveCapturedAt is not null &&
+               DateTimeOffset.Now - _liveCapturedAt.Value < TimeSpan.FromSeconds(60)
+            ? _livePreview
+            : null;
+    }
+
+    private void SetRecentCapturePreview(CapturePreviewData? preview)
+    {
+        if (preview is null)
+        {
+            return;
+        }
+
+        _livePreview = preview;
+        _liveCapturedAt = DateTimeOffset.Now;
+        _liveWindowCount = preview.Applications.Sum(application => application.Windows.Count) +
+                           preview.Terminals.Count;
+
+        foreach (var terminal in preview.Terminals)
+        {
+            if (terminal.Managed || string.IsNullOrWhiteSpace(terminal.LastCwdStatus))
+            {
+                continue;
+            }
+
+            _directorySuggestionCache[CaptureTerminalRow.DirectoryCacheKey(terminal.Hwnd, terminal.Title)] =
+                new CaptureDirectorySuggestion
+                {
+                    Hwnd = terminal.Hwnd,
+                    IsOpenCode = terminal.IsOpenCode,
+                    SuggestedPath = terminal.LastSuggestedPath,
+                    CwdStatus = terminal.LastCwdStatus,
+                    Candidates = terminal.LastDirectoryCandidates
+                };
+        }
     }
 
     private async Task OpenCaptureAsync(CapturePreviewData? preloadedPreview)
@@ -239,12 +281,16 @@ public partial class MainWindow : Window
                 runner,
                 _viewModel.IsDevelopmentConfig,
                 _viewModel.ConfigEffectivePath,
-                preloadedPreview)
+                preloadedPreview,
+                _directorySuggestionCache)
             {
                 Owner = this
             };
 
-            if (dialog.ShowDialog() != true || string.IsNullOrWhiteSpace(dialog.SavedSetId))
+            var result = dialog.ShowDialog();
+            SetRecentCapturePreview(dialog.LastPreview);
+
+            if (result != true || string.IsNullOrWhiteSpace(dialog.SavedSetId))
             {
                 RefreshLiveBannerState();
                 return;
@@ -343,15 +389,14 @@ public partial class MainWindow : Window
                 PwshLocator.Resolve(),
                 WorkspaceScriptLocator.Resolve(),
                 _viewModel.ConfigEffectivePath);
-            var preview = await runner.PreviewAsync();
+            var preview = await runner.PreviewBasicAsync();
 
             if (request != _liveRequestId || _canvasMode != CanvasMode.Live)
             {
                 return;
             }
 
-            _livePreview = preview;
-            _liveCapturedAt = DateTimeOffset.Now;
+            SetRecentCapturePreview(preview);
             RenderLivePreview(preview);
         }
         catch (Exception ex)

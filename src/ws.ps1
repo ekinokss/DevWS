@@ -20,6 +20,41 @@ $Remaining = @($args)
 
 $LibDir = Join-Path $PSScriptRoot "lib"
 
+# Capture preview/cwd calls are latency-sensitive. Load only the libraries
+# those read-only paths need instead of the whole CLI surface.
+$captureFastMode = ""
+if ($Command -ieq "capture-desktop") {
+    $captureTokens = @($args | ForEach-Object { [string]$_ })
+    if ($captureTokens -contains "--cwd") {
+        $captureFastMode = "cwd"
+    }
+    elseif ($captureTokens -contains "--basic") {
+        $captureFastMode = "basic"
+    }
+}
+
+if ($captureFastMode -eq "basic") {
+    . (Join-Path $LibDir "devws-paths.ps1")
+    . (Join-Path $LibDir "devws-config.ps1")
+    . (Join-Path $LibDir "devws-native.ps1")
+    . (Join-Path $LibDir "devws-app-ownership.ps1")
+    . (Join-Path $LibDir "devws-app-window.ps1")
+    . (Join-Path $LibDir "devws-state.ps1")
+    . (Join-Path $LibDir "devws-capture.ps1")
+    . (Join-Path $LibDir "devws-desktop-capture.ps1")
+    . (Join-Path $LibDir "devws-ahk.ps1")
+    . (Join-Path $LibDir "devws-window-ops.ps1")
+    . (Join-Path $LibDir "devws-help.ps1")
+}
+elseif ($captureFastMode -eq "cwd") {
+    . (Join-Path $LibDir "devws-paths.ps1")
+    . (Join-Path $LibDir "devws-config.ps1")
+    . (Join-Path $LibDir "devws-native.ps1")
+    . (Join-Path $LibDir "devws-monitor.ps1")
+    . (Join-Path $LibDir "devws-desktop-capture.ps1")
+    . (Join-Path $LibDir "devws-help.ps1")
+}
+else {
 . (Join-Path $LibDir "devws-paths.ps1")
 . (Join-Path $LibDir "devws-config.ps1")
 . (Join-Path $LibDir "devws-native.ps1")
@@ -84,6 +119,7 @@ $LibDir = Join-Path $PSScriptRoot "lib"
 . (Join-Path $LibDir "devws-install.ps1")
 . (Join-Path $LibDir "devws-health.ps1")
 . (Join-Path $LibDir "devws-tools.ps1")
+}
 
 function Assert-DevWSNoExtraArguments {
     param(
@@ -3608,24 +3644,123 @@ try {
             $mode = "preview"
             $payloadPath = $null
             $asJson = $false
+            $basic = $false
 
             for ($index = 0; $index -lt $tokens.Count; $index++) {
                 $token = [string]$tokens[$index]
                 switch ($token.ToLowerInvariant()) {
                     "--preview" { $mode = "preview" }
                     "--save" { $mode = "save" }
+                    "--cwd" { $mode = "cwd" }
+                    "--basic" { $basic = $true }
                     "--json" { $asJson = $true }
                     "--payload" {
                         $index++
-                        if ($index -ge $tokens.Count) { throw "Usage: ws capture-desktop --save --payload <path> [--json]" }
+                        if ($index -ge $tokens.Count) { throw "Usage: ws capture-desktop --save|--cwd --payload <path> [--json]" }
                         $payloadPath = [string]$tokens[$index]
                     }
-                    default { throw "Usage: ws capture-desktop [--preview|--save --payload <path>] [--json]" }
+                    default { throw "Usage: ws capture-desktop [--preview [--basic]|--cwd --payload <path>|--save --payload <path>] [--json]" }
                 }
             }
 
             try {
-                $context = Get-DevWSContext -Quiet
+                if ($mode -eq "cwd") {
+                    if ([string]::IsNullOrWhiteSpace($payloadPath) -or -not (Test-Path -LiteralPath $payloadPath -PathType Leaf)) {
+                        throw "A readable --payload JSON file is required for --cwd."
+                    }
+                    $payload = Get-Content -LiteralPath $payloadPath -Raw | ConvertFrom-Json
+                    $terminalWindows = @()
+
+                    if (Test-DevWSProperty -Object $payload -Name "terminals") {
+                        $terminalWindows = @($payload.terminals)
+                    }
+
+                    $suggestions = @{}
+                    $cwdError = $null
+
+                    try {
+                        $suggestions = Get-DevWSDesktopCaptureDirectorySuggestions -TerminalWindows $terminalWindows
+                    }
+                    catch {
+                        $cwdError = $_.Exception.Message
+                    }
+
+                    $items = [System.Collections.Generic.List[object]]::new()
+
+                    foreach ($key in @($suggestions.Keys)) {
+                        $suggestion = $suggestions[$key]
+                        $items.Add([pscustomobject][ordered]@{
+                            hwnd          = [string]$key
+                            isOpenCode    = [bool]$suggestion.isOpenCode
+                            suggestedPath = [string]$suggestion.suggestedPath
+                            cwdStatus     = [string]$suggestion.cwdStatus
+                            cwdCandidates = @($suggestion.cwdCandidates)
+                        }) | Out-Null
+                    }
+
+                    $topologyModel = [pscustomobject][ordered]@{
+                        available         = $false
+                        fingerprint       = $null
+                        monitors          = @()
+                        virtualScreenRect = $null
+                        error             = $null
+                    }
+
+                    try {
+                        $topology = Get-DevWSMonitorTopology
+                        $monitorModels = [System.Collections.Generic.List[object]]::new()
+
+                        if ($null -ne $topology -and [bool]$topology.Available) {
+                            foreach ($monitor in @($topology.Monitors)) {
+                                $monitorModels.Add([pscustomobject][ordered]@{
+                                    identity         = [string](Get-DevWSProperty -Object $monitor -Name "IdentityToken")
+                                    instance         = [string](Get-DevWSProperty -Object $monitor -Name "DevicePath")
+                                    friendlyName     = [string](Get-DevWSProperty -Object $monitor -Name "FriendlyName")
+                                    primary          = [bool](Get-DevWSProperty -Object $monitor -Name "Primary")
+                                    monitorRect      = Get-DevWSProperty -Object $monitor -Name "MonitorRect"
+                                    workRect         = Get-DevWSProperty -Object $monitor -Name "WorkRect"
+                                    scalePercent     = [int](Get-DevWSProperty -Object $monitor -Name "ScalePercent")
+                                    outputTechnology = [string](Get-DevWSProperty -Object $monitor -Name "OutputTechnology")
+                                }) | Out-Null
+                            }
+                        }
+
+                        $fingerprint = [string](Get-DevWSProperty -Object $topology -Name "Fingerprint")
+
+                        $topologyModel = [pscustomobject][ordered]@{
+                            available         = (-not [string]::IsNullOrWhiteSpace($fingerprint))
+                            fingerprint       = $(if ([string]::IsNullOrWhiteSpace($fingerprint)) { $null } else { $fingerprint })
+                            monitors          = @($monitorModels.ToArray())
+                            virtualScreenRect = Get-DevWSProperty -Object $topology -Name "VirtualScreenRect"
+                            error             = $null
+                        }
+                    }
+                    catch {
+                        $topologyModel.error = $_.Exception.Message
+                    }
+
+                    [pscustomobject][ordered]@{
+                        ok          = $true
+                        suggestions = @($items.ToArray())
+                        cwdError    = $cwdError
+                        topology    = $topologyModel
+                    } | ConvertTo-Json -Depth 20 -Compress
+                    return
+                }
+
+                if ($basic -and $mode -eq "preview") {
+                    # The editor already validated this configuration. Skip the
+                    # duplicate validation on the latency-sensitive preview;
+                    # save still validates the full target configuration.
+                    $location = Resolve-DevWSConfigLocation -StartPath $PSScriptRoot
+                    $context = [pscustomobject]@{
+                        Location = $location
+                        Config   = Read-DevWSConfigFile -Path $location.Path
+                    }
+                }
+                else {
+                    $context = Get-DevWSContext -Quiet
+                }
 
                 if ($mode -eq "save") {
                     if ([string]::IsNullOrWhiteSpace($payloadPath) -or -not (Test-Path -LiteralPath $payloadPath -PathType Leaf)) {
@@ -3636,11 +3771,11 @@ try {
                     $result | ConvertTo-Json -Depth 20 -Compress
                 }
                 else {
-                    Get-DevWSDesktopCapturePreview -Context $context | ConvertTo-Json -Depth 20 -Compress
+                    Get-DevWSDesktopCapturePreview -Context $context -Basic:$basic | ConvertTo-Json -Depth 20 -Compress
                 }
             }
             catch {
-                if ($asJson -or $mode -eq "preview" -or $mode -eq "save") {
+                if ($asJson -or $mode -in @("preview", "save", "cwd")) {
                     [pscustomobject]@{
                         ok = $false
                         error = [pscustomobject]@{

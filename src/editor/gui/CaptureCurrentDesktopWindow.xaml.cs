@@ -15,6 +15,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
     private readonly bool _isDevelopmentConfig;
     private readonly string _configPath;
     private readonly CapturePreviewData? _initialPreview;
+    private readonly IReadOnlyDictionary<string, CaptureDirectorySuggestion> _directoryCache;
     private CapturePreviewData? _preview;
     private CaptureSetOption? _selectedTarget;
     private CaptureApplicationRow? _selectedApplication;
@@ -28,22 +29,35 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
     private string _discoveryErrorText = "";
     private bool _loading;
     private bool _syncingSelection;
+    private CancellationTokenSource? _directoryCts;
+    private CancellationTokenSource? _discoveryCts;
+    private bool _isEnrichingDirectories;
 
     public CaptureCurrentDesktopWindow(
         CaptureRunner runner,
         bool isDevelopmentConfig = false,
         string? configPath = null,
-        CapturePreviewData? initialPreview = null)
+        CapturePreviewData? initialPreview = null,
+        IReadOnlyDictionary<string, CaptureDirectorySuggestion>? directoryCache = null)
     {
         _runner = runner;
         _isDevelopmentConfig = isDevelopmentConfig;
         _configPath = configPath ?? "";
         _initialPreview = initialPreview;
+        _directoryCache = directoryCache ?? new Dictionary<string, CaptureDirectorySuggestion>(StringComparer.OrdinalIgnoreCase);
         InitializeComponent();
         DataContext = this;
         SourceInitialized += (_, _) => WindowTheme.ApplyDarkTitleBar(this);
         Loaded += Window_Loaded;
+        Closed += (_, _) =>
+        {
+            _directoryCts?.Cancel();
+            _discoveryCts?.Cancel();
+        };
     }
+
+    public CapturePreviewData? LastPreview => _preview;
+    public bool IsEnrichingDirectories => _isEnrichingDirectories;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -245,14 +259,16 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
     {
         if (_initialPreview is not null)
         {
-            ApplyPreview(_initialPreview, TimeSpan.Zero, "live desktop snapshot");
+            ApplyPreview(_initialPreview, TimeSpan.Zero, "recent desktop snapshot");
             IsDiscovering = false;
             IsBusy = false;
             OnPropertyChanged(nameof(CanSave));
+            StartDirectoryEnrichment();
             return;
         }
 
         await DiscoverAsync();
+        StartDirectoryEnrichment();
     }
 
     private async Task DiscoverAsync()
@@ -261,6 +277,11 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         {
             return;
         }
+
+        _discoveryCts?.Cancel();
+        _discoveryCts?.Dispose();
+        _discoveryCts = new CancellationTokenSource();
+        var discoveryToken = _discoveryCts.Token;
 
         IsDiscovering = true;
         IsBusy = true;
@@ -280,9 +301,13 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             Terminals.Clear();
 
             var watch = Stopwatch.StartNew();
-            var preview = await _runner.PreviewAsync();
+            var preview = await _runner.PreviewBasicAsync(discoveryToken);
             watch.Stop();
             ApplyPreview(preview, watch.Elapsed, null);
+        }
+        catch (OperationCanceledException)
+        {
+            _loading = false;
         }
         catch (Exception ex)
         {
@@ -335,6 +360,12 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                 terminal.PropertyChanged -= Row_PropertyChanged;
                 terminal.PropertyChanged += Row_PropertyChanged;
                 Terminals.Add(terminal);
+
+                if (!terminal.Managed &&
+                    _directoryCache.TryGetValue(CaptureTerminalRow.DirectoryCacheKey(terminal.Hwnd, terminal.Title), out var cached))
+                {
+                    terminal.ApplyDirectoryInfo(cached);
+                }
             }
 
             _loading = false;
@@ -349,10 +380,13 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             var applicationLabel = Applications.Count == 1 ? "application" : "applications";
             var terminalLabel = Terminals.Count == 1 ? "terminal window" : "terminal windows";
             var timing = elapsed > TimeSpan.Zero ? $" in {elapsed.TotalSeconds:0.0}s" : "";
+            var pendingNote = preview.CwdPending
+                ? " Working directories are loading in the background."
+                : "";
 
             StatusText = sourceNote is null
-                ? $"Found {Applications.Count} {applicationLabel} and {Terminals.Count} {terminalLabel}{timing}. Review the selection, then save the workspace.{topologyNote}"
-                : $"Using the {sourceNote}: {Applications.Count} {applicationLabel} and {Terminals.Count} {terminalLabel}. Review the selection, then save the workspace.{topologyNote}";
+                ? $"Found {Applications.Count} {applicationLabel} and {Terminals.Count} {terminalLabel}{timing}. Review the selection, then save the workspace.{pendingNote}{topologyNote}"
+                : $"Using the {sourceNote}: {Applications.Count} {applicationLabel} and {Terminals.Count} {terminalLabel}. Review the selection, then save the workspace.{pendingNote}{topologyNote}";
 
             UpdateNewSetBox();
         }
@@ -362,9 +396,132 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         }
     }
 
+    private void StartDirectoryEnrichment()
+    {
+        _directoryCts?.Cancel();
+        _directoryCts?.Dispose();
+        _directoryCts = new CancellationTokenSource();
+
+        var terminals = Terminals
+            .Where(terminal => !terminal.Managed)
+            .OrderByDescending(terminal => ReferenceEquals(terminal, SelectedTerminal))
+            .ThenByDescending(terminal => terminal.Include)
+            .ToArray();
+
+        var needsDirectoryInfo = terminals.Any(terminal =>
+            !terminal.TabsEditor.HasWorkingDirectory &&
+            terminal.TabsEditor.SuggestedDirectories.Count == 0);
+        var needsTopology = _preview?.TopologyAvailable != true;
+
+        if (!needsDirectoryInfo && !needsTopology)
+        {
+            var ready = terminals.Count(terminal => terminal.TabsEditor.HasWorkingDirectory);
+            StatusText = terminals.Length == 0
+                ? "Review the selection, then save the workspace."
+                : $"Working directories ready for {ready} of {terminals.Length} terminal(s). Review the selection, then save the workspace.";
+            OnPropertyChanged(nameof(CanSave));
+            return;
+        }
+
+        _ = EnrichDirectoriesAsync(terminals, _directoryCts.Token);
+    }
+
+    private async Task EnrichDirectoriesAsync(
+        IReadOnlyList<CaptureTerminalRow> terminals,
+        CancellationToken cancellationToken)
+    {
+        _isEnrichingDirectories = true;
+
+        try
+        {
+            var discovery = await _runner.DiscoverDirectoriesAsync(terminals, cancellationToken);
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            ApplyTopologyUpdate(discovery.Topology);
+
+            var byHwnd = discovery.Suggestions
+                .GroupBy(suggestion => suggestion.Hwnd, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+
+            foreach (var terminal in terminals
+                .OrderByDescending(terminal => ReferenceEquals(terminal, SelectedTerminal))
+                .ThenByDescending(terminal => terminal.Include))
+            {
+                if (byHwnd.TryGetValue(terminal.Hwnd, out var suggestion))
+                {
+                    terminal.ApplyDirectoryInfo(suggestion);
+                }
+            }
+
+            var ready = terminals.Count(terminal => terminal.TabsEditor.HasWorkingDirectory);
+            var topologyNote = _preview?.TopologyAvailable == true
+                ? ""
+                : " Monitor topology is still unavailable; save remains disabled.";
+            StatusText = terminals.Count == 0
+                ? $"Review the selection, then save the workspace.{topologyNote}"
+                : $"Working directories ready for {ready} of {terminals.Count} terminal(s). Review the selection, then save the workspace.{topologyNote}";
+            OnPropertyChanged(nameof(CanSave));
+            UpdateNewSetBox();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                var topologyOnly = await _runner.DiscoverDirectoriesAsync(
+                    Array.Empty<CaptureTerminalRow>(),
+                    cancellationToken);
+                ApplyTopologyUpdate(topologyOnly.Topology);
+            }
+            catch
+            {
+            }
+
+            StatusText = $"Working directories are unavailable for now: {ex.Message}";
+            OnPropertyChanged(nameof(CanSave));
+        }
+        finally
+        {
+            _isEnrichingDirectories = false;
+        }
+    }
+
+    private void ApplyTopologyUpdate(CaptureTopologyUpdate topology)
+    {
+        if (_preview is null || !topology.Available || string.IsNullOrWhiteSpace(topology.Fingerprint))
+        {
+            return;
+        }
+
+        _preview.TopologyFingerprint = topology.Fingerprint;
+        _preview.TopologyAvailable = true;
+        _preview.CwdPending = false;
+
+        if (topology.Monitors.Count > 0)
+        {
+            _preview.Monitors = topology.Monitors;
+        }
+
+        if (topology.VirtualScreenRect is not null)
+        {
+            _preview.VirtualScreenRect = topology.VirtualScreenRect;
+        }
+
+        RefreshPreviewCanvas();
+        FitPreview();
+        OnPropertyChanged(nameof(CanSave));
+    }
+
     private async void RetryButton_Click(object sender, RoutedEventArgs e)
     {
         await DiscoverAsync();
+        StartDirectoryEnrichment();
     }
 
     private void Row_PropertyChanged(object? sender, PropertyChangedEventArgs e)

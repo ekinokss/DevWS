@@ -50,7 +50,62 @@ public sealed class CaptureRunner
         return CapturePreviewData.Parse(document.RootElement);
     }
 
+    public async Task<CapturePreviewData> PreviewBasicAsync(CancellationToken cancellationToken = default)
+    {
+        using var document = await RunAsync("--preview", null, cancellationToken, basic: true).ConfigureAwait(false);
+        return CapturePreviewData.Parse(document.RootElement);
+    }
+
+    public async Task<CaptureDirectoryDiscoveryResult> DiscoverDirectoriesAsync(
+        IEnumerable<CaptureTerminalRow> terminals,
+        CancellationToken cancellationToken = default)
+    {
+        var windows = terminals.Select(terminal => new Dictionary<string, object?>
+        {
+            ["hwnd"] = terminal.Hwnd,
+            ["pid"] = terminal.Pid,
+            ["title"] = terminal.Title,
+            ["isOpenCode"] = terminal.IsOpenCode
+        }).ToArray();
+
+        using var document = await RunWithPayloadAsync(
+            "--cwd",
+            new Dictionary<string, object?> { ["terminals"] = windows },
+            cancellationToken).ConfigureAwait(false);
+
+        var result = new List<CaptureDirectorySuggestion>();
+
+        if (document.RootElement.ValueKind == JsonValueKind.Object &&
+            document.RootElement.TryGetProperty("suggestions", out var suggestions) &&
+            suggestions.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var suggestion in suggestions.EnumerateArray())
+            {
+                result.Add(CaptureDirectorySuggestion.Parse(suggestion));
+            }
+        }
+
+        var topology = document.RootElement.ValueKind == JsonValueKind.Object
+            ? CaptureTopologyUpdate.Parse(JsonText.Object(document.RootElement, "topology"))
+            : new CaptureTopologyUpdate();
+
+        return new CaptureDirectoryDiscoveryResult
+        {
+            Suggestions = result,
+            Topology = topology
+        };
+    }
+
     public async Task<CaptureSaveResult> SaveAsync(object payload, CancellationToken cancellationToken = default)
+    {
+        using var document = await RunWithPayloadAsync("--save", payload, cancellationToken).ConfigureAwait(false);
+        return CaptureSaveResult.Parse(document.RootElement);
+    }
+
+    private async Task<JsonDocument> RunWithPayloadAsync(
+        string mode,
+        object payload,
+        CancellationToken cancellationToken)
     {
         var tempPath = Path.Combine(Path.GetTempPath(), $"devws-capture-{Guid.NewGuid():N}.json");
         try
@@ -61,8 +116,7 @@ public sealed class CaptureRunner
                 new UTF8Encoding(false),
                 cancellationToken).ConfigureAwait(false);
 
-            using var document = await RunAsync("--save", tempPath, cancellationToken).ConfigureAwait(false);
-            return CaptureSaveResult.Parse(document.RootElement);
+            return await RunAsync(mode, tempPath, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -83,7 +137,8 @@ public sealed class CaptureRunner
     private async Task<JsonDocument> RunAsync(
         string mode,
         string? payloadPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool basic = false)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -105,6 +160,12 @@ public sealed class CaptureRunner
         startInfo.ArgumentList.Add(_workspaceScriptPath);
         startInfo.ArgumentList.Add("capture-desktop");
         startInfo.ArgumentList.Add(mode);
+
+        if (basic)
+        {
+            startInfo.ArgumentList.Add("--basic");
+        }
+
         if (!string.IsNullOrWhiteSpace(payloadPath))
         {
             startInfo.ArgumentList.Add("--payload");
@@ -150,6 +211,21 @@ public sealed class CaptureRunner
             }
 
             throw new CaptureCommandException("Desktop capture timed out. No workspace was saved.");
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+            }
+
+            throw;
         }
 
         var stdout = (await stdoutTask.ConfigureAwait(false)).Trim();
