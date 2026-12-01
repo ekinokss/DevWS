@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
@@ -21,8 +22,11 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
     private CaptureTerminalRow? _selectedTerminal;
     private string _newSetId = "";
     private bool _makeDefault;
-    private string _statusText = "Discovering visible windows...";
+    private string _statusText = "Finding open windows and displays...";
     private bool _isBusy;
+    private bool _isDiscovering = true;
+    private bool _hasDiscoveryError;
+    private string _discoveryErrorText = "";
     private bool _loading;
     private bool _syncingSelection;
 
@@ -64,6 +68,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             }
 
             OnPropertyChanged(nameof(CanSave));
+            OnPropertyChanged(nameof(ShowNewSetName));
             UpdateNewSetBox();
 
             if (!_loading)
@@ -155,15 +160,55 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             if (Set(ref _isBusy, value))
             {
                 OnPropertyChanged(nameof(CanSave));
+                OnPropertyChanged(nameof(CanRetry));
             }
         }
     }
+
+    public bool IsDiscovering
+    {
+        get => _isDiscovering;
+        private set
+        {
+            if (Set(ref _isDiscovering, value))
+            {
+                OnPropertyChanged(nameof(CanSave));
+                OnPropertyChanged(nameof(CanRetry));
+                OnPropertyChanged(nameof(CanConfigure));
+                OnPropertyChanged(nameof(ShowNewSetName));
+            }
+        }
+    }
+
+    public bool HasDiscoveryError
+    {
+        get => _hasDiscoveryError;
+        private set
+        {
+            if (Set(ref _hasDiscoveryError, value))
+            {
+                OnPropertyChanged(nameof(CanRetry));
+                OnPropertyChanged(nameof(CanConfigure));
+                OnPropertyChanged(nameof(ShowNewSetName));
+            }
+        }
+    }
+
+    public string DiscoveryErrorText
+    {
+        get => _discoveryErrorText;
+        private set => Set(ref _discoveryErrorText, value);
+    }
+
+    public bool CanRetry => HasDiscoveryError && !IsDiscovering && !IsBusy;
+    public bool CanConfigure => !IsDiscovering && !HasDiscoveryError;
+    public bool ShowNewSetName => CanConfigure && SelectedTarget?.IsNew == true;
 
     public bool CanSave
     {
         get
         {
-            if (IsBusy || _preview is null || SelectedTarget is null)
+            if (IsBusy || IsDiscovering || HasDiscoveryError || _preview is null || SelectedTarget is null)
             {
                 return false;
             }
@@ -196,32 +241,54 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
+        await DiscoverAsync();
+    }
+
+    private async Task DiscoverAsync()
+    {
+        if (IsDiscovering && _preview is not null)
+        {
+            return;
+        }
+
+        IsDiscovering = true;
+        IsBusy = true;
+        HasDiscoveryError = false;
+        DiscoveryErrorText = "";
+        StatusText = "Finding open windows and displays...";
+        _preview = null;
+        _loading = true;
+
         try
         {
-            _loading = true;
-            IsBusy = true;
-            StatusText = "Discovering visible windows...";
-            _preview = await _runner.PreviewAsync();
-
+            SelectedTarget = null;
+            SelectedApplication = null;
+            SelectedTerminal = null;
             TargetSets.Clear();
+            Applications.Clear();
+            Terminals.Clear();
+
+            var watch = Stopwatch.StartNew();
+            var preview = await _runner.PreviewAsync();
+            watch.Stop();
+            _preview = preview;
+
             TargetSets.Add(new CaptureSetOption { IsNew = true, Id = "" });
-            foreach (var set in _preview.Sets)
+            foreach (var set in preview.Sets)
             {
                 TargetSets.Add(set);
             }
 
             SelectedTarget = TargetSets[0];
-            NewSetId = _preview.SuggestedSetId;
+            NewSetId = preview.SuggestedSetId;
 
-            Applications.Clear();
-            foreach (var application in _preview.Applications)
+            foreach (var application in preview.Applications)
             {
                 application.PropertyChanged += Row_PropertyChanged;
                 Applications.Add(application);
             }
 
-            Terminals.Clear();
-            foreach (var terminal in _preview.Terminals)
+            foreach (var terminal in preview.Terminals)
             {
                 terminal.PropertyChanged += Row_PropertyChanged;
                 Terminals.Add(terminal);
@@ -233,27 +300,34 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             SelectedApplication = Applications.FirstOrDefault(row => row.Include);
             FitPreview();
 
-            var topologyNote = _preview.TopologyAvailable
+            var topologyNote = preview.TopologyAvailable
                 ? ""
                 : " Monitor topology is unavailable, so saving is disabled.";
             var applicationLabel = Applications.Count == 1 ? "application" : "applications";
             var terminalLabel = Terminals.Count == 1 ? "terminal window" : "terminal windows";
-            StatusText = $"Found {Applications.Count} {applicationLabel} and {Terminals.Count} {terminalLabel}. " +
-                         "Review the selection, then save the workspace." + topologyNote;
+            StatusText = $"Found {Applications.Count} {applicationLabel} and {Terminals.Count} {terminalLabel} " +
+                         $"in {watch.Elapsed.TotalSeconds:0.0}s. Review the selection, then save the workspace." + topologyNote;
             UpdateNewSetBox();
         }
         catch (Exception ex)
         {
             _loading = false;
-            StatusText = ex.Message;
-            EditorDialog.ShowError(this, "Capture discovery failed", ex.Message);
+            HasDiscoveryError = true;
+            DiscoveryErrorText = ex.Message;
+            StatusText = "Could not discover the desktop.";
         }
         finally
         {
             _loading = false;
             IsBusy = false;
+            IsDiscovering = false;
             OnPropertyChanged(nameof(CanSave));
         }
+    }
+
+    private async void RetryButton_Click(object sender, RoutedEventArgs e)
+    {
+        await DiscoverAsync();
     }
 
     private void Row_PropertyChanged(object? sender, PropertyChangedEventArgs e)

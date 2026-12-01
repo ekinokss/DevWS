@@ -281,11 +281,15 @@ function Get-DevWSDesktopCapturePreview {
         if ([string]::Equals($className, "CASCADIA_HOSTING_WINDOW_CLASS", [StringComparison]::Ordinal) -or
             [string]::Equals($processName, "WindowsTerminal.exe", [StringComparison]::OrdinalIgnoreCase)) {
             $managed = $managedTerminals[$hwnd]
-            $tabRead = Read-DevWSTerminalHwndTabs -Hwnd $hwnd
-            $tabNames = @($tabRead.TabNames)
+            # Discovery is intentionally a window-level read. Live UI Automation
+            # tab traversal is slow and is not needed to create a new managed
+            # definition; managed definitions already carry their tab count in
+            # the configuration.
+            $tabNames = @()
+            $tabCount = if ($null -ne $managed) { [int]$managed.TabCount } else { 0 }
             $title = [string]$window.title
-            if ([string]::IsNullOrWhiteSpace($title) -and $tabNames.Count -gt 0) {
-                $title = [string]$tabNames[0]
+            if ([string]::IsNullOrWhiteSpace($title)) {
+                $title = "Windows Terminal window"
             }
 
             $terminals.Add([pscustomobject][ordered]@{
@@ -300,9 +304,9 @@ function Get-DevWSDesktopCapturePreview {
                 monitorIndex     = [int]$placement.Index
                 monitorLabel     = [string]$placement.Label
                 placement        = [string]$placement.Placement
-                tabCount         = [int]$tabRead.RawCount
+                tabCount         = $tabCount
                 tabNames         = @($tabNames)
-                readOk           = [bool]$tabRead.ReadOk
+                readOk           = ($null -ne $managed)
                 managed          = ($null -ne $managed)
                 managedSetId     = $(if ($null -ne $managed) { [string]$managed.SetId } else { $null })
                 managedTerminalId = $(if ($null -ne $managed) { [string]$managed.TerminalId } else { $null })

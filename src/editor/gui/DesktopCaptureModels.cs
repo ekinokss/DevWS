@@ -370,7 +370,8 @@ public sealed class CaptureTerminalRow : ObservableObject
             _ => ""
         });
 
-    public string TabText => TabCount <= 0 ? "No tabs" : $"{TabCount} tab(s)";
+    public bool HasTabs => TabCount > 0;
+    public string TabText => TabCount <= 0 ? "" : $"{TabCount} tab(s)";
     public string CwdText => string.IsNullOrWhiteSpace(CwdStatus) ? "" : $"{CwdStatus}: {CwdReason}";
     public bool ShowCwdText => !string.IsNullOrWhiteSpace(CwdText);
 
@@ -545,7 +546,7 @@ public sealed class CapturePreviewData
                     ManagedTerminalId = JsonText.String(terminal, "managedTerminalId"),
                     CwdStatus = JsonText.String(terminal, "cwdStatus"),
                     CwdReason = JsonText.String(terminal, "cwdReason"),
-                    Icon = CaptureIconLoader.Load(processPath)
+                    Icon = null
                 });
             }
         }

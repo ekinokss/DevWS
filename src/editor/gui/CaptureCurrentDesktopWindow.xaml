@@ -276,7 +276,8 @@
                                                 </StackPanel>
                                             </StackPanel>
 
-                                            <Border Grid.Row="0" Grid.Column="3" Style="{StaticResource Pill}" Margin="8,0,0,0">
+                                            <Border Grid.Row="0" Grid.Column="3" Style="{StaticResource Pill}" Margin="8,0,0,0"
+                                                    Visibility="{Binding HasTabs, Converter={StaticResource BoolToVisibility}}">
                                                 <TextBlock Text="{Binding TabText}" FontSize="10"
                                                            Foreground="{StaticResource MutedTextBrush}" />
                                             </Border>
@@ -396,6 +397,59 @@
             </Border>
         </Grid>
 
+        <Grid Grid.Row="2" Background="{StaticResource WindowBrush}"
+              Visibility="{Binding IsDiscovering, Converter={StaticResource BoolToVisibility}}">
+            <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush}"
+                    BorderThickness="1" CornerRadius="8" Padding="28,24" MaxWidth="430"
+                    HorizontalAlignment="Center" VerticalAlignment="Center">
+                <StackPanel>
+                    <TextBlock Text="Finding open windows" FontSize="20" FontWeight="SemiBold"
+                               HorizontalAlignment="Center" />
+                    <TextBlock Text="Checking applications, terminals and displays. This can take a few seconds."
+                               Style="{StaticResource MutedText}" TextWrapping="Wrap" TextAlignment="Center"
+                               Margin="0,7,0,0" />
+                    <Grid Width="240" Height="4" Margin="0,18,0,0" ClipToBounds="True"
+                          Background="{StaticResource PanelAltBrush}"
+                          AutomationProperties.Name="Desktop discovery progress">
+                        <Border x:Name="LoadingBar" Width="64" HorizontalAlignment="Left"
+                                Background="{StaticResource AccentBrush}" CornerRadius="2">
+                            <Border.RenderTransform>
+                                <TranslateTransform />
+                            </Border.RenderTransform>
+                            <Border.Triggers>
+                                <EventTrigger RoutedEvent="Loaded">
+                                    <BeginStoryboard>
+                                        <Storyboard RepeatBehavior="Forever">
+                                            <DoubleAnimation Storyboard.TargetName="LoadingBar"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
+                                                             From="-64" To="240" Duration="0:0:1.2" />
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </EventTrigger>
+                            </Border.Triggers>
+                        </Border>
+                    </Grid>
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <Grid Grid.Row="2" Background="{StaticResource WindowBrush}"
+              Visibility="{Binding HasDiscoveryError, Converter={StaticResource BoolToVisibility}}">
+            <Border Background="{StaticResource PanelBrush}" BorderBrush="#A34C4C"
+                    BorderThickness="1" CornerRadius="8" Padding="24" MaxWidth="560"
+                    HorizontalAlignment="Center" VerticalAlignment="Center">
+                <StackPanel>
+                    <TextBlock Text="Capture discovery failed" FontSize="20" FontWeight="SemiBold" />
+                    <TextBlock Text="{Binding DiscoveryErrorText}" Foreground="#FFD0D0"
+                               TextWrapping="Wrap" Margin="0,8,0,16" />
+                    <Button Content="Retry" Style="{StaticResource PrimaryButton}"
+                            Click="RetryButton_Click"
+                            HorizontalAlignment="Left"
+                            AutomationProperties.Name="Retry desktop discovery" />
+                </StackPanel>
+            </Border>
+        </Grid>
+
         <Border Grid.Row="3" Margin="0,12,0,0" Padding="12" Background="{StaticResource PanelBrush}"
                 BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="6">
             <Grid>
@@ -412,11 +466,13 @@
                 </Grid.ColumnDefinitions>
 
                 <TextBlock Text="Target workspace" VerticalAlignment="Center" Foreground="{StaticResource MutedTextBrush}"
-                           FontSize="11" Margin="0,0,8,0" />
+                           FontSize="11" Margin="0,0,8,0"
+                           Visibility="{Binding CanConfigure, Converter={StaticResource BoolToVisibility}}" />
                 <ComboBox Grid.Column="1" x:Name="TargetSetCombo" MaxWidth="360" HorizontalAlignment="Left"
                           ItemsSource="{Binding TargetSets}"
                           SelectedItem="{Binding SelectedTarget, Mode=TwoWay}"
-                          SelectionChanged="TargetSetCombo_SelectionChanged">
+                          SelectionChanged="TargetSetCombo_SelectionChanged"
+                          Visibility="{Binding CanConfigure, Converter={StaticResource BoolToVisibility}}">
                     <ComboBox.ItemTemplate>
                         <DataTemplate>
                             <TextBlock Text="{Binding Display}" TextTrimming="CharacterEllipsis" />
@@ -425,12 +481,13 @@
                 </ComboBox>
                 <TextBlock Grid.Column="2" Text="Workspace name" VerticalAlignment="Center"
                            Foreground="{StaticResource MutedTextBrush}" FontSize="11" Margin="18,0,8,0"
-                           Visibility="{Binding SelectedTarget.IsNew, Converter={StaticResource BoolToVisibility}}" />
+                           Visibility="{Binding ShowNewSetName, Converter={StaticResource BoolToVisibility}}" />
                 <TextBox Grid.Column="3" x:Name="NewSetIdBox" Width="210"
                          Text="{Binding NewSetId, UpdateSourceTrigger=PropertyChanged}"
-                         Visibility="{Binding SelectedTarget.IsNew, Converter={StaticResource BoolToVisibility}}" />
+                         Visibility="{Binding ShowNewSetName, Converter={StaticResource BoolToVisibility}}" />
                 <CheckBox Grid.Column="4" Content="Make this my default workspace"
-                          IsChecked="{Binding MakeDefault}" VerticalAlignment="Center" Margin="18,0,0,0" />
+                          IsChecked="{Binding MakeDefault}" VerticalAlignment="Center" Margin="18,0,0,0"
+                          Visibility="{Binding CanConfigure, Converter={StaticResource BoolToVisibility}}" />
 
                 <TextBlock Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="4" Text="{Binding StatusText}"
                            Foreground="{StaticResource MutedTextBrush}" FontSize="11"
