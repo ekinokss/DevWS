@@ -269,6 +269,7 @@
             <Grid Grid.Column="2">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
@@ -282,22 +283,39 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel VerticalAlignment="Center">
                             <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="Desktop arrangement" Style="{StaticResource SectionTitle}" />
-                                <TextBlock Text="{Binding SelectedSet.Info.Id}" Style="{StaticResource MutedText}"
+                                <TextBlock x:Name="CanvasTitleText" Text="Saved workspace"
+                                           Style="{StaticResource SectionTitle}" />
+                                <TextBlock x:Name="CanvasSetLabel" Text="{Binding SelectedSet.Info.Id}"
+                                           Style="{StaticResource MutedText}"
                                            VerticalAlignment="Center" Margin="12,0,0,0" />
                             </StackPanel>
-                            <TextBlock Text="{Binding MonitorSummaryText}" Style="{StaticResource MutedText}"
-                                       TextTrimming="CharacterEllipsis" Margin="0,2,0,0"
-                                       ToolTip="{Binding MonitorSummaryText}" />
+                            <TextBlock x:Name="CanvasSubtitleText"
+                                       Style="{StaticResource MutedText}"
+                                       TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
+                            <StackPanel Orientation="Horizontal" Margin="0,7,0,0">
+                                <ToggleButton x:Name="SavedModeButton" Content="Saved workspace"
+                                              Style="{StaticResource ModeSwitchButton}"
+                                              Checked="SavedModeButton_Checked"
+                                              Unchecked="SavedModeButton_Unchecked"
+                                              AutomationProperties.Name="Show saved workspace"
+                                              AutomationProperties.HelpText="Show the configured saved workspace geometry. Windows can be moved and resized here." />
+                                <ToggleButton x:Name="LiveModeButton" Content="Live desktop"
+                                              Style="{StaticResource ModeSwitchButton}"
+                                              Checked="LiveModeButton_Checked"
+                                              Unchecked="LiveModeButton_Unchecked"
+                                              AutomationProperties.Name="Show live desktop"
+                                              AutomationProperties.HelpText="Show currently open windows in a read-only live snapshot. Windows cannot be moved or resized here." />
+                            </StackPanel>
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Button Content="Refresh" Style="{StaticResource CompactButton}"
+                            <Button x:Name="CanvasRefreshButton" Content="Refresh"
+                                    Style="{StaticResource CompactButton}"
                                     Click="RefreshButton_Click" IsEnabled="{Binding IsNotBusy}"
                                     AutomationProperties.Name="Refresh saved workspace" />
                             <Button Content="Fit" Style="{StaticResource CompactButton}"
                                     Click="FitButton_Click"
                                     AutomationProperties.Name="Fit canvas to view" />
-                            <Button Content="−" Width="30" Click="ZoomOutButton_Click"
+                            <Button Content="-" Width="30" Click="ZoomOutButton_Click"
                                     AutomationProperties.Name="Zoom out" />
                             <TextBlock x:Name="ZoomText" VerticalAlignment="Center"
                                        Foreground="{StaticResource MutedTextBrush}" Margin="9,0,9,0" />
@@ -310,7 +328,37 @@
                     </Grid>
                 </Border>
 
-                <Border Grid.Row="1" Margin="0,7,0,0" Background="{StaticResource WindowBrush}"
+                <Border x:Name="LiveBanner" Grid.Row="1" Margin="0,7,0,0"
+                        Background="#3A1C1C" BorderBrush="#A34C4C" BorderThickness="1"
+                        CornerRadius="6" Padding="10,8" Visibility="Collapsed">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Border Style="{StaticResource Pill}" Background="#5A1F1F"
+                                BorderBrush="#C46A6A" BorderThickness="1" VerticalAlignment="Top">
+                            <TextBlock Text="LIVE" FontSize="10" FontWeight="SemiBold"
+                                       Foreground="#FFD7D7" />
+                        </Border>
+                        <StackPanel Grid.Column="1" Margin="10,0,10,0">
+                            <TextBlock x:Name="LiveBannerText" FontWeight="SemiBold"
+                                       Foreground="#FFE0E0" TextWrapping="Wrap"
+                                       Text="Discovering the live desktop..." />
+                            <TextBlock x:Name="LiveSelectionText" Style="{StaticResource MutedText}"
+                                       TextWrapping="Wrap" Margin="0,2,0,0"
+                                       Text="Read-only snapshot. Windows cannot be moved or resized from this view." />
+                        </StackPanel>
+                        <Button Grid.Column="2" Content="Capture this arrangement"
+                                Click="CaptureLiveArrangement_Click"
+                                VerticalAlignment="Center"
+                                ToolTip="Open the existing capture workflow using this live discovery result."
+                                AutomationProperties.Name="Capture this arrangement" />
+                    </Grid>
+                </Border>
+
+                <Border Grid.Row="2" Margin="0,7,0,0" Background="{StaticResource WindowBrush}"
                         BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="6"
                         ClipToBounds="True">
                     <local:WorkspaceCanvas x:Name="Canvas" />
@@ -321,7 +369,8 @@
 
             <Border Grid.Column="4" Background="{StaticResource PanelBrush}"
                     BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="6">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                <ScrollViewer x:Name="InspectorPanel"
+                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                               Padding="14,14,10,14">
                     <StackPanel>
                         <TextBlock Text="Inspector" Style="{StaticResource SectionTitle}" Margin="0,0,0,10" />

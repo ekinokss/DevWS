@@ -23,6 +23,8 @@ public sealed class WorkspaceCanvas : FrameworkElement
     private static readonly Brush TextBrush = Freeze(new SolidColorBrush(Color.FromRgb(235, 235, 240)));
     private static readonly Brush MutedTextBrush = Freeze(new SolidColorBrush(Color.FromRgb(165, 170, 180)));
     private static readonly Brush WarningBrush = Freeze(new SolidColorBrush(Color.FromRgb(255, 196, 87)));
+    private static readonly Brush LiveBadgeBrush = Freeze(new SolidColorBrush(Color.FromRgb(150, 38, 38)));
+    private static readonly Brush LiveBadgeTextBrush = Freeze(new SolidColorBrush(Color.FromRgb(255, 226, 226)));
     private static readonly Brush HandleBrush = Freeze(new SolidColorBrush(Color.FromRgb(255, 213, 79)));
     private static readonly Brush[] ItemPalette =
     {
@@ -74,6 +76,7 @@ public sealed class WorkspaceCanvas : FrameworkElement
     private Point _lastPanPoint;
 
     private bool _capturePreview;
+    private bool _livePreview;
     private DragMode _dragMode;
     private ResizeHandle _resizeHandle;
     private int _dragItemIndex = -1;
@@ -111,18 +114,53 @@ public sealed class WorkspaceCanvas : FrameworkElement
             CancelInteractiveEdit();
             AutomationProperties.SetName(
                 this,
-                value ? "Captured desktop preview" : "Workspace monitor canvas");
+                _livePreview ? "Live desktop preview" : value ? "Captured desktop preview" : "Workspace monitor canvas");
+            AutomationProperties.SetHelpText(
+                this,
+                _livePreview
+                    ? "Live desktop preview. Read-only snapshot of currently open windows; windows cannot be moved or resized here."
+                    : value
+                        ? "Captured desktop preview. Click a window to select its application or terminal."
+                        : "Shows monitor bounds, work areas, saved item rectangles, and local draft rectangles in DevWS virtual-screen coordinates.");
+            InvalidateVisual();
+        }
+    }
+
+    public bool IsLivePreview
+    {
+        get => _livePreview;
+        set
+        {
+            if (_livePreview == value)
+            {
+                return;
+            }
+
+            _livePreview = value;
+            CancelInteractiveEdit();
+            AutomationProperties.SetName(
+                this,
+                value ? "Live desktop preview" : IsCapturePreview ? "Captured desktop preview" : "Workspace monitor canvas");
             AutomationProperties.SetHelpText(
                 this,
                 value
-                    ? "Captured desktop preview. Click a window to select its application or terminal."
-                    : "Shows monitor bounds, work areas, saved item rectangles, and local draft rectangles in DevWS virtual-screen coordinates.");
+                    ? "Live desktop preview. Read-only snapshot of currently open windows; windows cannot be moved or resized here."
+                    : IsCapturePreview
+                        ? "Captured desktop preview. Click a window to select its application or terminal."
+                        : "Shows monitor bounds, work areas, saved item rectangles, and local draft rectangles in DevWS virtual-screen coordinates.");
             InvalidateVisual();
         }
     }
 
     public string? SelectedItemId =>
         SelectedItemIndex >= 0 && SelectedItemIndex < _items.Count ? _items[SelectedItemIndex].ItemId : null;
+
+    public string? SelectedItemLabel =>
+        SelectedItemIndex >= 0 && SelectedItemIndex < _items.Count
+            ? string.IsNullOrWhiteSpace(_items[SelectedItemIndex].Label)
+                ? _items[SelectedItemIndex].ItemId
+                : _items[SelectedItemIndex].Label
+            : null;
 
     public RectInfo? InteractiveDraftRect => _interactiveRect;
     public double LastRenderMs { get; private set; }
@@ -142,15 +180,19 @@ public sealed class WorkspaceCanvas : FrameworkElement
                 return "No item selected.";
             }
 
+            var selectedName = _livePreview && !string.IsNullOrWhiteSpace(selectedItem.Label)
+                ? selectedItem.Label
+                : DisplayItemName(selectedItem.ItemId);
+
             if (selectedItem.GeometryControlledByApp)
             {
-                return $"Selected {DisplayItemName(selectedItem.ItemId)} (application-managed). Window positions are controlled by the application; geometry editing is unavailable.";
+                return $"Selected {selectedName} (application-managed). Window positions are controlled by the application; geometry editing is unavailable.";
             }
 
             var rect = GetSelectedDisplayRect();
             return rect is null
-                ? $"Selected {DisplayItemName(selectedItem.ItemId)} with no verified rectangle."
-                : $"Selected {DisplayItemName(selectedItem.ItemId)} at {rect.Display}.";
+                ? $"Selected {selectedName} with no verified rectangle."
+                : $"Selected {selectedName} at {rect.Display}.";
         }
     }
 
@@ -316,7 +358,7 @@ public sealed class WorkspaceCanvas : FrameworkElement
     {
         base.OnRenderSizeChanged(sizeInfo);
 
-        if ((_needsInitialFit || _capturePreview) && ActualWidth > 1 && ActualHeight > 1)
+        if ((_needsInitialFit || _capturePreview || _livePreview) && ActualWidth > 1 && ActualHeight > 1)
         {
             Fit();
         }
@@ -332,7 +374,7 @@ public sealed class WorkspaceCanvas : FrameworkElement
         {
             DrawText(
                 drawingContext,
-                _capturePreview ? "No visible windows were discovered." : "No monitors or configured items reported.",
+                _capturePreview || _livePreview ? "No visible windows were discovered." : "No monitors or configured items reported.",
                 new Point(16, 16),
                 14,
                 MutedTextBrush);
@@ -348,7 +390,7 @@ public sealed class WorkspaceCanvas : FrameworkElement
             DrawMonitor(drawingContext, _monitors[index], index);
         }
 
-        if (_capturePreview)
+        if (_capturePreview || _livePreview)
         {
             for (var index = 0; index < _items.Count; index++)
             {
@@ -378,7 +420,7 @@ public sealed class WorkspaceCanvas : FrameworkElement
             }
         }
 
-        if (_capturePreview)
+        if (_capturePreview || _livePreview)
         {
             // Windows can cover most of a monitor. Redraw the monitor outline on
             // top so the physical monitor arrangement remains legible.
@@ -417,11 +459,25 @@ public sealed class WorkspaceCanvas : FrameworkElement
                 MutedTextBrush);
         }
 
+        if (_livePreview)
+        {
+            drawingContext.DrawRoundedRectangle(LiveBadgeBrush, null, new Rect(12, 10, 108, 22), 4, 4);
+            DrawText(drawingContext, "LIVE DESKTOP", new Point(20, 13), 10, LiveBadgeTextBrush);
+            DrawText(
+                drawingContext,
+                "LIVE DESKTOP  -  read-only snapshot  -  scroll to zoom; windows cannot be moved here",
+                new Point(12, Math.Max(12, RenderSize.Height - 20)),
+                10,
+                WarningBrush);
+        }
+
         AutomationProperties.SetHelpText(
             this,
-            _capturePreview
-                ? $"Captured desktop preview. {SelectionAutomationText}"
-                : $"Workspace canvas. {SelectionAutomationText} Drag a window to move it, or drag a corner to resize it.");
+            _livePreview
+                ? $"Live desktop preview. {SelectionAutomationText} This is a read-only snapshot; windows cannot be moved or resized here."
+                : _capturePreview
+                    ? $"Captured desktop preview. {SelectionAutomationText}"
+                    : $"Workspace canvas. {SelectionAutomationText} Drag a window to move it, or drag a corner to resize it.");
 
         renderWatch.Stop();
         RecordRender(renderWatch);
@@ -493,7 +549,9 @@ public sealed class WorkspaceCanvas : FrameworkElement
         var rect = WorldRectToScreen(displayWorld.ToRect());
         var brush = _capturePreview
             ? (selected ? ItemSelectedBrush : BrushForSource(item.Source, item.Enabled))
-            : (item.Enabled ? ColorForItem(item) : ItemUnavailableBrush);
+            : _livePreview
+                ? (selected ? ItemSelectedBrush : ColorForItem(item))
+                : (item.Enabled ? ColorForItem(item) : ItemUnavailableBrush);
         var pen = selected ? ItemSelectedPen : ItemBorderPen;
 
         if (draftRect is not null || previewRect is not null || (selected && _interactiveRect is not null))
@@ -515,7 +573,7 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
         drawingContext.DrawRectangle(brush, pen, rect);
 
-        if (_capturePreview)
+        if (_capturePreview || _livePreview)
         {
             var label = string.IsNullOrWhiteSpace(item.Label) ? item.ItemId : item.Label;
             DrawCaptureItemLabel(drawingContext, label, rect, item.Enabled);
@@ -551,7 +609,7 @@ public sealed class WorkspaceCanvas : FrameworkElement
             DrawText(drawingContext, "!", new Point(marker.X - 2.5, marker.Y - 6), 9, BackgroundBrush);
         }
 
-        if (selected && !_capturePreview)
+        if (selected && !_capturePreview && !_livePreview)
         {
             DrawHandles(drawingContext, rect);
         }
@@ -775,12 +833,12 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
         var screen = e.GetPosition(this);
 
-        if (_capturePreview)
+        if (_capturePreview || _livePreview)
         {
-            var captureItem = HitTestItem(screen);
-            SelectItem(captureItem);
+            var previewItem = HitTestItem(screen);
+            SelectItem(previewItem);
 
-            if (captureItem < 0)
+            if (previewItem < 0)
             {
                 SelectMonitor(HitTestMonitor(screen));
             }
@@ -1039,7 +1097,7 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
     private void UpdateCursor(Point position)
     {
-        if (_capturePreview)
+        if (_capturePreview || _livePreview)
         {
             Cursor = Cursors.Arrow;
             return;

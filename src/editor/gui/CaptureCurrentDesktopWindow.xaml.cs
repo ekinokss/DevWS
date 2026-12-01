@@ -14,6 +14,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
     private readonly CaptureRunner _runner;
     private readonly bool _isDevelopmentConfig;
     private readonly string _configPath;
+    private readonly CapturePreviewData? _initialPreview;
     private CapturePreviewData? _preview;
     private CaptureSetOption? _selectedTarget;
     private CaptureApplicationRow? _selectedApplication;
@@ -31,11 +32,13 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
     public CaptureCurrentDesktopWindow(
         CaptureRunner runner,
         bool isDevelopmentConfig = false,
-        string? configPath = null)
+        string? configPath = null,
+        CapturePreviewData? initialPreview = null)
     {
         _runner = runner;
         _isDevelopmentConfig = isDevelopmentConfig;
         _configPath = configPath ?? "";
+        _initialPreview = initialPreview;
         InitializeComponent();
         DataContext = this;
         SourceInitialized += (_, _) => WindowTheme.ApplyDarkTitleBar(this);
@@ -240,6 +243,15 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
+        if (_initialPreview is not null)
+        {
+            ApplyPreview(_initialPreview, TimeSpan.Zero, "live desktop snapshot");
+            IsDiscovering = false;
+            IsBusy = false;
+            OnPropertyChanged(nameof(CanSave));
+            return;
+        }
+
         await DiscoverAsync();
     }
 
@@ -270,6 +282,36 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             var watch = Stopwatch.StartNew();
             var preview = await _runner.PreviewAsync();
             watch.Stop();
+            ApplyPreview(preview, watch.Elapsed, null);
+        }
+        catch (Exception ex)
+        {
+            _loading = false;
+            HasDiscoveryError = true;
+            DiscoveryErrorText = ex.Message;
+            StatusText = "Could not discover the desktop.";
+        }
+        finally
+        {
+            _loading = false;
+            IsBusy = false;
+            IsDiscovering = false;
+            OnPropertyChanged(nameof(CanSave));
+        }
+    }
+
+    private void ApplyPreview(CapturePreviewData preview, TimeSpan elapsed, string? sourceNote)
+    {
+        _loading = true;
+
+        try
+        {
+            SelectedTarget = null;
+            SelectedApplication = null;
+            SelectedTerminal = null;
+            TargetSets.Clear();
+            Applications.Clear();
+            Terminals.Clear();
             _preview = preview;
 
             TargetSets.Add(new CaptureSetOption { IsNew = true, Id = "" });
@@ -283,12 +325,14 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
             foreach (var application in preview.Applications)
             {
+                application.PropertyChanged -= Row_PropertyChanged;
                 application.PropertyChanged += Row_PropertyChanged;
                 Applications.Add(application);
             }
 
             foreach (var terminal in preview.Terminals)
             {
+                terminal.PropertyChanged -= Row_PropertyChanged;
                 terminal.PropertyChanged += Row_PropertyChanged;
                 Terminals.Add(terminal);
             }
@@ -304,23 +348,17 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                 : " Monitor topology is unavailable, so saving is disabled.";
             var applicationLabel = Applications.Count == 1 ? "application" : "applications";
             var terminalLabel = Terminals.Count == 1 ? "terminal window" : "terminal windows";
-            StatusText = $"Found {Applications.Count} {applicationLabel} and {Terminals.Count} {terminalLabel} " +
-                         $"in {watch.Elapsed.TotalSeconds:0.0}s. Review the selection, then save the workspace." + topologyNote;
+            var timing = elapsed > TimeSpan.Zero ? $" in {elapsed.TotalSeconds:0.0}s" : "";
+
+            StatusText = sourceNote is null
+                ? $"Found {Applications.Count} {applicationLabel} and {Terminals.Count} {terminalLabel}{timing}. Review the selection, then save the workspace.{topologyNote}"
+                : $"Using the {sourceNote}: {Applications.Count} {applicationLabel} and {Terminals.Count} {terminalLabel}. Review the selection, then save the workspace.{topologyNote}";
+
             UpdateNewSetBox();
-        }
-        catch (Exception ex)
-        {
-            _loading = false;
-            HasDiscoveryError = true;
-            DiscoveryErrorText = ex.Message;
-            StatusText = "Could not discover the desktop.";
         }
         finally
         {
             _loading = false;
-            IsBusy = false;
-            IsDiscovering = false;
-            OnPropertyChanged(nameof(CanSave));
         }
     }
 

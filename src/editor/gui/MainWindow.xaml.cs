@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -17,6 +18,19 @@ public partial class MainWindow : Window
     private Task? _loadTask;
     private bool _syncingSelection;
     private bool _allowClose;
+    private CanvasMode _canvasMode = CanvasMode.Saved;
+    private CapturePreviewData? _livePreview;
+    private DateTimeOffset? _liveCapturedAt;
+    private int _liveRequestId;
+    private bool _liveBusy;
+    private int _liveWindowCount;
+    private string _liveStatusText = "";
+
+    private enum CanvasMode
+    {
+        Saved,
+        Live
+    }
 
     public MainWindow(EditorViewModel viewModel, Stopwatch appStopwatch)
     {
@@ -39,6 +53,8 @@ public partial class MainWindow : Window
         Canvas.DraftRectCommitted += Canvas_DraftRectCommitted;
         Canvas.DraftRectCancelled += Canvas_DraftRectCancelled;
         BasisCombo.SelectedItem = _viewModel.SelectedBasis;
+        SavedModeButton.IsChecked = true;
+        UpdateModeChrome();
         Loaded += Window_Loaded;
     }
 
@@ -59,6 +75,7 @@ public partial class MainWindow : Window
         SyncSelectionFromViewModel();
         SyncScopeSelection();
         _viewModel.RefreshEditFields();
+        UpdateModeChrome();
         UpdateStatus();
     }
 
@@ -122,6 +139,14 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_canvasMode == CanvasMode.Live)
+        {
+            LiveSelectionText.Text = string.IsNullOrWhiteSpace(Canvas.SelectedItemLabel)
+                ? "Read-only snapshot. Windows cannot be moved or resized from this view."
+                : $"Selected live window: {Canvas.SelectedItemLabel}. Read-only snapshot.";
+            return;
+        }
+
         _syncingSelection = true;
 
         try
@@ -177,6 +202,21 @@ public partial class MainWindow : Window
 
     private async void CaptureDesktopButton_Click(object sender, RoutedEventArgs e)
     {
+        await OpenCaptureAsync(null);
+    }
+
+    private async void CaptureLiveArrangement_Click(object sender, RoutedEventArgs e)
+    {
+        if (_canvasMode != CanvasMode.Live)
+        {
+            return;
+        }
+
+        await OpenCaptureAsync(_livePreview);
+    }
+
+    private async Task OpenCaptureAsync(CapturePreviewData? preloadedPreview)
+    {
         if (_viewModel.IsDraftDirty || _viewModel.HasDraftConflict)
         {
             EditorDialog.ShowInfo(this, "Capture unavailable", "Save or discard the current draft before capturing the desktop.");
@@ -198,27 +238,284 @@ public partial class MainWindow : Window
             var dialog = new CaptureCurrentDesktopWindow(
                 runner,
                 _viewModel.IsDevelopmentConfig,
-                _viewModel.ConfigEffectivePath)
+                _viewModel.ConfigEffectivePath,
+                preloadedPreview)
             {
                 Owner = this
             };
 
             if (dialog.ShowDialog() != true || string.IsNullOrWhiteSpace(dialog.SavedSetId))
             {
+                RefreshLiveBannerState();
                 return;
             }
+
+            SwitchToSavedMode();
 
             await _viewModel.LoadAsync(dialog.SavedSetId);
             UpdateCanvasFromViewModel(resetView: true);
             SyncSelectionFromViewModel();
             SyncScopeSelection();
             _viewModel.RefreshEditFields();
+            UpdateModeChrome();
             UpdateStatus();
         }
         catch (Exception ex)
         {
             EditorDialog.ShowError(this, "Capture failed", ex.Message);
         }
+    }
+
+    private void SavedModeButton_Checked(object sender, RoutedEventArgs e)
+    {
+        if (_canvasMode == CanvasMode.Saved)
+        {
+            UpdateModeChrome();
+            return;
+        }
+
+        SwitchToSavedMode();
+        UpdateCanvasFromViewModel(resetView: true);
+        SyncSelectionFromViewModel();
+        SyncScopeSelection();
+        _viewModel.RefreshEditFields();
+        UpdateStatus();
+    }
+
+    private void SavedModeButton_Unchecked(object sender, RoutedEventArgs e)
+    {
+        if (_canvasMode == CanvasMode.Saved)
+        {
+            SavedModeButton.IsChecked = true;
+        }
+    }
+
+    private async void LiveModeButton_Checked(object sender, RoutedEventArgs e)
+    {
+        if (_canvasMode == CanvasMode.Live)
+        {
+            UpdateModeChrome();
+            return;
+        }
+
+        _canvasMode = CanvasMode.Live;
+        _liveBusy = false;
+        UpdateModeChrome();
+        LiveBannerText.Text = "Discovering the live desktop...";
+        LiveSelectionText.Text = "Read-only snapshot. Windows cannot be moved or resized from this view.";
+        await RefreshLiveAsync();
+    }
+
+    private void LiveModeButton_Unchecked(object sender, RoutedEventArgs e)
+    {
+        if (_canvasMode == CanvasMode.Live)
+        {
+            LiveModeButton.IsChecked = true;
+        }
+    }
+
+    private void SwitchToSavedMode()
+    {
+        _canvasMode = CanvasMode.Saved;
+        _liveRequestId++;
+        _liveBusy = false;
+        Canvas.IsLivePreview = false;
+        UpdateModeChrome();
+    }
+
+    private async Task RefreshLiveAsync()
+    {
+        if (_canvasMode != CanvasMode.Live || _liveBusy)
+        {
+            return;
+        }
+
+        var request = ++_liveRequestId;
+        _liveBusy = true;
+        _liveStatusText = "Discovering the live desktop...";
+        LiveBannerText.Text = "Discovering the live desktop...";
+        LiveSelectionText.Text = "Read-only snapshot. Windows cannot be moved or resized from this view.";
+        UpdateStatus();
+
+        try
+        {
+            var runner = new CaptureRunner(
+                PwshLocator.Resolve(),
+                WorkspaceScriptLocator.Resolve(),
+                _viewModel.ConfigEffectivePath);
+            var preview = await runner.PreviewAsync();
+
+            if (request != _liveRequestId || _canvasMode != CanvasMode.Live)
+            {
+                return;
+            }
+
+            _livePreview = preview;
+            _liveCapturedAt = DateTimeOffset.Now;
+            RenderLivePreview(preview);
+        }
+        catch (Exception ex)
+        {
+            if (request != _liveRequestId || _canvasMode != CanvasMode.Live)
+            {
+                return;
+            }
+
+            _livePreview = null;
+            _liveCapturedAt = null;
+            _liveWindowCount = 0;
+            RenderLiveFailure();
+            LiveBannerText.Text = "Live desktop discovery failed: " + ex.Message;
+            LiveSelectionText.Text = "Switch to Saved workspace or try Refresh again.";
+            _liveStatusText = "Live desktop discovery failed.";
+            UpdateStatus();
+        }
+        finally
+        {
+            if (request == _liveRequestId)
+            {
+                _liveBusy = false;
+                UpdateModeChrome();
+            }
+        }
+    }
+
+    private void RenderLivePreview(CapturePreviewData preview)
+    {
+        var items = new List<ProjectedItem>();
+        var icons = new Dictionary<string, ImageSource>(StringComparer.Ordinal);
+
+        foreach (var application in preview.Applications)
+        {
+            foreach (var window in application.Windows)
+            {
+                if (window.Rect is null || string.IsNullOrWhiteSpace(window.Hwnd))
+                {
+                    continue;
+                }
+
+                items.Add(new ProjectedItem
+                {
+                    ItemId = window.Hwnd,
+                    Label = string.IsNullOrWhiteSpace(window.Title) ? application.DisplayName : window.Title,
+                    Type = "app",
+                    Enabled = true,
+                    WindowHandling = "single",
+                    EditableGeometry = false,
+                    GeometryNote = "Live window snapshot. Read-only.",
+                    Rect = window.Rect,
+                    Source = application.DisplayName
+                });
+
+                if (application.Icon is not null)
+                {
+                    icons[window.Hwnd] = application.Icon;
+                }
+            }
+        }
+
+        foreach (var terminal in preview.Terminals)
+        {
+            if (terminal.Rect is null || string.IsNullOrWhiteSpace(terminal.Hwnd))
+            {
+                continue;
+            }
+
+            items.Add(new ProjectedItem
+            {
+                ItemId = terminal.Hwnd,
+                Label = terminal.DisplayName,
+                Type = "terminal",
+                Enabled = true,
+                WindowHandling = "single",
+                EditableGeometry = false,
+                GeometryNote = "Live terminal snapshot. Read-only.",
+                Rect = terminal.Rect,
+                Source = "terminal"
+            });
+        }
+
+        _syncingSelection = true;
+
+        try
+        {
+            Canvas.IsLivePreview = true;
+            Canvas.SetData(
+                preview.Monitors,
+                items,
+                preview.VirtualScreenRect,
+                null,
+                null,
+                null,
+                icons);
+            Canvas.SelectItem(-1);
+            Canvas.SelectMonitor(-1);
+            Canvas.Fit();
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
+
+        _liveWindowCount = items.Count;
+        var captured = _liveCapturedAt?.ToString("HH:mm:ss") ?? "now";
+        LiveBannerText.Text = $"Actual open windows - {items.Count} windows - captured {captured} - read-only snapshot";
+        LiveSelectionText.Text = "Read-only snapshot. Windows cannot be moved or resized from this view.";
+        _liveStatusText = $"Live desktop: {items.Count} windows captured at {captured}.";
+        UpdateStatus();
+    }
+
+    private void RenderLiveFailure()
+    {
+        _syncingSelection = true;
+
+        try
+        {
+            Canvas.IsLivePreview = true;
+            Canvas.SetData(
+                _viewModel.Monitors.Select(monitor => monitor.Info).ToList(),
+                Array.Empty<ProjectedItem>(),
+                _viewModel.VirtualScreenRect,
+                null);
+            Canvas.SelectItem(-1);
+            Canvas.SelectMonitor(-1);
+            Canvas.Fit();
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
+    }
+
+    private void RefreshLiveBannerState()
+    {
+        if (_canvasMode != CanvasMode.Live)
+        {
+            return;
+        }
+
+        if (_livePreview is not null && _liveCapturedAt is not null)
+        {
+            LiveBannerText.Text = $"Actual open windows - {_liveWindowCount} windows - captured {_liveCapturedAt.Value:HH:mm:ss} - read-only snapshot";
+        }
+
+        UpdateModeChrome();
+    }
+
+    private void UpdateModeChrome()
+    {
+        var live = _canvasMode == CanvasMode.Live;
+        SavedModeButton.IsChecked = !live;
+        LiveModeButton.IsChecked = live;
+        CanvasTitleText.Text = live ? "Live desktop" : "Saved workspace";
+        CanvasSetLabel.Visibility = live ? Visibility.Collapsed : Visibility.Visible;
+        LiveBanner.Visibility = live ? Visibility.Visible : Visibility.Collapsed;
+        ItemList.IsEnabled = !live;
+        ItemList.Opacity = live ? 0.45 : 1.0;
+        InspectorPanel.IsEnabled = !live;
+        InspectorPanel.Opacity = live ? 0.45 : 1.0;
+        AutomationProperties.SetName(CanvasRefreshButton, live ? "Refresh live desktop" : "Refresh saved workspace");
+        UpdateStatus();
     }
 
     private async void SaveButton_Click(object sender, RoutedEventArgs e)
@@ -354,6 +651,12 @@ public partial class MainWindow : Window
 
     private async void RefreshButton_Click(object sender, RoutedEventArgs e)
     {
+        if (_canvasMode == CanvasMode.Live)
+        {
+            await RefreshLiveAsync();
+            return;
+        }
+
         await _viewModel.RefreshAsync();
         UpdateCanvasAfterRefresh();
         UpdateStatus();
@@ -471,6 +774,12 @@ public partial class MainWindow : Window
 
     private void UpdateCanvasFromViewModel(bool resetView)
     {
+        if (_canvasMode == CanvasMode.Live)
+        {
+            UpdateStatus();
+            return;
+        }
+
         _syncingSelection = true;
 
         try
@@ -506,6 +815,12 @@ public partial class MainWindow : Window
 
     private void UpdateDraftOverlay()
     {
+        if (_canvasMode == CanvasMode.Live)
+        {
+            UpdateStatus();
+            return;
+        }
+
         _syncingSelection = true;
 
         try
@@ -523,6 +838,12 @@ public partial class MainWindow : Window
 
     private void SyncSelectionFromViewModel()
     {
+        if (_canvasMode == CanvasMode.Live)
+        {
+            UpdateStatus();
+            return;
+        }
+
         _syncingSelection = true;
 
         try
@@ -557,7 +878,18 @@ public partial class MainWindow : Window
 
     private void UpdateStatus()
     {
-        StatusText.Text = _viewModel.StatusMessage;
+        if (_canvasMode == CanvasMode.Live)
+        {
+            StatusText.Text = _liveStatusText;
+            CanvasSubtitleText.Text = "Actual open windows on all connected monitors";
+        }
+        else
+        {
+            StatusText.Text = _viewModel.StatusMessage;
+            CanvasSubtitleText.Text = _viewModel.MonitorSummaryText;
+        }
+
+        CanvasSubtitleText.ToolTip = CanvasSubtitleText.Text;
         ZoomText.Text = $"Zoom {Canvas.Transform.Zoom * 100:0}%";
     }
 
