@@ -284,9 +284,7 @@ public sealed class CaptureApplicationRow : ObservableObject
 public sealed class CaptureTerminalRow : ObservableObject
 {
     private bool _include;
-    private string _path;
-    private string _command;
-    private string _argsText;
+    private TerminalTabsEditor? _tabsEditor;
 
     public string Hwnd { get; init; } = "";
     public string Title { get; init; } = "";
@@ -297,8 +295,6 @@ public sealed class CaptureTerminalRow : ObservableObject
     public int MonitorIndex { get; init; } = -1;
     public string MonitorLabel { get; init; } = "";
     public string Placement { get; init; } = "";
-    public int TabCount { get; init; }
-    public IReadOnlyList<string> TabNames { get; init; } = Array.Empty<string>();
     public bool Managed { get; init; }
     public string ManagedSetId { get; init; } = "";
     public string ManagedTerminalId { get; init; } = "";
@@ -306,13 +302,68 @@ public sealed class CaptureTerminalRow : ObservableObject
     public string CwdReason { get; init; } = "";
     public ImageSource? Icon { get; init; }
     public bool HasIcon => Icon is not null;
+    public IReadOnlyList<TerminalTabValue> ConfiguredTabs { get; init; } = Array.Empty<TerminalTabValue>();
+    public int ActiveTabIndex { get; init; }
+    public bool IsOpenCode { get; init; }
+    public string ConfiguredPath { get; init; } = "";
+    public string SuggestedPath { get; init; } = "";
+    public IReadOnlyList<TerminalDirectorySuggestion> SuggestedDirectories { get; init; } = Array.Empty<TerminalDirectorySuggestion>();
 
-    public CaptureTerminalRow(bool include, string path, string command, string argsText)
+    public CaptureTerminalRow(bool include)
     {
         _include = include;
-        _path = path;
-        _command = command;
-        _argsText = argsText;
+    }
+
+    public TerminalTabsEditor TabsEditor => _tabsEditor
+        ?? throw new InvalidOperationException("Terminal tabs were not initialized.");
+
+    public void InitializeTabs()
+    {
+        var detectionText = Managed
+            ? "Loaded from the saved terminal definition."
+            : CwdStatus switch
+            {
+                "detected" => "Detected from the OpenCode process.",
+                "suggested" => "Suggested from a matching process or folder. Verify it before saving.",
+                "multiple" => "Multiple folders detected. Choose one below.",
+                _ => "No folder detected. Enter one manually."
+            };
+
+        _tabsEditor = new TerminalTabsEditor(Managed, IsOpenCode, detectionText, SuggestedDirectories);
+        _tabsEditor.Changed += (_, _) =>
+        {
+            OnPropertyChanged(nameof(NeedsPath));
+            OnPropertyChanged(nameof(CanSaveRow));
+            OnPropertyChanged(nameof(HasTabs));
+            OnPropertyChanged(nameof(TabText));
+        };
+
+        if (Managed)
+        {
+            _tabsEditor.Load(ConfiguredTabs, ConfiguredPath, ActiveTabIndex);
+            return;
+        }
+
+        if (IsOpenCode)
+        {
+            _tabsEditor.AddTab("opencode");
+            _tabsEditor.AddShellTab();
+        }
+        else
+        {
+            _tabsEditor.AddShellTab();
+        }
+
+        if (!string.IsNullOrWhiteSpace(SuggestedPath))
+        {
+            _tabsEditor.WorkingDirectory = SuggestedPath;
+            _tabsEditor.SelectedSuggestion = _tabsEditor.SuggestedDirectories.FirstOrDefault(candidate =>
+                string.Equals(candidate.Path, SuggestedPath, StringComparison.OrdinalIgnoreCase));
+        }
+        else if (_tabsEditor.SuggestedDirectories.Count == 1)
+        {
+            _tabsEditor.SelectedSuggestion = _tabsEditor.SuggestedDirectories[0];
+        }
     }
 
     public bool Include
@@ -326,31 +377,6 @@ public sealed class CaptureTerminalRow : ObservableObject
                 OnPropertyChanged(nameof(CanSaveRow));
             }
         }
-    }
-
-    public string Path
-    {
-        get => _path;
-        set
-        {
-            if (Set(ref _path, value))
-            {
-                OnPropertyChanged(nameof(NeedsPath));
-                OnPropertyChanged(nameof(CanSaveRow));
-            }
-        }
-    }
-
-    public string Command
-    {
-        get => _command;
-        set => Set(ref _command, value);
-    }
-
-    public string ArgsText
-    {
-        get => _argsText;
-        set => Set(ref _argsText, value);
     }
 
     public string DisplayName => string.IsNullOrWhiteSpace(Title) ? "Terminal" : Title;
@@ -370,17 +396,16 @@ public sealed class CaptureTerminalRow : ObservableObject
             _ => ""
         });
 
-    public bool HasTabs => TabCount > 0;
-    public string TabText => TabCount <= 0 ? "" : $"{TabCount} tab(s)";
-    public string CwdText => string.IsNullOrWhiteSpace(CwdStatus) ? "" : $"{CwdStatus}: {CwdReason}";
-    public bool ShowCwdText => !string.IsNullOrWhiteSpace(CwdText);
-
     public string CreationHint => Managed
         ? "This existing managed terminal definition will be updated."
-        : "A new terminal will be created when restoring this workspace.";
+        : (IsOpenCode
+            ? "OpenCode detected. Suggested tabs are editable; a new managed terminal will be created."
+            : "A new terminal will be created when restoring this workspace.");
 
-    public bool NeedsPath => Include && string.IsNullOrWhiteSpace(Path);
-    public bool CanSaveRow => !Include || !string.IsNullOrWhiteSpace(Path);
+    public bool NeedsPath => Include && !(_tabsEditor?.HasWorkingDirectory == true);
+    public bool CanSaveRow => !Include || !NeedsPath;
+    public bool HasTabs => _tabsEditor?.Tabs.Count > 0;
+    public string TabText => _tabsEditor?.TabCountText ?? "";
 }
 
 public sealed class CaptureSetOption
@@ -519,16 +544,38 @@ public sealed class CapturePreviewData
             {
                 var managed = JsonText.Bool(terminal, "managed");
                 var defaultPath = JsonText.String(terminal, "defaultPath");
-                var command = JsonText.String(terminal, "command");
-                var args = JsonText.StringArray(terminal, "args");
-                var tabNames = JsonText.StringArray(terminal, "tabNames");
                 var processPath = JsonText.String(terminal, "processPath");
+                var configuredTabs = new List<TerminalTabValue>();
+                var configuredTabsElement = JsonText.ArrayElements(terminal, "tabs");
+                var configuredTabIndex = 0;
 
-                terminals.Add(new CaptureTerminalRow(
-                    include: managed && !string.IsNullOrWhiteSpace(defaultPath),
-                    path: defaultPath,
-                    command: command,
-                    argsText: JoinArguments(args))
+                foreach (var tab in configuredTabsElement)
+                {
+                    configuredTabs.Add(new TerminalTabValue
+                    {
+                        SourceIndex = configuredTabIndex,
+                        Command = JsonText.String(tab, "command"),
+                        Args = JsonText.StringArray(tab, "args"),
+                        PathOverride = JsonText.String(tab, "path")
+                    });
+                    configuredTabIndex++;
+                }
+
+                var suggestedDirectories = new List<TerminalDirectorySuggestion>();
+                foreach (var candidate in JsonText.ArrayElements(terminal, "cwdCandidates"))
+                {
+                    var path = JsonText.String(candidate, "path");
+                    if (!string.IsNullOrWhiteSpace(path))
+                    {
+                        suggestedDirectories.Add(new TerminalDirectorySuggestion
+                        {
+                            Path = path,
+                            Source = JsonText.String(candidate, "source")
+                        });
+                    }
+                }
+
+                var row = new CaptureTerminalRow(include: managed && !string.IsNullOrWhiteSpace(defaultPath))
                 {
                     Hwnd = JsonText.String(terminal, "hwnd"),
                     Title = JsonText.String(terminal, "title"),
@@ -539,15 +586,21 @@ public sealed class CapturePreviewData
                     MonitorIndex = JsonText.Int(terminal, "monitorIndex"),
                     MonitorLabel = JsonText.String(terminal, "monitorLabel"),
                     Placement = JsonText.String(terminal, "placement"),
-                    TabCount = JsonText.Int(terminal, "tabCount"),
-                    TabNames = tabNames,
                     Managed = managed,
                     ManagedSetId = JsonText.String(terminal, "managedSetId"),
                     ManagedTerminalId = JsonText.String(terminal, "managedTerminalId"),
                     CwdStatus = JsonText.String(terminal, "cwdStatus"),
                     CwdReason = JsonText.String(terminal, "cwdReason"),
-                    Icon = null
-                });
+                    ConfiguredTabs = configuredTabs,
+                    ActiveTabIndex = JsonText.Int(terminal, "activeTab"),
+                    IsOpenCode = JsonText.Bool(terminal, "isOpenCode"),
+                    ConfiguredPath = defaultPath,
+                    SuggestedPath = JsonText.String(terminal, "suggestedPath"),
+                    SuggestedDirectories = suggestedDirectories
+                };
+
+                row.InitializeTabs();
+                terminals.Add(row);
             }
         }
 
@@ -574,11 +627,6 @@ public sealed class CapturePreviewData
         }
 
         return char.ToUpperInvariant(value[0]) + value[1..];
-    }
-
-    private static string JoinArguments(IReadOnlyList<string> arguments)
-    {
-        return string.Join(" ", arguments.Select(QuoteArgument));
     }
 
     public static string QuoteArgument(string value)

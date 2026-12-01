@@ -210,8 +210,19 @@
                             <TextBlock Grid.Column="1" Text="Select the terminals to recreate"
                                        Style="{StaticResource MutedText}" VerticalAlignment="Center" />
                         </Grid>
-                        <TextBlock Text="Unmanaged terminals need a working directory. Their captured geometry is retained automatically."
-                                   Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,0,0,9" />
+                        <Grid Margin="0,0,0,9">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="Unmanaged terminals need a working directory. Their captured geometry is retained automatically."
+                                       Style="{StaticResource MutedText}" TextWrapping="Wrap" />
+                            <Button Grid.Column="1" Content="Add shell tab to included"
+                                    Style="{StaticResource CompactButton}"
+                                    Click="AddShellTabToIncluded_Click"
+                                    ToolTip="Add a command-free shell tab to every included terminal."
+                                    Margin="8,0,0,0" />
+                        </Grid>
 
                         <ListBox x:Name="TerminalsList" ItemsSource="{Binding Terminals}"
                                  SelectedItem="{Binding SelectedTerminal, Mode=TwoWay}">
@@ -296,21 +307,9 @@
                                                 <StackPanel>
                                                     <TextBlock Text="{Binding CreationHint}" FontSize="11"
                                                                Foreground="{StaticResource AccentBrush}" TextWrapping="Wrap" />
-                                                    <Grid Margin="0,9,0,0">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="112" />
-                                                            <ColumnDefinition Width="*" />
-                                                            <ColumnDefinition Width="Auto" />
-                                                        </Grid.ColumnDefinitions>
-                                                        <TextBlock Text="Working directory" VerticalAlignment="Center"
-                                                                   Foreground="{StaticResource MutedTextBrush}" FontSize="11" />
-                                                        <TextBox Grid.Column="1" Text="{Binding Path, UpdateSourceTrigger=PropertyChanged}" />
-                                                        <Button Grid.Column="2" Content="Browse" Margin="8,0,0,0"
-                                                                Click="BrowseTerminal_Click" />
-                                                    </Grid>
                                                     <TextBlock Text="Enter a working directory before saving this terminal."
                                                                Foreground="{StaticResource DangerBrush}" FontSize="10"
-                                                               Margin="112,4,0,0" TextWrapping="Wrap">
+                                                               Margin="0,4,0,0" TextWrapping="Wrap">
                                                         <TextBlock.Style>
                                                             <Style TargetType="TextBlock">
                                                                 <Setter Property="Visibility" Value="Collapsed" />
@@ -322,24 +321,8 @@
                                                             </Style>
                                                         </TextBlock.Style>
                                                     </TextBlock>
-                                                    <Grid Margin="0,7,0,0">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="112" />
-                                                            <ColumnDefinition Width="*" />
-                                                        </Grid.ColumnDefinitions>
-                                                        <TextBlock Text="Startup command" VerticalAlignment="Center"
-                                                                   Foreground="{StaticResource MutedTextBrush}" FontSize="11" />
-                                                        <TextBox Grid.Column="1" Text="{Binding Command, UpdateSourceTrigger=PropertyChanged}" />
-                                                    </Grid>
-                                                    <Expander Header="Advanced" Margin="112,6,0,0">
-                                                        <StackPanel>
-                                                            <TextBlock Text="Arguments" Foreground="{StaticResource MutedTextBrush}" FontSize="11" />
-                                                            <TextBox Text="{Binding ArgsText, UpdateSourceTrigger=PropertyChanged}" Margin="0,4,0,0" />
-                                                            <TextBlock Text="{Binding CwdText}"
-                                                                       Visibility="{Binding ShowCwdText, Converter={StaticResource BoolToVisibility}}"
-                                                                       Style="{StaticResource MutedText}" Margin="0,5,0,0" TextWrapping="Wrap" />
-                                                        </StackPanel>
-                                                    </Expander>
+                                                    <local:TerminalTabsEditorControl DataContext="{Binding TabsEditor}"
+                                                                                     Margin="0,9,0,0" />
                                                 </StackPanel>
                                             </Border>
 

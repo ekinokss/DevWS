@@ -439,27 +439,11 @@
                             <StackPanel Visibility="{Binding SelectedItem.IsTerminal, Converter={StaticResource BoolToVisibility}}"
                                         Margin="0,14,0,0">
                                 <TextBlock Text="Terminal" Style="{StaticResource SectionTitle}" Margin="0,0,0,6" />
-                                <TextBlock Text="Working directory" Style="{StaticResource MutedText}" />
-                                <Border Background="{StaticResource InputBrush}" BorderBrush="{StaticResource BorderBrush}"
-                                        BorderThickness="1" CornerRadius="4" Padding="8,6" Margin="0,3,0,8">
-                                    <TextBlock Text="{Binding SelectedItem.WorkingDirectoryText}" TextWrapping="Wrap"
-                                               FontFamily="Cascadia Mono, Consolas" FontSize="11" />
-                                </Border>
-                                <TextBlock Text="Startup command" Style="{StaticResource MutedText}" />
-                                <Border Background="{StaticResource InputBrush}" BorderBrush="{StaticResource BorderBrush}"
-                                        BorderThickness="1" CornerRadius="4" Padding="8,6" Margin="0,3,0,8">
-                                    <TextBlock Text="{Binding SelectedItem.CommandText}" TextWrapping="Wrap"
-                                               FontFamily="Cascadia Mono, Consolas" FontSize="11" />
-                                </Border>
-                                <TextBlock Text="Arguments" Style="{StaticResource MutedText}" />
-                                <Border Background="{StaticResource InputBrush}" BorderBrush="{StaticResource BorderBrush}"
-                                        BorderThickness="1" CornerRadius="4" Padding="8,6" Margin="0,3,0,8">
-                                    <TextBlock Text="{Binding SelectedItem.ArgumentsText}" TextWrapping="Wrap"
-                                               FontFamily="Cascadia Mono, Consolas" FontSize="11" />
-                                </Border>
-                                <TextBlock Text="{Binding SelectedItem.TabsText}" Style="{StaticResource MutedText}" />
-                                <TextBlock Text="Launch settings come from the saved workspace definition."
-                                           Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,5,0,0" />
+                                <StackPanel Visibility="{Binding HasTerminalTabs, Converter={StaticResource BoolToVisibility}}">
+                                    <local:TerminalTabsEditorControl DataContext="{Binding TerminalTabs}" />
+                                </StackPanel>
+                                <TextBlock Text="At least one tab is required. Changes are kept in the unsaved draft."
+                                           Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,6,0,0" />
                             </StackPanel>
 
                             <Expander x:Name="ReviewExpander" Margin="0,14,0,0" IsExpanded="False">

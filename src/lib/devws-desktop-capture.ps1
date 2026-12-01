@@ -210,6 +210,8 @@ function Get-DevWSDesktopCaptureManagedTerminals {
                 CwdReason   = $cwdReason
                 Command     = $command
                 Args        = @($arguments)
+                Tabs        = @($tabs)
+                ActiveTab   = [int](Get-DevWSProperty -Object $terminal -Name "activeTab")
                 TabCount    = $tabs.Count
             }
         }
@@ -292,6 +294,22 @@ function Get-DevWSDesktopCapturePreview {
                 $title = "Windows Terminal window"
             }
 
+            $tabModels = @()
+
+            if ($null -ne $managed) {
+                $tabIndex = 0
+
+                foreach ($configuredTab in @($managed.Tabs)) {
+                    $tabModels += [pscustomobject][ordered]@{
+                        sourceIndex = $tabIndex
+                        command     = [string](Get-DevWSProperty -Object $configuredTab -Name "command")
+                        args        = $(if (Test-DevWSProperty -Object $configuredTab -Name "args") { @($configuredTab.args) } else { @() })
+                        path        = [string](Get-DevWSProperty -Object $configuredTab -Name "path")
+                    }
+                    $tabIndex++
+                }
+            }
+
             $terminals.Add([pscustomobject][ordered]@{
                 candidateId      = $candidateId
                 hwnd             = $candidateId
@@ -316,6 +334,11 @@ function Get-DevWSDesktopCapturePreview {
                 defaultPath      = $(if ($null -ne $managed) { [string]$managed.Path } else { "" })
                 command          = $(if ($null -ne $managed) { [string]$managed.Command } else { "" })
                 args             = $(if ($null -ne $managed) { @($managed.Args) } else { @() })
+                tabs             = @($tabModels)
+                activeTab        = $(if ($null -ne $managed) { [int]$managed.ActiveTab } else { 0 })
+                isOpenCode       = ($title -match '^\s*OC\s*\|')
+                suggestedPath    = ""
+                cwdCandidates    = @()
                 ownerKey         = $ownerKey
                 ownerError       = $ownerError
             }) | Out-Null
@@ -350,6 +373,23 @@ function Get-DevWSDesktopCapturePreview {
             ownerKey      = $ownerKey
             ownerError    = $ownerError
         }) | Out-Null
+    }
+
+    $unmanagedTerminals = @($terminals | Where-Object { -not [bool]$_.managed })
+
+    if ($unmanagedTerminals.Count -gt 0) {
+        $directorySuggestions = Get-DevWSDesktopCaptureDirectorySuggestions -TerminalWindows $unmanagedTerminals
+
+        foreach ($terminal in $unmanagedTerminals) {
+            $suggestion = $directorySuggestions[[string]$terminal.hwnd]
+
+            if ($null -ne $suggestion) {
+                $terminal | Add-Member -NotePropertyName "isOpenCode" -NotePropertyValue ([bool]$suggestion.isOpenCode) -Force
+                $terminal | Add-Member -NotePropertyName "suggestedPath" -NotePropertyValue ([string]$suggestion.suggestedPath) -Force
+                $terminal | Add-Member -NotePropertyName "cwdStatus" -NotePropertyValue ([string]$suggestion.cwdStatus) -Force
+                $terminal | Add-Member -NotePropertyName "cwdCandidates" -NotePropertyValue @($suggestion.cwdCandidates) -Force
+            }
+        }
     }
 
     foreach ($group in @($applications.Values)) {
@@ -562,6 +602,77 @@ function Set-DevWSDesktopCaptureExistingLayout {
     Set-DevWSLayout -Item $Item -Rect $Rect
 }
 
+function Set-DevWSDesktopCaptureTerminalTabs {
+    param(
+        [Parameter(Mandatory)]$Item,
+        [AllowEmptyCollection()][object[]]$Tabs = @(),
+        [int]$ActiveTab = 0
+    )
+
+    $existingTabs = @()
+
+    if (Test-DevWSProperty -Object $Item -Name "tabs") {
+        $existingTabs = @($Item.tabs)
+    }
+
+    $newTabs = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($tab in $Tabs) {
+        if ($null -eq $tab) { continue }
+
+        $target = $null
+        $sourceIndexValue = if (Test-DevWSProperty -Object $tab -Name "sourceIndex") {
+            Get-DevWSProperty -Object $tab -Name "sourceIndex"
+        }
+        else {
+            $null
+        }
+
+        if ($null -ne $sourceIndexValue -and [string]::IsNullOrWhiteSpace([string]$sourceIndexValue) -eq $false) {
+            $sourceIndex = [int]$sourceIndexValue
+
+            if ($sourceIndex -ge 0 -and $sourceIndex -lt $existingTabs.Count) {
+                $sourceTab = $existingTabs[$sourceIndex]
+
+                if ($null -ne $sourceTab) {
+                    # Clone the configured tab so unknown per-tab properties
+                    # survive a capture save. Only the managed fields change.
+                    $target = $sourceTab | Select-Object -Property *
+                }
+            }
+        }
+
+        if ($null -eq $target) {
+            $target = [pscustomobject]@{}
+        }
+
+        $command = [string](Get-DevWSProperty -Object $tab -Name "command")
+        $arguments = if (Test-DevWSProperty -Object $tab -Name "args") { @($tab.args) } else { @() }
+        $target | Add-Member -NotePropertyName "command" -NotePropertyValue $(if ([string]::IsNullOrWhiteSpace($command)) { $null } else { $command }) -Force
+        $target | Add-Member -NotePropertyName "args" -NotePropertyValue @($arguments) -Force
+
+        $tabPath = [string](Get-DevWSProperty -Object $tab -Name "path")
+
+        if ([string]::IsNullOrWhiteSpace($tabPath)) {
+            if (Test-DevWSProperty -Object $target -Name "path") {
+                $target.PSObject.Properties.Remove("path")
+            }
+        }
+        else {
+            $target | Add-Member -NotePropertyName "path" -NotePropertyValue $tabPath -Force
+        }
+
+        $newTabs.Add($target) | Out-Null
+    }
+
+    if ($newTabs.Count -eq 0) {
+        throw "Terminal '$([string]$Item.id)' needs at least one tab."
+    }
+
+    $Item | Add-Member -NotePropertyName "tabs" -NotePropertyValue @($newTabs.ToArray()) -Force
+    $Item | Add-Member -NotePropertyName "activeTab" -NotePropertyValue ([Math]::Min([Math]::Max($ActiveTab, 0), $newTabs.Count - 1)) -Force
+}
+
 function Invoke-DevWSDesktopCaptureSave {
     param(
         [Parameter(Mandatory)]$Context,
@@ -771,8 +882,19 @@ function Invoke-DevWSDesktopCaptureSave {
             throw "Terminal '$($terminalCandidate.title)' has no working directory. Enter a path before saving."
         }
 
-        $command = [string]$selection.command
-        $arguments = @($selection.args)
+        $requestedTabs = if (Test-DevWSProperty -Object $selection -Name "tabs") { @($selection.tabs) } else { @() }
+
+        if ($requestedTabs.Count -eq 0) {
+            $legacyCommand = [string](Get-DevWSProperty -Object $selection -Name "command")
+            $legacyArgs = if (Test-DevWSProperty -Object $selection -Name "args") { @($selection.args) } else { @() }
+            $requestedTabs = @([pscustomobject]@{
+                command = $legacyCommand
+                args    = @($legacyArgs)
+                path    = ""
+            })
+        }
+
+        $activeTab = [int](Get-DevWSProperty -Object $selection -Name "activeTab")
         $managedSetId = [string]$terminalCandidate.managedSetId
         $managedTerminalId = [string]$terminalCandidate.managedTerminalId
         $terminalExisting = $null
@@ -787,13 +909,7 @@ function Invoke-DevWSDesktopCaptureSave {
         if ($null -ne $terminalExisting) {
             Set-DevWSDesktopCaptureExistingLayout -Item $terminalExisting -Rect $terminalCandidate.rect -Topology $topology
             $terminalExisting.path = $path
-            $tabs = @($terminalExisting.tabs)
-            if ($tabs.Count -eq 0) {
-                $terminalExisting.tabs = @([pscustomobject][ordered]@{ command = $null; args = @() })
-                $tabs = @($terminalExisting.tabs)
-            }
-            $tabs[0].command = $(if ([string]::IsNullOrWhiteSpace($command)) { $null } else { $command })
-            $tabs[0].args = @($arguments)
+            Set-DevWSDesktopCaptureTerminalTabs -Item $terminalExisting -Tabs $requestedTabs -ActiveTab $activeTab
             $updated.Add([pscustomobject]@{ setId = [string]$targetSet.id; itemId = [string]$terminalExisting.id; type = "terminal" }) | Out-Null
         }
         else {
@@ -802,8 +918,7 @@ function Invoke-DevWSDesktopCaptureSave {
             } else { "terminal" }
             $terminalId = Get-DevWSDesktopCaptureTerminalId -TargetSet $targetSet -DisplayName $displayName
             $item = Add-DevWSTerminal -Config $config -Id $terminalId -Path $path -Command "" -Set $targetSet
-            $item.tabs[0].command = $(if ([string]::IsNullOrWhiteSpace($command)) { $null } else { $command })
-            $item.tabs[0].args = @($arguments)
+            Set-DevWSDesktopCaptureTerminalTabs -Item $item -Tabs $requestedTabs -ActiveTab $activeTab
             Set-DevWSLayout -Item $item -Rect $terminalCandidate.rect
             $created.Add([pscustomobject]@{ setId = [string]$targetSet.id; itemId = [string]$item.id; type = "terminal" }) | Out-Null
         }
@@ -831,4 +946,528 @@ function Invoke-DevWSDesktopCaptureSave {
         created   = @($created.ToArray())
         updated   = @($updated.ToArray())
     }
+}
+
+function Initialize-DevWSDesktopCaptureCwdReader {
+    if ($script:DevWSDesktopCaptureCwdReaderReady) {
+        return
+    }
+
+    $script:DevWSDesktopCaptureCwdReaderReady = $true
+
+    if ($null -ne ('DevWSDesktopCaptureCwdReader' -as [type])) {
+        return
+    }
+
+    try {
+        Add-Type -Language CSharp -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class DevWSDesktopCaptureCwdReader
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessBasicInformation
+    {
+        public IntPtr ExitStatus;
+        public IntPtr PebBaseAddress;
+        public IntPtr AffinityMask;
+        public IntPtr BasePriority;
+        public IntPtr UniqueProcessId;
+        public IntPtr InheritedFromUniqueProcessId;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(
+        IntPtr processHandle,
+        int processInformationClass,
+        ref ProcessBasicInformation processInformation,
+        int processInformationLength,
+        out int returnLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, int processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadProcessMemory(
+        IntPtr process,
+        IntPtr baseAddress,
+        byte[] buffer,
+        int size,
+        out IntPtr bytesRead);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static string Get(int processId)
+    {
+        var handle = OpenProcess(0x0410, false, processId);
+        if (handle == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            var information = new ProcessBasicInformation();
+            int returned;
+            if (NtQueryInformationProcess(
+                    handle,
+                    0,
+                    ref information,
+                    Marshal.SizeOf(typeof(ProcessBasicInformation)),
+                    out returned) != 0)
+            {
+                return null;
+            }
+
+            var peb = new byte[0x40];
+            IntPtr read;
+            if (!ReadProcessMemory(handle, information.PebBaseAddress, peb, peb.Length, out read))
+            {
+                return null;
+            }
+
+            var parameters = (IntPtr)BitConverter.ToInt64(peb, 0x20);
+            if (parameters == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            var currentDirectory = new byte[0x18];
+            if (!ReadProcessMemory(
+                    handle,
+                    IntPtr.Add(parameters, 0x38),
+                    currentDirectory,
+                    currentDirectory.Length,
+                    out read))
+            {
+                return null;
+            }
+
+            var length = (ushort)(currentDirectory[0] | (currentDirectory[1] << 8));
+            if (length == 0)
+            {
+                return "";
+            }
+
+            var buffer = (IntPtr)BitConverter.ToInt64(currentDirectory, 8);
+            var bytes = new byte[length];
+            if (!ReadProcessMemory(handle, buffer, bytes, length, out read))
+            {
+                return null;
+            }
+
+            return Encoding.Unicode.GetString(bytes).TrimEnd('\0');
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            CloseHandle(handle);
+        }
+    }
+}
+'@
+    }
+    catch {
+        # Working-directory detection is an optional convenience. Discovery
+        # remains usable when the read-only reader cannot be compiled.
+    }
+}
+
+function Get-DevWSDesktopCaptureProcessCwd {
+    param([Parameter(Mandatory)][int]$ProcessId)
+
+    Initialize-DevWSDesktopCaptureCwdReader
+
+    if ($null -eq ('DevWSDesktopCaptureCwdReader' -as [type])) {
+        return $null
+    }
+
+    try {
+        return [DevWSDesktopCaptureCwdReader]::Get($ProcessId)
+    }
+    catch {
+        return $null
+    }
+}
+
+function Get-DevWSDesktopCaptureTitleScore {
+    param(
+        [string]$Title,
+        [string]$Path
+    )
+
+    $cleanTitle = $Title -replace '^\s*OC\s*\|\s*', ''
+    $tokens = @($cleanTitle -split '[^A-Za-z0-9]+' |
+        Where-Object { $_.Length -ge 3 } |
+        ForEach-Object { $_.ToLowerInvariant() } |
+        Select-Object -Unique)
+
+    if ($tokens.Count -eq 0 -or [string]::IsNullOrWhiteSpace($Path)) {
+        return 0
+    }
+
+    $pathText = $Path.ToLowerInvariant()
+    $score = 0
+
+    foreach ($token in $tokens) {
+        if ($pathText.IndexOf($token, [StringComparison]::Ordinal) -ge 0) {
+            $score++
+        }
+    }
+
+    return $score
+}
+
+function Get-DevWSDesktopCaptureFolderScore {
+    param(
+        [string]$Title,
+        [string]$Name,
+        [string]$Path
+    )
+
+    $cleanTitle = (($Title -replace '^\s*OC\s*\|\s*', '').ToLowerInvariant())
+    $lowerName = $Name.ToLowerInvariant()
+
+    if ([string]::IsNullOrWhiteSpace($cleanTitle) -or [string]::IsNullOrWhiteSpace($lowerName)) {
+        return 0
+    }
+
+    if ($null -eq $script:DevWSDesktopCaptureFolderStopWords) {
+        $script:DevWSDesktopCaptureFolderStopWords = @(
+            'prototype', 'recovery', 'shell', 'powershell', 'windows', 'desktop', 'documents',
+            'downloads', 'backups', 'tools', 'tool', 'apps', 'app', 'temp', 'tmp', 'test',
+            'tests', 'sandbox', 'src', 'lib', 'docs', 'doc', 'build', 'dist', 'main',
+            'qualification', 'archive', 'archives', 'backup', 'old', 'new'
+        )
+    }
+
+    $titleTokens = @($cleanTitle -split '[^a-z0-9]+' |
+        Where-Object { $_.Length -ge 3 } |
+        Select-Object -Unique)
+    $nameTokens = @($lowerName -split '[^a-z0-9]+' |
+        Where-Object { $_.Length -ge 3 } |
+        Select-Object -Unique)
+
+    if ($titleTokens.Count -eq 0 -or $nameTokens.Count -eq 0) {
+        return 0
+    }
+
+    $meaningfulTokens = @($nameTokens | Where-Object { $script:DevWSDesktopCaptureFolderStopWords -notcontains $_ })
+
+    if ($meaningfulTokens.Count -eq 0) {
+        return 0
+    }
+
+    $score = 0
+
+    foreach ($token in $nameTokens) {
+        if ($titleTokens -contains $token) {
+            $score += 2
+        }
+    }
+
+    if ($score -eq 0) {
+        return 0
+    }
+
+    if ($lowerName.Length -ge 5 -and
+        $script:DevWSDesktopCaptureFolderStopWords -notcontains $lowerName -and
+        $cleanTitle.IndexOf($lowerName, [StringComparison]::Ordinal) -ge 0) {
+        $score += 3
+    }
+
+    if ($Path -match '(?i)[\\/](Backups|Temp|\.tmp|node_modules|bin|obj|qualification)([\\/]|$)') {
+        $score -= 3
+    }
+
+    $desktopRoot = Join-Path $env:USERPROFILE 'Desktop'
+    $devRoot = Join-Path $env:USERPROFILE 'dev'
+
+    if ($Path.StartsWith($desktopRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        $Path.StartsWith($devRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        $score += 2
+    }
+
+    return $score
+}
+
+function Get-DevWSDesktopCaptureFolderCandidates {
+    param([Parameter(Mandatory)][string]$Title)
+
+    if ($null -eq $script:DevWSDesktopCaptureFolderCache) {
+        $roots = [System.Collections.Generic.List[string]]::new()
+
+        foreach ($candidate in @(
+            (Join-Path $env:USERPROFILE 'dev'),
+            (Join-Path $env:USERPROFILE 'Desktop'),
+            (Join-Path $env:USERPROFILE 'source\repos'),
+            (Join-Path $env:USERPROFILE 'Documents')
+        )) {
+            if (Test-Path -LiteralPath $candidate -PathType Container) {
+                $roots.Add($candidate) | Out-Null
+            }
+        }
+
+        $anchor = (Get-Location).Path
+
+        for ($level = 0; $level -lt 3 -and -not [string]::IsNullOrWhiteSpace($anchor); $level++) {
+            if (Test-Path -LiteralPath $anchor -PathType Container) {
+                $roots.Add($anchor) | Out-Null
+            }
+
+            $anchor = Split-Path -Parent $anchor
+        }
+
+        if (Test-Path -LiteralPath $env:USERPROFILE -PathType Container) {
+            $roots.Add($env:USERPROFILE) | Out-Null
+        }
+
+        $folders = [System.Collections.Generic.List[object]]::new()
+        $seen = @{}
+
+        foreach ($root in @($roots | Select-Object -Unique)) {
+            $depth = if ([string]::Equals($root, $env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase)) { 0 } else { 1 }
+
+            try {
+                $children = @(Get-ChildItem -LiteralPath $root -Directory -Depth $depth -ErrorAction Stop)
+            }
+            catch {
+                continue
+            }
+
+            foreach ($child in $children) {
+                if ($child.Name -match '^(\.|node_modules$|bin$|obj$|AppData$|Windows$|Program Files)') {
+                    continue
+                }
+
+                $key = $child.FullName.ToLowerInvariant()
+
+                if (-not $seen.ContainsKey($key)) {
+                    $seen[$key] = $true
+                    $folders.Add($child) | Out-Null
+
+                    if ($folders.Count -ge 500) {
+                        break
+                    }
+                }
+            }
+
+            if ($folders.Count -ge 500) {
+                break
+            }
+        }
+
+        $script:DevWSDesktopCaptureFolderCache = @($folders.ToArray())
+    }
+
+    $matches = @()
+
+    foreach ($folder in $script:DevWSDesktopCaptureFolderCache) {
+        $score = Get-DevWSDesktopCaptureFolderScore -Title $Title -Name $folder.Name -Path $folder.FullName
+
+        if ($score -ge 2) {
+            $matches += [pscustomobject][ordered]@{
+                path      = [string]$folder.FullName
+                source    = "Folder"
+                processId = 0
+                score     = $score
+            }
+        }
+    }
+
+    return @($matches | Sort-Object -Property @{ Expression = "score"; Descending = $true } |
+        Select-Object -First 6)
+}
+
+function Get-DevWSDesktopCaptureDirectorySuggestions {
+    param([AllowEmptyCollection()][object[]]$TerminalWindows = @())
+
+    $result = @{}
+
+    if ($TerminalWindows.Count -eq 0) {
+        return $result
+    }
+
+    Initialize-DevWSDesktopCaptureCwdReader
+
+    $processes = @()
+
+    if ($null -ne ('DevWSDesktopCaptureCwdReader' -as [type])) {
+        try {
+            $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop |
+                Select-Object ProcessId, ParentProcessId, Name, CommandLine)
+        }
+        catch {
+            $processes = @()
+        }
+    }
+
+    $children = @{}
+
+    foreach ($process in $processes) {
+        $parentId = [int]$process.ParentProcessId
+
+        if (-not $children.ContainsKey($parentId)) {
+            $children[$parentId] = [System.Collections.Generic.List[object]]::new()
+        }
+
+        $children[$parentId].Add($process) | Out-Null
+    }
+
+    $candidateCache = @{}
+
+    foreach ($terminal in $TerminalWindows) {
+        $windowPid = [int]$terminal.pid
+        $key = [string]$terminal.hwnd
+        $isOpenCode = ([string]$terminal.title) -match '^\s*OC\s*\|'
+
+        if (-not $candidateCache.ContainsKey($windowPid)) {
+            $openCodeCandidates = [System.Collections.Generic.List[object]]::new()
+            $shellCandidates = [System.Collections.Generic.List[object]]::new()
+            $queue = [System.Collections.Generic.Queue[object]]::new()
+
+            if ($children.ContainsKey($windowPid)) {
+                foreach ($child in @($children[$windowPid])) {
+                    $queue.Enqueue([pscustomobject]@{ Process = $child; Depth = 1 })
+                }
+            }
+
+            while ($queue.Count -gt 0) {
+                $entry = $queue.Dequeue()
+                $process = $entry.Process
+                $processName = [System.IO.Path]::GetFileNameWithoutExtension([string]$process.Name).ToLowerInvariant()
+                $commandLine = [string]$process.CommandLine
+                $processIsOpencode = $processName -eq 'opencode' -or $commandLine.IndexOf('opencode', [StringComparison]::OrdinalIgnoreCase) -ge 0
+
+                if ($processIsOpencode) {
+                    $cwd = Get-DevWSDesktopCaptureProcessCwd -ProcessId ([int]$process.ProcessId)
+
+                    if (-not [string]::IsNullOrWhiteSpace($cwd)) {
+                        $openCodeCandidates.Add([pscustomobject][ordered]@{
+                            path      = $cwd
+                            source    = "OpenCode"
+                            processId = [int]$process.ProcessId
+                        }) | Out-Null
+                    }
+                }
+                elseif ($processName -in @("pwsh", "powershell", "cmd", "bash", "wsl")) {
+                    $cwd = Get-DevWSDesktopCaptureProcessCwd -ProcessId ([int]$process.ProcessId)
+
+                    if (-not [string]::IsNullOrWhiteSpace($cwd)) {
+                        $shellCandidates.Add([pscustomobject][ordered]@{
+                            path      = $cwd
+                            source    = "Shell"
+                            processId = [int]$process.ProcessId
+                        }) | Out-Null
+                    }
+                }
+
+                if ([int]$entry.Depth -lt 4 -and $children.ContainsKey([int]$process.ProcessId)) {
+                    foreach ($child in @($children[[int]$process.ProcessId])) {
+                        $queue.Enqueue([pscustomobject]@{ Process = $child; Depth = [int]$entry.Depth + 1 })
+                    }
+                }
+            }
+
+            $deduped = [System.Collections.Generic.List[object]]::new()
+            $seenPaths = @{}
+
+            foreach ($candidate in @($openCodeCandidates.ToArray()) + @($shellCandidates.ToArray())) {
+                $pathKey = ([string]$candidate.path).TrimEnd('\').ToLowerInvariant()
+
+                if (-not $seenPaths.ContainsKey($pathKey)) {
+                    $seenPaths[$pathKey] = $true
+                    $deduped.Add($candidate) | Out-Null
+                }
+            }
+
+            $profileRoot = ([string]$env:USERPROFILE).TrimEnd('\')
+            $openCodeCandidates = @($openCodeCandidates |
+                Where-Object { ([string]$_.path).TrimEnd('\') -ine $profileRoot })
+
+            $candidateCache[$windowPid] = [pscustomobject][ordered]@{
+                OpenCode = @($openCodeCandidates | Sort-Object -Property path -Unique)
+                Shell    = @($shellCandidates | Sort-Object -Property path -Unique)
+                All      = @($deduped.ToArray())
+            }
+        }
+
+        $cache = $candidateCache[$windowPid]
+        $candidates = if ($isOpenCode -and @($cache.OpenCode).Count -gt 0) {
+            @($cache.OpenCode)
+        }
+        elseif (-not $isOpenCode -and @($cache.Shell).Count -gt 0) {
+            @($cache.Shell)
+        }
+        else {
+            @($cache.All)
+        }
+
+        if (@($candidates).Count -eq 0) {
+            # Process working directories are unreadable when the terminal
+            # runs at a higher integrity level. Existing folder names that
+            # appear in the window title remain a safe, read-only fallback.
+            $candidates = @(Get-DevWSDesktopCaptureFolderCandidates -Title ([string]$terminal.title))
+        }
+
+        $scored = @($candidates | ForEach-Object {
+            $candidateScore = if (Test-DevWSProperty -Object $_ -Name "score") {
+                [int](Get-DevWSProperty -Object $_ -Name "score")
+            }
+            else {
+                0
+            }
+
+            if ($candidateScore -le 0) {
+                $candidateScore = Get-DevWSDesktopCaptureTitleScore -Title ([string]$terminal.title) -Path ([string]$_.path)
+            }
+
+            [pscustomobject][ordered]@{
+                path      = [string]$_.path
+                source    = [string]$_.source
+                processId = [int]$_.processId
+                score     = $candidateScore
+            }
+        } | Sort-Object -Property @{ Expression = "score"; Descending = $true })
+
+        $suggestedPath = ""
+        $status = "unavailable"
+
+        if ($scored.Count -eq 0) {
+            $status = "unavailable"
+        }
+        elseif ($scored.Count -eq 1) {
+            $suggestedPath = [string]$scored[0].path
+            $status = "suggested"
+        }
+        elseif ([int]$scored[0].score -gt 0 -and
+            @($scored | Where-Object { [int]$_.score -eq [int]$scored[0].score }).Count -eq 1) {
+            $suggestedPath = [string]$scored[0].path
+            $status = if ([string]$scored[0].source -eq "OpenCode") { "detected" } else { "suggested" }
+        }
+        else {
+            $status = "multiple"
+        }
+
+        $result[$key] = [pscustomobject][ordered]@{
+            isOpenCode    = $isOpenCode
+            suggestedPath = $suggestedPath
+            cwdStatus     = $status
+            cwdCandidates = @($scored | ForEach-Object {
+                [pscustomobject][ordered]@{
+                    path      = [string]$_.path
+                    source    = [string]$_.source
+                    processId = [int]$_.processId
+                }
+            })
+        }
+    }
+
+    return $result
 }

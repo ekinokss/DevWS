@@ -227,6 +227,8 @@ public sealed class ProjectedItem
     public string Command { get; init; } = "";
     public IReadOnlyList<string> Args { get; init; } = Array.Empty<string>();
     public int TabCount { get; init; }
+    public IReadOnlyList<TerminalTabValue> Tabs { get; init; } = Array.Empty<TerminalTabValue>();
+    public int ActiveTabIndex { get; init; }
 
     public string Display => $"{ItemId}  [{Type}]  {Source}  {(GeometryControlledByApp ? "external session (application-controlled)" : Rect?.Display ?? "no verified rectangle")}";
     public override string ToString() => Display;
@@ -237,6 +239,26 @@ public sealed class ProjectedItem
         var controlled = JsonText.Bool(element, "geometryControlledByApp") ||
                          string.Equals(handling, "externalSession", StringComparison.OrdinalIgnoreCase);
         var editable = JsonText.NullableBool(element, "editableGeometry");
+        var tabs = new List<TerminalTabValue>();
+
+        if (element.ValueKind == JsonValueKind.Object &&
+            element.TryGetProperty("tabs", out var tabsElement) &&
+            tabsElement.ValueKind == JsonValueKind.Array)
+        {
+            var tabIndex = 0;
+
+            foreach (var tab in tabsElement.EnumerateArray())
+            {
+                tabs.Add(new TerminalTabValue
+                {
+                    SourceIndex = tabIndex,
+                    Command = JsonText.String(tab, "command"),
+                    Args = JsonText.StringArray(tab, "args"),
+                    PathOverride = JsonText.String(tab, "path")
+                });
+                tabIndex++;
+            }
+        }
 
         return new ProjectedItem
         {
@@ -278,7 +300,9 @@ public sealed class ProjectedItem
             Path = JsonText.String(element, "path"),
             Command = JsonText.String(element, "command"),
             Args = JsonText.StringArray(element, "args"),
-            TabCount = JsonText.Int(element, "tabCount")
+            TabCount = JsonText.Int(element, "tabCount"),
+            Tabs = tabs.ToArray(),
+            ActiveTabIndex = JsonText.Int(element, "activeTab")
         };
     }
 }
@@ -695,6 +719,18 @@ public static class JsonText
         return rect.ValueKind == JsonValueKind.Object
             ? new RectInfo(Int(rect, "x"), Int(rect, "y"), Int(rect, "w"), Int(rect, "h"))
             : null;
+    }
+
+    public static IReadOnlyList<JsonElement> ArrayElements(JsonElement element, string name)
+    {
+        if (element.ValueKind != JsonValueKind.Object ||
+            !element.TryGetProperty(name, out var value) ||
+            value.ValueKind != JsonValueKind.Array)
+        {
+            return new JsonElement[0];
+        }
+
+        return value.EnumerateArray().ToArray();
     }
 
     public static IReadOnlyList<string> StringArray(JsonElement element, string name)

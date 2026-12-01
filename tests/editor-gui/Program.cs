@@ -42,11 +42,14 @@ internal static class Program
                 ("real backend round trip and non-mutation", RealBackendRoundTrip),
                 ("real backend validate and convert are read-only", RealBackendValidateConvert),
                 ("view model loads sets, monitors, items, warnings", ViewModelLoadAndSelection),
+                ("view model terminal inspector edits tabs in the draft", ViewModelTerminalTabs),
                 ("view model projects external session without geometry control", ViewModelExternalSessionProjection),
                 ("external session item disables all editor geometry paths", ExternalSessionGeometryPaths),
                 ("canvas excludes external-session items from hit-testing", CanvasExternalSession),
                 ("external session accessibility text is explicit", ExternalSessionAccessibility),
                 ("capture preview parses applications, groups and terminals", CapturePreviewModel),
+                ("capture terminals load configured tabs and directory suggestions", CaptureTerminalTabs),
+                ("terminal tabs editor models an editable tab list", TerminalTabsEditing),
                 ("capture arguments preserve quoted values", CaptureArguments),
                 ("capture preview excludes owner-conflicted applications by default", CaptureOwnerConflict),
                 ("capture preserves compatible window-management policy", CaptureManagementPolicy),
@@ -56,6 +59,7 @@ internal static class Program
                 ("view model displays ambiguous and unreachable placement", ViewModelPlacementStates),
                 ("draft creation binds revision, topology, and full document", DraftCreation),
                 ("draft preserves unknown properties", DraftUnknownProperties),
+                ("draft terminal tabs preserve order and unknown tab fields", DraftTerminalTabs),
                 ("draft absolute and profile mutations stay scoped", DraftScopedMutations),
                 ("draft mutation guard rejects structural changes", DraftRejectsUnsupported),
                 ("draft negative coordinates and invalid dimensions", DraftGeometryValidation),
@@ -202,6 +206,164 @@ internal static class Program
         True(!terminal.Include, "unmanaged terminal excluded by default");
         Equal("New terminal", terminal.StateText, "unmanaged state text");
         True(terminal.CreationHint.Contains("A new terminal will be created", StringComparison.Ordinal), "creation hint");
+        return Task.CompletedTask;
+    }
+
+    private static Task CaptureTerminalTabs()
+    {
+        const string json = """
+        {
+          "baseSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "topologyFingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "topologyAvailable": true,
+          "defaultSet": "main",
+          "sets": [{ "id": "main", "isDefault": true }],
+          "terminals": [
+            {
+              "hwnd": "hwnd:10", "title": "Managed workspace", "pid": 20, "managed": true,
+              "managedSetId": "main", "managedTerminalId": "shell",
+              "defaultPath": "C:\\Windows", "cwdStatus": "available", "cwdReason": "tracked",
+              "tabCount": 2, "tabs": [
+                { "command": "pwsh", "args": ["-NoLogo"], "path": "C:\\Windows\\System32" },
+                { "command": "", "args": [] }
+              ],
+              "activeTab": 1,
+              "rect": { "x": 0, "y": 0, "w": 500, "h": 400 },
+              "monitorLabel": "Left", "placement": "contained"
+            },
+            {
+              "hwnd": "hwnd:11", "title": "OC | Sample project", "pid": 21, "managed": false,
+              "isOpenCode": true, "suggestedPath": "C:\\Work\\Sample", "cwdStatus": "detected",
+              "cwdCandidates": [
+                { "path": "C:\\Work\\Sample", "source": "OpenCode", "processId": 30 },
+                { "path": "C:\\Other", "source": "OpenCode", "processId": 31 }
+              ],
+              "rect": { "x": 0, "y": 0, "w": 500, "h": 400 },
+              "monitorLabel": "Left", "placement": "contained"
+            },
+            {
+              "hwnd": "hwnd:12", "title": "Administrator: PowerShell", "pid": 22, "managed": false,
+              "isOpenCode": false, "suggestedPath": "", "cwdStatus": "unavailable",
+              "cwdCandidates": [],
+              "rect": { "x": 0, "y": 0, "w": 500, "h": 400 },
+              "monitorLabel": "Left", "placement": "contained"
+            },
+            {
+              "hwnd": "hwnd:13", "title": "OC | Ambiguous", "pid": 23, "managed": false,
+              "isOpenCode": true, "suggestedPath": "", "cwdStatus": "multiple",
+              "cwdCandidates": [
+                { "path": "C:\\One", "source": "Folder", "processId": 0 },
+                { "path": "C:\\Two", "source": "Folder", "processId": 0 }
+              ],
+              "rect": { "x": 0, "y": 0, "w": 500, "h": 400 },
+              "monitorLabel": "Left", "placement": "contained"
+            }
+          ]
+        }
+        """;
+
+        using var document = JsonDocument.Parse(json);
+        var preview = CapturePreviewData.Parse(document.RootElement);
+        Equal(4, preview.Terminals.Count, "terminal count");
+
+        var managed = preview.Terminals[0];
+        True(managed.Include, "managed terminal included");
+        Equal(2, managed.TabsEditor.Tabs.Count, "managed tab count");
+        Equal(@"C:\Windows", managed.TabsEditor.WorkingDirectory, "managed working directory");
+        Equal(1, managed.TabsEditor.ActiveTabIndex, "managed active tab");
+        Equal("pwsh", managed.TabsEditor.Tabs[0].Command, "managed first command");
+        Equal(1, managed.TabsEditor.Tabs[0].Arguments.Count, "managed first args");
+        Equal("-NoLogo", managed.TabsEditor.Tabs[0].Arguments[0], "managed first arg value");
+        Equal(@"C:\Windows\System32", managed.TabsEditor.Tabs[0].PathOverride, "managed first tab path");
+        Equal("", managed.TabsEditor.Tabs[1].Command, "managed second command empty");
+
+        var openCode = preview.Terminals[1];
+        True(!openCode.Include, "unmanaged terminal excluded by default");
+        Equal(2, openCode.TabsEditor.Tabs.Count, "opencode suggestion tab count");
+        Equal("opencode", openCode.TabsEditor.Tabs[0].Command, "opencode command suggestion");
+        Equal("", openCode.TabsEditor.Tabs[1].Command, "opencode shell suggestion");
+        Equal(@"C:\Work\Sample", openCode.TabsEditor.WorkingDirectory, "opencode detected directory");
+        Equal(2, openCode.TabsEditor.SuggestedDirectories.Count, "opencode candidate count");
+        Equal(@"C:\Work\Sample", openCode.TabsEditor.SelectedSuggestion?.Path ?? "", "suggested candidate preselected");
+        True(openCode.TabsEditor.DetectionText.Contains("Detected", StringComparison.Ordinal), "opencode detection text");
+
+        var plain = preview.Terminals[2];
+        Equal(1, plain.TabsEditor.Tabs.Count, "plain shell tab");
+        Equal("", plain.TabsEditor.Tabs[0].Command, "plain shell command empty");
+        Equal(0, plain.TabsEditor.SuggestedDirectories.Count, "plain candidate count");
+        Equal("", plain.TabsEditor.WorkingDirectory, "plain working directory empty");
+        plain.Include = true;
+        True(plain.NeedsPath, "plain row needs a directory");
+        True(!plain.CanSaveRow, "plain row cannot save without a directory");
+        plain.TabsEditor.WorkingDirectory = @"C:\Windows";
+        True(!plain.NeedsPath, "plain row accepts a manual directory");
+        True(plain.CanSaveRow, "plain row can save after directory entry");
+
+        var ambiguous = preview.Terminals[3];
+        Equal(2, ambiguous.TabsEditor.SuggestedDirectories.Count, "ambiguous candidate count");
+        True(ambiguous.TabsEditor.SelectedSuggestion is null, "ambiguous candidates require a selection");
+        Equal("", ambiguous.TabsEditor.WorkingDirectory, "ambiguous working directory empty");
+        True(ambiguous.TabsEditor.DetectionText.Contains("Multiple", StringComparison.Ordinal), "ambiguous detection text");
+        return Task.CompletedTask;
+    }
+
+    private static Task TerminalTabsEditing()
+    {
+        var editor = new TerminalTabsEditor(false, false, "Manual entry.");
+        editor.Load(
+            new[]
+            {
+                new TerminalTabValue { SourceIndex = 0, Command = "pwsh", Args = new[] { "-NoLogo" }, PathOverride = @"C:\A" },
+                new TerminalTabValue { SourceIndex = 1, Command = "", Args = Array.Empty<string>() },
+                new TerminalTabValue { SourceIndex = 2, Command = "opencode", Args = new[] { "--path", @"C:\B C" } },
+                new TerminalTabValue { SourceIndex = 3, Command = "cmd", Args = Array.Empty<string>(), PathOverride = @"C:\D" }
+            },
+            @"C:\Root",
+            2);
+
+        Equal(4, editor.Tabs.Count, "loaded tab count");
+        Equal(2, editor.ActiveTabIndex, "loaded active tab");
+        True(editor.Tabs[2].IsActive, "active flag set");
+        Equal("opencode", editor.Tabs[2].Command, "loaded command");
+        Equal(2, editor.Tabs[2].Arguments.Count, "loaded args");
+
+        editor.MoveTab(editor.Tabs[0], 1);
+        Equal("", editor.Snapshot()[0].Command, "move down reorders first");
+        Equal("pwsh", editor.Snapshot()[1].Command, "move down reorders second");
+        Equal(0, editor.Snapshot()[1].SourceIndex ?? -1, "moved tab keeps source index");
+
+        editor.MoveTab(editor.Tabs[3], -1);
+        Equal("cmd", editor.Snapshot()[2].Command, "move up reorders");
+
+        editor.RemoveTab(editor.Tabs[0]);
+        Equal(3, editor.Tabs.Count, "remove drops a tab");
+        Equal(0, editor.Snapshot()[0].SourceIndex ?? -1, "remove keeps remaining source indexes");
+        Equal("cmd", editor.Snapshot()[1].Command, "remove keeps later tabs");
+
+        var added = editor.AddShellTab();
+        Equal(4, editor.Tabs.Count, "add shell tab");
+        Equal("", added.Command, "added shell tab has no command");
+        Equal("Tab 4: Shell", added.DisplayTitle, "added tab display title");
+
+        editor.AddTab("opencode", "--flag \"two words\"", @"C:\New");
+        Equal(5, editor.Tabs.Count, "add command tab");
+        var last = editor.Snapshot()[^1];
+        Equal("opencode", last.Command, "snapshot command");
+        Equal(2, last.Args.Count, "snapshot argument count");
+        Equal("two words", last.Args[1], "snapshot argument quoting");
+        Equal(@"C:\New", last.PathOverride, "snapshot tab path");
+
+        editor.ActiveTab = editor.Tabs[4];
+        Equal(4, editor.ActiveTabIndex, "active tab index after selection");
+
+        while (editor.Tabs.Count > 1)
+        {
+            editor.RemoveTab(editor.Tabs[0]);
+        }
+
+        editor.RemoveTab(editor.Tabs[0]);
+        Equal(1, editor.Tabs.Count, "last tab is protected");
+        True(editor.HasAtLeastOneTab, "editor always keeps a tab");
         return Task.CompletedTask;
     }
 
@@ -597,6 +759,113 @@ internal static class Program
         True(draft.IsDirty, "geometry mutation marks dirty");
     }
 
+    private static Task DraftTerminalTabs()
+    {
+        const string json = """
+        {
+          "version": 3,
+          "defaultSet": "main",
+          "sets": [
+            {
+              "id": "main",
+              "windows": [
+                {
+                  "id": "term",
+                  "type": "terminal",
+                  "enabled": true,
+                  "windowId": "DEVWS-TERM",
+                  "path": "C:\\Windows",
+                  "elevated": false,
+                  "activeTab": 1,
+                  "tabs": [
+                    { "command": "pwsh", "args": ["-NoLogo"], "path": "C:\\Windows\\System32", "x-tab-note": "first" },
+                    { "command": null, "args": [], "x-tab-note": "second" }
+                  ],
+                  "x-item-note": "keep",
+                  "layout": { "x": 0, "y": 0, "w": 800, "h": 600 }
+                }
+              ]
+            }
+          ]
+        }
+        """;
+
+        using var document = JsonDocument.Parse(json);
+        var draft = DraftDocument.Create(document.RootElement, Sha, Fingerprint, "main");
+        var state = draft.GetTerminalTabs("term");
+        True(state is not null, "terminal tabs state");
+        Equal(@"C:\Windows", state!.WorkingDirectory, "terminal working directory");
+        Equal(1, state.ActiveTabIndex, "terminal active tab");
+        Equal(2, state.Tabs.Count, "terminal tab count");
+        Equal("pwsh", state.Tabs[0].Command, "terminal first command");
+        Equal(@"C:\Windows\System32", state.Tabs[0].PathOverride, "terminal first tab path");
+        Equal("", state.Tabs[1].Command, "null command reads as empty");
+
+        draft.SetTerminalTabs(
+            "term",
+            @"C:\Windows\System32",
+            new[]
+            {
+                new TerminalTabValue { SourceIndex = 1, Command = "", Args = Array.Empty<string>() },
+                new TerminalTabValue { SourceIndex = 0, Command = "pwsh", Args = new[] { "-NoProfile" }, PathOverride = @"C:\Windows\System32" },
+                new TerminalTabValue { SourceIndex = null, Command = "opencode", Args = new[] { "--flag" }, PathOverride = @"C:\Temp" }
+            },
+            2);
+
+        var snapshot = draft.CreateDraftSnapshot();
+        var term = (JsonObject)((JsonArray)((JsonObject)((JsonArray)snapshot["sets"]!)[0]!)["windows"]!)[0]!;
+        var tabs = (JsonArray)term["tabs"]!;
+        Equal(3, tabs.Count, "written tab count");
+        Equal("second", ((JsonObject)tabs[0]!)["x-tab-note"]!.GetValue<string>(), "reordered tab keeps unknown field");
+        Equal("first", ((JsonObject)tabs[1]!)["x-tab-note"]!.GetValue<string>(), "original tab keeps unknown field");
+        Equal("keep", term["x-item-note"]!.GetValue<string>(), "terminal unknown field preserved");
+        Equal(@"C:\Windows\System32", term["path"]!.GetValue<string>(), "terminal path updated");
+        Equal(2, term["activeTab"]!.GetValue<int>(), "active tab updated");
+        Equal(@"C:\Windows\System32", ((JsonObject)tabs[1]!)["path"]?.GetValue<string>() ?? "", "untouched tab path preserved");
+        Equal("opencode", ((JsonObject)tabs[2]!)["command"]!.GetValue<string>(), "new tab command");
+        Equal(@"C:\Temp", ((JsonObject)tabs[2]!)["path"]!.GetValue<string>(), "new tab path");
+        True(tabs[2] is JsonObject newTab && newTab["x-tab-note"] is null, "new tab has no stale unknown field");
+        True(draft.IsDirty, "tab edit marks the draft dirty");
+        var tabViolations = draft.ValidateMutationScope();
+        True(tabViolations.Count == 0, "tab edit authorized: " + string.Join(" | ", tabViolations));
+
+        draft.SetTerminalTabs(
+            "term",
+            @"C:\Windows",
+            new[] { new TerminalTabValue { SourceIndex = 1, Command = "", Args = Array.Empty<string>() } },
+            0);
+        var single = draft.GetTerminalTabs("term")!;
+        Equal(1, single.Tabs.Count, "single tab written");
+        Equal(0, single.ActiveTabIndex, "single tab active index");
+
+        draft.SetTerminalTabs(
+            "term",
+            @"C:\Windows",
+            new[]
+            {
+                new TerminalTabValue { SourceIndex = 0, Command = "a", Args = Array.Empty<string>() },
+                new TerminalTabValue { SourceIndex = 1, Command = "b", Args = Array.Empty<string>() },
+                new TerminalTabValue { SourceIndex = null, Command = "c", Args = Array.Empty<string>() },
+                new TerminalTabValue { SourceIndex = null, Command = "d", Args = Array.Empty<string>() }
+            },
+            3);
+        Equal(4, draft.GetTerminalTabs("term")!.Tabs.Count, "four tabs written");
+
+        var noTabs = CatchEditor(() => draft.SetTerminalTabs("term", @"C:\Windows", Array.Empty<TerminalTabValue>(), 0));
+        Equal("draft-invalid", noTabs.Code, "empty tab list refused");
+
+        var notTerminal = CatchEditor(() => draft.GetTerminalTabs("missing"));
+        Equal("item-not-found", notTerminal.Code, "missing terminal refused");
+
+        draft.RevertItem("term");
+        var reverted = draft.GetTerminalTabs("term")!;
+        Equal(2, reverted.Tabs.Count, "revert restores tab count");
+        Equal(1, reverted.ActiveTabIndex, "revert restores active tab");
+        Equal(@"C:\Windows", reverted.WorkingDirectory, "revert restores path");
+        True(!draft.IsDirty, "revert clears dirty state");
+        return Task.CompletedTask;
+    }
+
     private static async Task DraftScopedMutations()
     {
         var scenario = NormalScenario();
@@ -661,13 +930,30 @@ internal static class Program
 
         var commandChange = (JsonObject)baseline.DeepClone();
         var commandWindows = (JsonArray)((JsonObject)((JsonArray)commandChange["sets"]!)[0]!)["windows"]!;
-        ((JsonObject)commandWindows[0]!)["path"] = @"C:\Evil";
-        True(DraftDocument.FindViolations(baseline, commandChange, "main").Any(path => path.Contains("/path", StringComparison.Ordinal)), "path change refused");
+        ((JsonObject)commandWindows[0]!)["path"] = @"C:\Windows\System32";
+        Equal(0, DraftDocument.FindViolations(baseline, commandChange, "main").Count, "terminal path change authorized");
 
         var tabChange = (JsonObject)baseline.DeepClone();
         var tabWindows = (JsonArray)((JsonObject)((JsonArray)tabChange["sets"]!)[0]!)["windows"]!;
-        ((JsonObject)((JsonObject)tabWindows[0]!)["tabs"]![0]!)["args"] = JsonNode.Parse("[\"/c\",\"calc\"]");
-        True(DraftDocument.FindViolations(baseline, tabChange, "main").Any(path => path.Contains("/tabs", StringComparison.Ordinal)), "tab argument change refused");
+        ((JsonObject)((JsonObject)tabWindows[0]!)["tabs"]![0]!)["args"] = JsonNode.Parse("[\"-NoLogo\"]");
+        ((JsonObject)tabWindows[0]!)["activeTab"] = 0;
+        Equal(0, DraftDocument.FindViolations(baseline, tabChange, "main").Count, "tab argument change authorized");
+
+        var tabsExpanded = (JsonObject)baseline.DeepClone();
+        var expandedWindows = (JsonArray)((JsonObject)((JsonArray)tabsExpanded["sets"]!)[0]!)["windows"]!;
+        var expandedTabs = (JsonArray)((JsonObject)expandedWindows[0]!)["tabs"]!;
+        expandedTabs.Add(JsonNode.Parse("{\"command\":\"opencode\",\"args\":[\"--flag\"]}"));
+        Equal(0, DraftDocument.FindViolations(baseline, tabsExpanded, "main").Count, "tab count change authorized");
+
+        var tabUnknownChange = (JsonObject)baseline.DeepClone();
+        var tabUnknownWindows = (JsonArray)((JsonObject)((JsonArray)tabUnknownChange["sets"]!)[0]!)["windows"]!;
+        ((JsonObject)((JsonObject)tabUnknownWindows[0]!)["tabs"]![0]!)["x-tab-note"] = "changed";
+        True(DraftDocument.FindViolations(baseline, tabUnknownChange, "main").Any(path => path.Contains("/tabs", StringComparison.Ordinal)), "tab unknown field change refused");
+
+        var elevatedChange = (JsonObject)baseline.DeepClone();
+        var elevatedWindows = (JsonArray)((JsonObject)((JsonArray)elevatedChange["sets"]!)[0]!)["windows"]!;
+        ((JsonObject)elevatedWindows[0]!)["elevated"] = false;
+        True(DraftDocument.FindViolations(baseline, elevatedChange, "main").Any(path => path.Contains("/elevated", StringComparison.Ordinal)), "terminal elevation change refused");
 
         var idChange = (JsonObject)baseline.DeepClone();
         var idWindows = (JsonArray)((JsonObject)((JsonArray)idChange["sets"]!)[0]!)["windows"]!;
@@ -1563,6 +1849,54 @@ internal static class Program
         Equal(3, vm.Items.Count, "refresh item count");
         vm.Dispose();
         True(vm.BackendExited, "view model backend exited");
+    }
+
+    private static async Task ViewModelTerminalTabs()
+    {
+        var scenario = NormalScenario();
+        using var client = CreateFakeClient(scenario, TimeSpan.FromSeconds(2));
+        using var session = new EditorSession(client);
+        using var vm = new EditorViewModel(session, false, "Medium");
+        await vm.LoadAsync();
+
+        var profile = vm.Items.First(item => item.Item.ItemId == "profile");
+        vm.SelectItem(profile);
+        True(vm.HasTerminalTabs, "terminal inspector has an editor");
+        var editor = vm.TerminalTabs!;
+        Equal(1, editor.Tabs.Count, "terminal starts with one tab");
+        Equal(@"C:\Windows", editor.WorkingDirectory, "terminal inspector working directory");
+
+        editor.WorkingDirectory = @"C:\Windows\System32";
+        var shell = editor.AddShellTab();
+        var openCode = editor.AddTab("opencode", "--flag \"two words\"", @"C:\Temp");
+        editor.ActiveTab = openCode;
+        Equal(3, editor.Tabs.Count, "tabs added in the inspector");
+        True(vm.IsDraftDirty, "inspector edit marks the draft dirty");
+
+        var state = vm.Draft!.GetTerminalTabs("profile")!;
+        Equal(@"C:\Windows\System32", state.WorkingDirectory, "draft working directory updated");
+        Equal(3, state.Tabs.Count, "draft tab count updated");
+        Equal(2, state.ActiveTabIndex, "draft active tab updated");
+        Equal("opencode", state.Tabs[2].Command, "draft tab command updated");
+        Equal("two words", state.Tabs[2].Args[1], "draft tab argument updated");
+        Equal(@"C:\Temp", state.Tabs[2].PathOverride, "draft tab path updated");
+        Equal("", state.Tabs[1].Command, "shell tab stays command-free");
+
+        var relative = vm.Items.First(item => item.Item.ItemId == "relative");
+        vm.SelectItem(relative);
+        True(vm.HasTerminalTabs, "second terminal has an editor");
+        True(!ReferenceEquals(editor, vm.TerminalTabs), "selection swaps the inspector editor");
+        Equal(1, vm.TerminalTabs!.Tabs.Count, "second terminal tab count");
+
+        vm.SelectItem(profile);
+        Equal(3, vm.TerminalTabs!.Tabs.Count, "returning keeps inspector tabs");
+        Equal(2, vm.TerminalTabs!.ActiveTabIndex, "returning keeps the active tab");
+
+        await vm.RevertSelectedAsync();
+        Equal(1, vm.TerminalTabs!.Tabs.Count, "revert restores inspector tabs");
+        Equal(@"C:\Windows", vm.TerminalTabs!.WorkingDirectory, "revert restores inspector directory");
+        True(!vm.IsDraftDirty, "revert clears the draft");
+        vm.Dispose();
     }
 
     private static async Task ViewModelExternalSessionProjection()

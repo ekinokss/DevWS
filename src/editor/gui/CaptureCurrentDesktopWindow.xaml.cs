@@ -1,13 +1,11 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
-using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
-using Microsoft.Win32;
 
 namespace DevWS.Editor;
 
@@ -235,7 +233,8 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
             return (apps.Length > 0 || terminals.Length > 0) &&
                    apps.All(row => row.CanInclude) &&
-                   terminals.All(row => !string.IsNullOrWhiteSpace(row.Path));
+                   terminals.All(row => row.TabsEditor.HasWorkingDirectory &&
+                                        row.TabsEditor.Tabs.Count > 0);
         }
     }
 
@@ -541,28 +540,22 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         }
     }
 
-    private void BrowseTerminal_Click(object sender, RoutedEventArgs e)
+    private void AddShellTabToIncluded_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { DataContext: CaptureTerminalRow terminal })
+        var terminals = Terminals.Where(row => row.Include).ToArray();
+
+        if (terminals.Length == 0)
         {
+            StatusText = "Include at least one terminal before adding a shell tab.";
             return;
         }
 
-        var dialog = new OpenFolderDialog
+        foreach (var terminal in terminals)
         {
-            Title = "Select the terminal working directory",
-            Multiselect = false
-        };
-
-        if (!string.IsNullOrWhiteSpace(terminal.Path) && Directory.Exists(terminal.Path))
-        {
-            dialog.InitialDirectory = terminal.Path;
+            terminal.TabsEditor.AddShellTab();
         }
 
-        if (dialog.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dialog.FolderName))
-        {
-            terminal.Path = dialog.FolderName;
-        }
+        StatusText = $"Added a shell tab to {terminals.Length} terminal(s).";
     }
 
     private async void SaveButton_Click(object sender, RoutedEventArgs e)
@@ -625,9 +618,24 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             {
                 ["hwnd"] = terminal.Hwnd,
                 ["pid"] = terminal.Pid,
-                ["path"] = terminal.Path.Trim(),
-                ["command"] = terminal.Command.Trim(),
-                ["args"] = CapturePreviewData.SplitArguments(terminal.ArgsText).ToArray()
+                ["path"] = terminal.TabsEditor.WorkingDirectory.Trim(),
+                ["activeTab"] = terminal.TabsEditor.ActiveTabIndex,
+                ["tabs"] = terminal.TabsEditor.Snapshot().Select(tab =>
+                {
+                    var entry = new Dictionary<string, object?>
+                    {
+                        ["command"] = tab.Command,
+                        ["args"] = tab.Args.ToArray(),
+                        ["path"] = tab.PathOverride
+                    };
+
+                    if (tab.SourceIndex is int sourceIndex)
+                    {
+                        entry["sourceIndex"] = sourceIndex;
+                    }
+
+                    return entry;
+                }).ToArray()
             }).ToArray()
         };
 

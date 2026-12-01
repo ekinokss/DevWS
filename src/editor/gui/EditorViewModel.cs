@@ -87,7 +87,15 @@ public sealed class ItemOption
         get
         {
             var text = string.IsNullOrWhiteSpace(Item.ItemId) ? "Item" : Item.ItemId;
-            return char.ToUpperInvariant(text[0]) + text[1..];
+            text = text.Replace("---", " | ").Replace("--", " - ").Replace('-', ' ').Replace('_', ' ');
+            var words = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+            for (var index = 0; index < words.Length; index++)
+            {
+                words[index] = char.ToUpperInvariant(words[index][0]) + words[index][1..];
+            }
+
+            return words.Length == 0 ? "Item" : string.Join(" ", words);
         }
     }
 
@@ -159,6 +167,9 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
     private SetOption? _selectedSet;
     private MonitorOption? _selectedMonitor;
     private ItemOption? _selectedItem;
+    private TerminalTabsEditor? _terminalTabs;
+    private string? _terminalTabsItemId;
+    private DraftDocument? _terminalTabsDraft;
     private DraftDocument? _draft;
     private PreviewResult? _preview;
     private JsonObject? _previewDraftSnapshot;
@@ -670,6 +681,20 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
 
     public bool HasSelectedItem => _selectedItem is not null;
 
+    public TerminalTabsEditor? TerminalTabs
+    {
+        get => _terminalTabs;
+        private set
+        {
+            if (Set(ref _terminalTabs, value, nameof(TerminalTabs)))
+            {
+                OnPropertyChanged(nameof(HasTerminalTabs));
+            }
+        }
+    }
+
+    public bool HasTerminalTabs => _terminalTabs is not null;
+
     public string SelectedItemPlacementText
     {
         get
@@ -905,6 +930,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             ApplyProjection(projection, inspect.Topology);
             _statusMessage = $"Refreshed the saved workspace; unsaved changes were preserved ({_draft.DirtyItemIds().Count} item(s)).";
             RefreshDraftUi();
+            RefreshTerminalTabsEditor(force: true);
         }
         catch (Exception ex)
         {
@@ -929,6 +955,89 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         RebuildItemPreview();
         RebuildDetails();
         RefreshEditFields();
+        RefreshTerminalTabsEditor();
+    }
+
+    public void RefreshTerminalTabsEditor(bool force = false)
+    {
+        var item = SelectedItem;
+        var itemId = item?.Item.ItemId;
+        var isTerminal = item?.IsTerminal == true;
+
+        if (!force &&
+            _terminalTabs is not null &&
+            ReferenceEquals(_draft, _terminalTabsDraft) &&
+            string.Equals(_terminalTabsItemId, itemId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (_terminalTabs is not null)
+        {
+            _terminalTabs.Changed -= TerminalTabs_Changed;
+        }
+
+        TerminalTabs = null;
+        _terminalTabsItemId = null;
+        _terminalTabsDraft = null;
+
+        if (!isTerminal || _draft is null || string.IsNullOrWhiteSpace(itemId))
+        {
+            return;
+        }
+
+        TerminalTabsState? state;
+
+        try
+        {
+            state = _draft.GetTerminalTabs(itemId);
+        }
+        catch (EditorException)
+        {
+            return;
+        }
+
+        if (state is null)
+        {
+            return;
+        }
+
+        var editor = new TerminalTabsEditor(
+            isManaged: true,
+            isOpenCode: false,
+            detectionText: "Saved with the workspace draft. Changes are applied when you save.");
+        editor.Load(state.Tabs, state.WorkingDirectory, state.ActiveTabIndex);
+        editor.Changed += TerminalTabs_Changed;
+        _terminalTabsItemId = itemId;
+        _terminalTabsDraft = _draft;
+        TerminalTabs = editor;
+    }
+
+    private void TerminalTabs_Changed(object? sender, EventArgs e)
+    {
+        if (sender is not TerminalTabsEditor editor ||
+            !ReferenceEquals(editor, _terminalTabs) ||
+            _draft is null ||
+            SelectedItem is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _draft.SetTerminalTabs(
+                SelectedItem.Item.ItemId,
+                editor.WorkingDirectory.Trim(),
+                editor.Snapshot(),
+                editor.ActiveTabIndex);
+            ClearEditError();
+            RebuildDetails();
+            RefreshDraftUi();
+        }
+        catch (EditorException ex)
+        {
+            SetEditError(ex.Message);
+        }
     }
 
     public void SelectItemAt(int index)
@@ -1223,6 +1332,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         RebuildDetails();
         RefreshEditFields();
         RefreshDraftUi();
+        RefreshTerminalTabsEditor(force: true);
         _statusMessage = $"Restored the saved position for '{itemId}'.";
         OnPropertyChanged(nameof(StatusMessage));
     }
@@ -1248,6 +1358,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         RebuildDetails();
         RefreshEditFields();
         RefreshDraftUi();
+        RefreshTerminalTabsEditor(force: true);
 
         if (reload)
         {
@@ -1935,6 +2046,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         RebuildDetails();
         RefreshEditFields();
         RefreshDraftUi();
+        RefreshTerminalTabsEditor(force: true);
 
         OnPropertyChanged(nameof(ConfigSource));
         OnPropertyChanged(nameof(ConfigText));

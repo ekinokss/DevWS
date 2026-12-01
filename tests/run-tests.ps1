@@ -8142,6 +8142,120 @@ public sealed class DevWSPhase61BFakeTabCollection
         Assert-Equal ($before.defaultSet) ($after.defaultSet) "default set unchanged"
     }
 
+    Test-Case "desktop capture writes multi-tab terminals and preserves existing tab fields" {
+        $dir = Join-Path $TestRoot "desktop-capture-tabs"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        Copy-Item -LiteralPath $WorkspaceFixturePath -Destination $target
+
+        $location = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target
+        $config = Get-DevWSConfig -Location $location
+        $main = @($config.sets | Where-Object { $_.id -eq "main" })[0]
+        $item = Add-DevWSTerminal -Config $config -Id "many-tabs" -Path $TestRoot -Command "" -Set $main
+        $item.tabs = @(
+            [pscustomobject][ordered]@{ command = "pwsh"; args = @("-NoLogo"); "x-tab-note" = "anchor" },
+            [pscustomobject][ordered]@{ command = $null; args = @() }
+        )
+        $item.activeTab = 0
+        $item | Add-Member -NotePropertyName "x-terminal-note" -NotePropertyValue "keep" -Force
+        $elevatedBefore = [bool]$item.elevated
+        Save-DevWSConfig -Config $config -Location $location
+
+        $topology = [pscustomobject]@{
+            Available   = $true
+            Fingerprint = "test-topology"
+            Monitors    = @(
+                [pscustomobject]@{ FriendlyName = "Test"; GdiDeviceName = "DISPLAY1"; IdentityToken = "edid:test"; MonitorRect = [pscustomobject]@{ x = 0; y = 0; w = 1920; h = 1080 } }
+            )
+        }
+        $managedWindow = [pscustomobject]@{
+            hwnd = "hwnd:3001"; pid = 6464; title = "Many tabs"
+            rect = [pscustomobject]@{ x = 60; y = 70; w = 900; h = 700 }
+            managed = $true; managedSetId = "main"; managedTerminalId = "many-tabs"
+        }
+        $preview = [pscustomobject]@{ applications = @(); terminals = @($managedWindow) }
+        $baseSha = Get-DevWSFileSha256 -Path $target
+        $payload = [pscustomobject]@{
+            baseSha256          = $baseSha
+            topologyFingerprint = "test-topology"
+            setId               = "main"
+            newSetId            = $null
+            makeDefault         = $false
+            applications        = @()
+            terminals           = @([pscustomobject]@{
+                hwnd      = "hwnd:3001"
+                pid       = 6464
+                path      = $TestRoot
+                activeTab = 2
+                tabs      = @(
+                    [pscustomobject]@{ sourceIndex = 1; command = ""; args = @() },
+                    [pscustomobject]@{ sourceIndex = 0; command = "pwsh"; args = @("-NoLogo", "-NoProfile"); path = $TestRoot },
+                    [pscustomobject]@{ command = "opencode"; args = @("--flag"); path = $TestRoot }
+                )
+            })
+        }
+
+        $context = [pscustomobject]@{ Location = $location; Config = $config }
+        $result = Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        Assert-Equal "main" $result.setId "existing set target"
+
+        $after = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+        $afterMain = @($after.sets | Where-Object { $_.id -eq "main" })[0]
+        $saved = @($afterMain.windows | Where-Object { $_.id -eq "many-tabs" })[0]
+        Assert-Equal 3 (@($saved.tabs).Count) "tab count persisted"
+        Assert-Equal 2 ([int]$saved.activeTab) "active tab persisted"
+        Assert-Equal "" ([string]$saved.tabs[0].command) "empty command persisted"
+        Assert-Equal "pwsh" ([string]$saved.tabs[1].command) "reordered command persisted"
+        Assert-Equal "-NoLogo,-NoProfile" (@($saved.tabs[1].args) -join ",") "reordered args persisted"
+        Assert-Equal $TestRoot ([string]$saved.tabs[1].path) "per-tab path persisted"
+        Assert-Equal "opencode" ([string]$saved.tabs[2].command) "new tab command persisted"
+        Assert-Equal "anchor" ([string]$saved.tabs[1].'x-tab-note') "existing tab unknown field preserved"
+        Assert-True (-not (Test-DevWSProperty -Object $saved.tabs[2] -Name "x-tab-note")) "new tab does not inherit tab fields"
+        Assert-Equal "keep" ([string]$saved.'x-terminal-note') "terminal unknown field preserved"
+        Assert-Equal $elevatedBefore ([bool]$saved.elevated) "terminal elevation preserved"
+        Assert-Equal $TestRoot ([string]$saved.path) "working directory persisted"
+
+        $config = Get-DevWSConfig -Location $location
+        $baseSha = Get-DevWSFileSha256 -Path $target
+        $newWindow = [pscustomobject]@{
+            hwnd = "hwnd:3002"; pid = 7474; title = "Four tabs"
+            rect = [pscustomobject]@{ x = 0; y = 0; w = 700; h = 500 }
+            managed = $false
+        }
+        $newPreview = [pscustomobject]@{ applications = @(); terminals = @($newWindow) }
+        $newPayload = [pscustomobject]@{
+            baseSha256          = $baseSha
+            topologyFingerprint = "test-topology"
+            setId               = $null
+            newSetId            = "capture-tabs-new"
+            makeDefault         = $false
+            applications        = @()
+            terminals           = @([pscustomobject]@{
+                hwnd      = "hwnd:3002"
+                pid       = 7474
+                path      = $TestRoot
+                activeTab = 3
+                tabs      = @(
+                    [pscustomobject]@{ command = "pwsh"; args = @("-NoLogo"); path = $TestRoot },
+                    [pscustomobject]@{ command = ""; args = @() },
+                    [pscustomobject]@{ command = "opencode"; args = @() },
+                    [pscustomobject]@{ command = "cmd"; args = @("/c", "echo hi") }
+                )
+            })
+        }
+
+        $context = [pscustomobject]@{ Location = $location; Config = $config }
+        $null = Invoke-DevWSDesktopCaptureSave -Context $context -Payload $newPayload -PreviewOverride $newPreview -TopologyOverride $topology
+        $after = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+        $newSet = @($after.sets | Where-Object { $_.id -eq "capture-tabs-new" })[0]
+        $newTerminal = @($newSet.windows | Where-Object { $_.type -eq "terminal" })[0]
+        Assert-Equal 4 (@($newTerminal.tabs).Count) "four tabs created"
+        Assert-Equal 3 ([int]$newTerminal.activeTab) "four-tab active index"
+        Assert-Equal "opencode" ([string]$newTerminal.tabs[2].command) "third tab command"
+        Assert-Equal "echo hi" ([string]$newTerminal.tabs[3].args[1]) "fourth tab argument"
+        Assert-Equal $TestRoot ([string]$newTerminal.tabs[0].path) "first tab path"
+    }
+
     Test-Case "desktop capture preserves existing external-session fallback and profile geometry" {
         $dir = Join-Path $TestRoot "desktop-capture-external-preserve"
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -9885,7 +9999,9 @@ public sealed class DevWSPhase61BFakeTabCollection
         # repository-artifact check below. No private identifier is stored here,
         # in plain form or in any reversible encoding.
 
-        foreach ($file in @(Get-ChildItem -Path $srcRoot -Recurse -File)) {
+        foreach ($file in @(Get-ChildItem -Path $srcRoot -Recurse -File | Where-Object {
+            $_.FullName -notmatch '[\\/](obj|bin)[\\/]'
+        })) {
             if ($file.Name -ieq "devws-help.ps1") {
                 # The help text is presentation-only and may show illustrative ids; the
                 # whole file is the extracted help subsystem (presentation only).
@@ -9906,7 +10022,9 @@ public sealed class DevWSPhase61BFakeTabCollection
 
         # v1 'slot' semantics belong to installer migration only; no runtime
         # code may accept or mention them (comments may document the boundary).
-        foreach ($file in @(Get-ChildItem -Path $srcRoot -Recurse -File)) {
+        foreach ($file in @(Get-ChildItem -Path $srcRoot -Recurse -File | Where-Object {
+            $_.FullName -notmatch '[\\/](obj|bin)[\\/]'
+        })) {
             if ($file.Name -ieq "devws-install.ps1") {
                 continue
             }
@@ -10074,7 +10192,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
             $files = @(
                 if (Test-Path -LiteralPath $root -PathType Container) {
                     Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object {
-                        $_.FullName -notmatch '[\\/]\.git[\\/]'
+                        $_.FullName -notmatch '[\\/](\.git|obj|bin)[\\/]'
                     }
                 }
                 else {
@@ -10086,6 +10204,10 @@ function Find-DevWSReversiblyEncodedPrintableContent {
                 $scanned++
                 $relative = $file.FullName.Substring($RepoRoot.Length + 1)
                 $content = Get-Content -LiteralPath $file.FullName -Raw
+
+                if ($null -eq $content) {
+                    continue
+                }
 
                 foreach ($rule in $rules) {
                     if ($rule.ExcludeTests -and $relative -like 'tests\*') { continue }

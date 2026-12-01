@@ -744,6 +744,16 @@ function Get-EditorProjection {
         $terminalPath = [string](Get-DevWSProperty -Object $configItem -Name "path")
         $terminalCommand = [string](Get-DevWSProperty -Object $activeTabInfo -Name "command")
         $terminalArgs = if (Test-DevWSProperty -Object $activeTabInfo -Name "args") { @($activeTabInfo.args) } else { @() }
+        $configTabs = if (Test-DevWSProperty -Object $configItem -Name "tabs") { @($configItem.tabs) } else { @() }
+        $projectedTabs = @()
+
+        foreach ($configTab in $configTabs) {
+            $projectedTabs += [pscustomobject][ordered]@{
+                command = [string](Get-DevWSProperty -Object $configTab -Name "command")
+                args    = $(if (Test-DevWSProperty -Object $configTab -Name "args") { @($configTab.args) } else { @() })
+                path    = [string](Get-DevWSProperty -Object $configTab -Name "path")
+            }
+        }
 
         $items.Add([pscustomobject][ordered]@{
             itemId                    = [string]$item.ItemId
@@ -799,6 +809,8 @@ function Get-EditorProjection {
             command                   = $terminalCommand
             args                      = @($terminalArgs)
             tabCount                  = [int]$tabs.Count
+            tabs                      = @($projectedTabs)
+            activeTab                 = [int](Get-DevWSProperty -Object $configItem -Name "activeTab")
         }) | Out-Null
     }
 
@@ -1066,7 +1078,13 @@ function Test-EditorAllowedMutationPath {
         "^$prefix/windows/\d+/layoutRelative/monitor/(identity|instance)$",
         "^$prefix/windows/\d+/layoutRelative/basis$",
         "^$prefix/windows/\d+/layoutRelative/rect/(x|y|w|h)$",
-        "^$prefix/layoutProfiles/\d+/layouts/[^/]+/(x|y|w|h)$"
+        "^$prefix/layoutProfiles/\d+/layouts/[^/]+/(x|y|w|h)$",
+        "^$prefix/windows/\d+/path$",
+        "^$prefix/windows/\d+/activeTab$",
+        "^$prefix/windows/\d+/tabs$",
+        "^$prefix/windows/\d+/tabs/\d+/(command|path)$",
+        "^$prefix/windows/\d+/tabs/\d+/args$",
+        "^$prefix/windows/\d+/tabs/\d+/args/\d+$"
     )
 
     foreach ($pattern in $patterns) {
@@ -1418,6 +1436,79 @@ function Get-EditorSemanticDiff {
                         before = $beforeValue
                         after  = $afterValue
                     }) | Out-Null
+                }
+            }
+        }
+
+        if ([string](Get-DevWSProperty -Object $afterItem -Name 'type') -ceq 'terminal') {
+            $beforePath = Get-DevWSProperty -Object $beforeItem -Name 'path'
+            $afterPath = Get-DevWSProperty -Object $afterItem -Name 'path'
+
+            if (-not (Test-EditorJsonEqual -Left $beforePath -Right $afterPath)) {
+                $diff.Add([pscustomobject][ordered]@{
+                    setId  = $SetId
+                    itemId = $itemId
+                    scope  = 'terminal'
+                    field  = 'path'
+                    before = $beforePath
+                    after  = $afterPath
+                }) | Out-Null
+            }
+
+            $beforeActiveTab = Get-DevWSProperty -Object $beforeItem -Name 'activeTab'
+            $afterActiveTab = Get-DevWSProperty -Object $afterItem -Name 'activeTab'
+
+            if (-not (Test-EditorJsonEqual -Left $beforeActiveTab -Right $afterActiveTab)) {
+                $diff.Add([pscustomobject][ordered]@{
+                    setId  = $SetId
+                    itemId = $itemId
+                    scope  = 'terminal'
+                    field  = 'activeTab'
+                    before = $beforeActiveTab
+                    after  = $afterActiveTab
+                }) | Out-Null
+            }
+
+            $beforeTabs = @()
+            $afterTabs = @()
+
+            if (Test-DevWSProperty -Object $beforeItem -Name 'tabs') {
+                $beforeTabs = @($beforeItem.tabs)
+            }
+
+            if (Test-DevWSProperty -Object $afterItem -Name 'tabs') {
+                $afterTabs = @($afterItem.tabs)
+            }
+
+            if (-not (Test-EditorJsonEqual -Left @($beforeTabs) -Right @($afterTabs))) {
+                if ($beforeTabs.Count -ne $afterTabs.Count) {
+                    $diff.Add([pscustomobject][ordered]@{
+                        setId  = $SetId
+                        itemId = $itemId
+                        scope  = 'terminal'
+                        field  = 'tabs'
+                        before = $beforeTabs.Count
+                        after  = $afterTabs.Count
+                    }) | Out-Null
+                }
+                else {
+                    for ($tabIndex = 0; $tabIndex -lt $afterTabs.Count; $tabIndex++) {
+                        foreach ($tabField in @('command', 'args', 'path')) {
+                            $beforeValue = Get-DevWSProperty -Object $beforeTabs[$tabIndex] -Name $tabField
+                            $afterValue = Get-DevWSProperty -Object $afterTabs[$tabIndex] -Name $tabField
+
+                            if (-not (Test-EditorJsonEqual -Left $beforeValue -Right $afterValue)) {
+                                $diff.Add([pscustomobject][ordered]@{
+                                    setId  = $SetId
+                                    itemId = $itemId
+                                    scope  = 'terminal'
+                                    field  = "tabs[$tabIndex].$tabField"
+                                    before = $beforeValue
+                                    after  = $afterValue
+                                }) | Out-Null
+                            }
+                        }
+                    }
                 }
             }
         }

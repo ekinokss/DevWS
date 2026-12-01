@@ -980,10 +980,10 @@ try {
         Assert-Equal 'config-invalid' $invalidPreview.error.code 'preview rejects a structurally invalid draft'
 
         $unauthorizedDraft = ($previewRead.result.document | ConvertTo-Json -Depth 30 | ConvertFrom-Json)
-        $unauthorizedDraft.sets[0].windows[0].path = 'C:\Windows\System32'
+        $unauthorizedDraft.sets[0].windows[0].elevated = -not [bool]$unauthorizedDraft.sets[0].windows[0].elevated
         $unauthorizedResponse = Send-Request -Process $previewProcess -Id 'p3' -Op 'preview' -Params @{ draft = $unauthorizedDraft; baseSha256 = $previewBase }
-        Assert-Equal 'unsupported-mutation' $unauthorizedResponse.error.code 'backend independently rejects an unauthorized path mutation'
-        Assert-Contains ([string]$unauthorizedResponse.error.details.path) '/path' 'unauthorized error names the offending path'
+        Assert-Equal 'unsupported-mutation' $unauthorizedResponse.error.code 'backend independently rejects an elevation mutation'
+        Assert-Contains ([string]$unauthorizedResponse.error.details.path) '/elevated' 'unauthorized error names the offending path'
 
         $externalResponse = Send-Request -Process $previewProcess -Id 'p4' -Op 'preview' -Params @{ draft = $noopDraft; baseSha256 = ('A' * 64) }
         Assert-Equal 'external-change' $externalResponse.error.code 'preview rejects a stale base revision'
@@ -1181,10 +1181,17 @@ try {
     Assert-True (@($modePreview.Result.diff | Where-Object { $_.scope -eq 'mode' }).Count -eq 1) 'mode conversion diff includes mode'
     Assert-True (@($modePreview.Result.diff | Where-Object { $_.scope -eq 'relative' }).Count -eq 1) 'mode conversion diff includes relative object'
 
+    $tabPreviewDraft = ($previewConfig | ConvertTo-Json -Depth 30 | ConvertFrom-Json)
+    $tabPreviewDraft.sets[0].windows[0].tabs[0].args = @('/c', 'calc')
+    $tabPreview = Get-EditorPreviewCore -CanonicalConfig $previewConfig -DraftConfig $tabPreviewDraft -SetId 'main' -Topology $convTopology -BaseSha256 ('a' * 64) -CurrentSha256 ('a' * 64)
+    Assert-True $tabPreview.Ok 'pure preview accepts tab changes'
+    Assert-True (@($tabPreview.Result.diff | Where-Object { $_.scope -eq 'terminal' }).Count -ge 1) 'terminal tab diff is reported'
+
     $unauthorizedPreviewDraft = ($previewConfig | ConvertTo-Json -Depth 30 | ConvertFrom-Json)
-    $unauthorizedPreviewDraft.sets[0].windows[0].tabs[0].args = @('/c', 'calc')
+    $unauthorizedPreviewDraft.sets[0].windows[0].elevated = -not [bool]$unauthorizedPreviewDraft.sets[0].windows[0].elevated
     $unauthorizedPreview = Get-EditorPreviewCore -CanonicalConfig $previewConfig -DraftConfig $unauthorizedPreviewDraft -SetId 'main' -Topology $convTopology -BaseSha256 ('a' * 64) -CurrentSha256 ('a' * 64)
-    Assert-Equal 'unsupported-mutation' ([string]$unauthorizedPreview.Code) 'pure preview rejects tab changes'
+    Assert-Equal 'unsupported-mutation' ([string]$unauthorizedPreview.Code) 'pure preview rejects elevation changes'
+    Assert-Contains ([string]$unauthorizedPreview.Details.path) '/elevated' 'preview refusal names the elevation path'
 
     $negativeDraft = ($previewConfig | ConvertTo-Json -Depth 30 | ConvertFrom-Json)
     $negativeDraft.sets[0].windows[0].layout.x = -2500
@@ -1340,10 +1347,10 @@ try {
         Assert-Equal $saveNewHash (Get-FileSha $savePath) 'stale save leaves the persisted bytes unchanged'
 
         $unauthorized = ($savePersisted | ConvertTo-Json -Depth 30 | ConvertFrom-Json)
-        $unauthorized.sets[0].windows[0].path = 'C:\Windows\System32'
+        $unauthorized.sets[0].windows[0].elevated = -not [bool]$unauthorized.sets[0].windows[0].elevated
         $unauthorizedSave = Send-Request -Process $saveProcess -Id 'sv-s4' -Op 'save' -Params @{ draft = $unauthorized; baseSha256 = $saveNewHash; confirm = $true }
-        Assert-Equal 'unsupported-mutation' $unauthorizedSave.error.code 'save independently rejects a non-geometry mutation'
-        Assert-Contains ([string]$unauthorizedSave.error.details.path) '/path' 'save refusal names the offending path'
+        Assert-Equal 'unsupported-mutation' $unauthorizedSave.error.code 'save independently rejects an elevation mutation'
+        Assert-Contains ([string]$unauthorizedSave.error.details.path) '/elevated' 'save refusal names the offending path'
         Assert-Equal $saveNewHash (Get-FileSha $savePath) 'rejected non-geometry save leaves the bytes unchanged'
 
         $crossSet = ($savePersisted | ConvertTo-Json -Depth 30 | ConvertFrom-Json)
@@ -1364,6 +1371,19 @@ try {
         $invalidSave = Send-Request -Process $saveProcess -Id 'sv-s6' -Op 'save' -Params @{ draft = $invalidSaveDraft; baseSha256 = $saveNewHash; confirm = $true }
         Assert-Equal 'config-invalid' $invalidSave.error.code 'save rejects an invalid draft'
         Assert-Equal $saveNewHash (Get-FileSha $savePath) 'invalid save leaves the bytes unchanged'
+
+        $tabSaveDraft = ($savePersisted | ConvertTo-Json -Depth 30 | ConvertFrom-Json)
+        $tabSaveDraft.sets[0].windows[0].tabs = @(
+            $tabSaveDraft.sets[0].windows[0].tabs[0]
+            [pscustomobject][ordered]@{ command = $null; args = @() }
+        )
+        $tabSaveDraft.sets[0].windows[0].activeTab = 1
+        $tabSave = Send-Request -Process $saveProcess -Id 'sv-s7' -Op 'save' -Params @{ draft = $tabSaveDraft; baseSha256 = $saveNewHash; confirm = $true }
+        Assert-True $tabSave.ok 'save accepts terminal tab changes'
+        Assert-True ([bool]$tabSave.result.changed) 'tab save reports a change'
+        $tabPersisted = Get-DevWSConfig -Location ([pscustomobject]@{ Path = $savePath; IsWritable = $true; IsBundledDefault = $false; Source = 'env' })
+        Assert-Equal 2 (@($tabPersisted.sets[0].windows[0].tabs).Count) 'tab save persisted two tabs'
+        Assert-Equal 1 ([int]$tabPersisted.sets[0].windows[0].activeTab) 'tab save persisted the active tab'
 
         Send-Request -Process $saveProcess -Id 'sv-x' -Op 'shutdown' | Out-Null
         $saveProcess.WaitForExit(10000) | Out-Null

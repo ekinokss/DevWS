@@ -303,6 +303,117 @@ public sealed class DraftDocument
         item.Remove("layoutRelative");
     }
 
+    public TerminalTabsState? GetTerminalTabs(string itemId)
+    {
+        var item = FindItem(_root, _setId, itemId);
+
+        if (!string.Equals(item["type"]?.GetValue<string>(), "terminal", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var tabs = new List<TerminalTabValue>();
+        var tabsArray = item["tabs"] as JsonArray;
+
+        if (tabsArray is not null)
+        {
+            for (var index = 0; index < tabsArray.Count; index++)
+            {
+                if (tabsArray[index] is not JsonObject tab)
+                {
+                    continue;
+                }
+
+                var arguments = new List<string>();
+
+                if (tab["args"] is JsonArray argsArray)
+                {
+                    foreach (var argument in argsArray)
+                    {
+                        arguments.Add(ReadTextNode(argument));
+                    }
+                }
+
+                tabs.Add(new TerminalTabValue
+                {
+                    SourceIndex = index,
+                    Command = ReadTextNode(tab["command"]),
+                    Args = arguments,
+                    PathOverride = ReadTextNode(tab["path"])
+                });
+            }
+        }
+
+        return new TerminalTabsState
+        {
+            WorkingDirectory = ReadTextNode(item["path"]),
+            ActiveTabIndex = item["activeTab"] is JsonValue active ? active.GetValue<int>() : 0,
+            Tabs = tabs
+        };
+    }
+
+    public void SetTerminalTabs(
+        string itemId,
+        string workingDirectory,
+        IReadOnlyList<TerminalTabValue> tabs,
+        int activeTabIndex)
+    {
+        if (tabs.Count == 0)
+        {
+            throw new EditorException("draft-invalid", "A terminal requires at least one tab.");
+        }
+
+        var item = FindItem(_root, _setId, itemId);
+
+        if (!string.Equals(item["type"]?.GetValue<string>(), "terminal", StringComparison.Ordinal))
+        {
+            throw new EditorException("draft-invalid", $"Item '{itemId}' is not a terminal.");
+        }
+
+        item["path"] = workingDirectory;
+        var existingTabs = item["tabs"] as JsonArray;
+        var newTabs = new JsonArray();
+
+        foreach (var tab in tabs)
+        {
+            JsonObject? target = null;
+
+            if (tab.SourceIndex is int sourceIndex &&
+                existingTabs is not null &&
+                sourceIndex >= 0 &&
+                sourceIndex < existingTabs.Count)
+            {
+                target = existingTabs[sourceIndex]?.DeepClone() as JsonObject;
+            }
+
+            target ??= new JsonObject();
+            target["command"] = string.IsNullOrWhiteSpace(tab.Command) ? null : JsonValue.Create(tab.Command);
+
+            var arguments = new JsonArray();
+
+            foreach (var argument in tab.Args)
+            {
+                arguments.Add(JsonValue.Create(argument));
+            }
+
+            target["args"] = arguments;
+
+            if (string.IsNullOrWhiteSpace(tab.PathOverride))
+            {
+                target.Remove("path");
+            }
+            else
+            {
+                target["path"] = tab.PathOverride;
+            }
+
+            newTabs.Add(target);
+        }
+
+        item["tabs"] = newTabs;
+        item["activeTab"] = Math.Clamp(activeTabIndex, 0, newTabs.Count - 1);
+    }
+
     public void RevertItem(string itemId)
     {
         var item = FindItem(_root, _setId, itemId);
@@ -312,6 +423,13 @@ public sealed class DraftDocument
         RestoreProperty(item, baselineItem, "layout");
         RestoreProperty(item, baselineItem, "layoutMode");
         RestoreProperty(item, baselineItem, "layoutRelative");
+
+        if (string.Equals(item["type"]?.GetValue<string>(), "terminal", StringComparison.Ordinal))
+        {
+            RestoreProperty(item, baselineItem, "path");
+            RestoreProperty(item, baselineItem, "tabs");
+            RestoreProperty(item, baselineItem, "activeTab");
+        }
 
         var rootProfiles = FindSet(_root, _setId)["layoutProfiles"] as JsonArray;
         var baselineProfiles = baselineSet["layoutProfiles"] as JsonArray;
@@ -389,7 +507,10 @@ public sealed class DraftDocument
 
             if (!JsonEquals(item["layout"], baselineItem["layout"]) ||
                 !JsonEquals(item["layoutMode"], baselineItem["layoutMode"]) ||
-                !JsonEquals(item["layoutRelative"], baselineItem["layoutRelative"]))
+                !JsonEquals(item["layoutRelative"], baselineItem["layoutRelative"]) ||
+                !JsonEquals(item["path"], baselineItem["path"]) ||
+                !JsonEquals(item["tabs"], baselineItem["tabs"]) ||
+                !JsonEquals(item["activeTab"], baselineItem["activeTab"]))
             {
                 result.Add(itemId!);
                 continue;
@@ -421,7 +542,12 @@ public sealed class DraftDocument
             new Regex($@"^/sets/{targetIndex}/windows/\d+/layoutRelative/monitor/(identity|instance)$", RegexOptions.CultureInvariant),
             new Regex($@"^/sets/{targetIndex}/windows/\d+/layoutRelative/basis$", RegexOptions.CultureInvariant),
             new Regex($@"^/sets/{targetIndex}/windows/\d+/layoutRelative/rect/(x|y|w|h)$", RegexOptions.CultureInvariant),
-            new Regex($@"^/sets/{targetIndex}/layoutProfiles/\d+/layouts/[^/]+/(x|y|w|h)$", RegexOptions.CultureInvariant)
+            new Regex($@"^/sets/{targetIndex}/layoutProfiles/\d+/layouts/[^/]+/(x|y|w|h)$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/path$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/activeTab$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/tabs( \(presence\)| \(array length\))?$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/tabs/\d+/(command|path)( \(presence\))?$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/tabs/\d+/args( \(array length\)|/\d+( \(presence\))?)?$", RegexOptions.CultureInvariant)
         };
 
         CollectDifferences(baseline, draft, "", violations);
@@ -871,6 +997,16 @@ public sealed class DraftDocument
         {
             throw new EditorException("invalid-rect", "Geometry width and height must be greater than 0.");
         }
+    }
+
+    private static string ReadTextNode(JsonNode? node)
+    {
+        if (node is JsonValue value && value.TryGetValue<string>(out var text))
+        {
+            return text ?? "";
+        }
+
+        return "";
     }
 
     private static int ReadInt(JsonNode? node, string label)
