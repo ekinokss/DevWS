@@ -24,6 +24,14 @@ public partial class MainWindow : Window
         _viewModel = viewModel;
         _appStopwatch = appStopwatch;
         DataContext = viewModel;
+        SourceInitialized += (_, _) => WindowTheme.ApplyDarkTitleBar(this);
+        SizeChanged += (_, _) =>
+        {
+            if (IsLoaded)
+            {
+                Canvas.Fit();
+            }
+        };
 
         Canvas.SelectionChanged += Canvas_SelectionChanged;
         Canvas.PointerWorldChanged += Canvas_PointerWorldChanged;
@@ -171,23 +179,13 @@ public partial class MainWindow : Window
     {
         if (_viewModel.IsDraftDirty || _viewModel.HasDraftConflict)
         {
-            MessageBox.Show(
-                this,
-                "Save or discard the current draft before capturing the desktop.",
-                "Capture unavailable",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
+            EditorDialog.ShowInfo(this, "Capture unavailable", "Save or discard the current draft before capturing the desktop.");
             return;
         }
 
         if (!_viewModel.Writable)
         {
-            MessageBox.Show(
-                this,
-                "The effective configuration is not writable. Capture needs a writable canonical configuration.",
-                "Capture unavailable",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
+            EditorDialog.ShowInfo(this, "Capture unavailable", "This configuration is read-only. Capture needs a writable workspace configuration.");
             return;
         }
 
@@ -219,41 +217,82 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show(
-                this,
-                ex.Message,
-                "Capture failed",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
+            EditorDialog.ShowError(this, "Capture failed", ex.Message);
         }
     }
 
     private async void SaveButton_Click(object sender, RoutedEventArgs e)
     {
-        if (!_viewModel.CanSave || _viewModel.Draft is null)
+        if (_viewModel.IsBusy || _viewModel.Draft is null)
         {
-            MessageBox.Show(
-                this,
-                _viewModel.SaveAvailabilityText,
-                "Save unavailable",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
+            EditorDialog.ShowInfo(this, "Save unavailable", _viewModel.SaveAvailabilityText);
             return;
         }
+
+        if (_viewModel.HasDraftConflict || !_viewModel.Writable || _viewModel.SaveOutcomeUncertain)
+        {
+            EditorDialog.ShowInfo(this, "Save unavailable", _viewModel.SaveAvailabilityText);
+            return;
+        }
+
+        if (!_viewModel.IsPreviewCurrent)
+        {
+            var previewed = await _viewModel.PreviewAsync();
+            UpdateDraftOverlay();
+            SyncScopeSelection();
+            _viewModel.RefreshEditFields();
+            UpdateStatus();
+
+            if (!previewed)
+            {
+                ShowReview(2);
+                EditorDialog.ShowError(
+                    this,
+                    "Could not prepare the save",
+                    string.IsNullOrWhiteSpace(_viewModel.PreviewErrorText)
+                        ? "The workspace preview failed. Review the details and try again."
+                        : _viewModel.PreviewErrorText);
+                return;
+            }
+        }
+
+        if (_viewModel.PreviewNoChanges)
+        {
+            EditorDialog.ShowInfo(this, "Nothing to save", "This workspace already matches the saved configuration.");
+            return;
+        }
+
+        if (_viewModel.Preview?.Review.RequiresAcknowledgement == true &&
+            !_viewModel.IsPreviewAcknowledged)
+        {
+            ShowReview(2);
+            EditorDialog.ShowInfo(this, "Review required", "Review the warnings in the Review panel, then choose Save changes again.");
+            return;
+        }
+
+        if (!_viewModel.CanSave)
+        {
+            EditorDialog.ShowInfo(this, "Save unavailable", _viewModel.SaveAvailabilityText);
+            return;
+        }
+
         var setId = _viewModel.Draft.SetId;
         var path = string.IsNullOrWhiteSpace(_viewModel.ConfigEffectivePath)
             ? _viewModel.CanonicalPath
             : _viewModel.ConfigEffectivePath;
-        var confirmation = MessageBox.Show(
+        var changes = _viewModel.PreviewDiffCount;
+        var warningText = _viewModel.PreviewWarningCount > 0
+            ? $"\n{_viewModel.PreviewWarningCount} warning(s) were reviewed."
+            : "";
+        var confirmed = EditorDialog.ShowConfirm(
             this,
-            $"Save set '{setId}' to the configuration file?\n\n{path}\n\n" +
-            "The configuration file will be replaced. Live windows will not be moved, focused, or relaunched.",
-            "Confirm configuration save",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Warning,
-            MessageBoxResult.No);
+            "Save workspace",
+            $"Save {changes} change(s) to workspace '{setId}'?\n\n{path}{warningText}\n\n" +
+            "Only the configuration file is written. Live windows are not moved, focused, or relaunched.",
+            "Save workspace",
+            "Cancel");
 
-        if (confirmation != MessageBoxResult.Yes)
+        if (!confirmed)
         {
             return;
         }
@@ -266,15 +305,18 @@ public partial class MainWindow : Window
         Canvas.Fit();
         UpdateStatus();
 
+        if (!saved)
+        {
+            ShowReview(2);
+        }
+
         if (!saved && _viewModel.SaveOutcomeUncertain)
         {
-            MessageBox.Show(
+            EditorDialog.ShowError(
                 this,
-                "The save outcome is uncertain. The editor did not retry. Inspect the observed revision before editing or saving again.\n\n" +
-                _viewModel.SaveObservedRevisionText,
                 "Save outcome uncertain",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
+                "The editor did not retry. Inspect the observed revision before editing or saving again.\n\n" +
+                _viewModel.SaveObservedRevisionText);
         }
     }
 
@@ -285,20 +327,23 @@ public partial class MainWindow : Window
         SyncScopeSelection();
         _viewModel.RefreshEditFields();
 
-        if (!ok)
+        if (!ok || _viewModel.PreviewWarningCount > 0)
         {
-            PreviewTabControl.SelectedIndex = 2;
-        }
-        else if (_viewModel.PreviewNoChanges)
-        {
-            PreviewTabControl.SelectedIndex = 1;
+            ShowReview(2);
         }
         else
         {
-            PreviewTabControl.SelectedIndex = _viewModel.PreviewWarningCount > 0 ? 2 : 1;
+            ShowReview(1);
         }
 
         UpdateStatus();
+    }
+
+    private void ShowReview(int tabIndex)
+    {
+        ReviewExpander.IsExpanded = true;
+        PreviewTabControl.SelectedIndex = Math.Clamp(tabIndex, 0, PreviewTabControl.Items.Count - 1);
+        Dispatcher.BeginInvoke(new Action(() => ReviewExpander.BringIntoView()));
     }
 
     private void ReviewWarningsButton_Click(object sender, RoutedEventArgs e)
@@ -430,13 +475,18 @@ public partial class MainWindow : Window
 
         try
         {
+            var icons = _viewModel.Items
+                .Where(item => item.Icon is not null)
+                .ToDictionary(item => item.Item.ItemId, item => item.Icon!, StringComparer.Ordinal);
+
             Canvas.SetData(
                 _viewModel.Monitors.Select(monitor => monitor.Info).ToList(),
                 _viewModel.Items.Select(item => item.Item).ToList(),
                 _viewModel.VirtualScreenRect,
                 _viewModel.WarningItemIds,
                 _viewModel.CanvasDraftRects,
-                _viewModel.CanvasPreviewRects);
+                _viewModel.CanvasPreviewRects,
+                icons);
 
             if (resetView)
             {
@@ -515,14 +565,14 @@ public partial class MainWindow : Window
     {
         if (!_allowClose && _viewModel.IsDraftDirty)
         {
-            var answer = MessageBox.Show(
-                "This window has unsaved in-memory draft changes.\n\nDiscard the draft and close the editor?",
-                "DevWS Editor — unsaved draft",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Warning,
-                MessageBoxResult.No);
+            var discard = EditorDialog.ShowConfirm(
+                this,
+                "Unsaved changes",
+                "This window has unsaved changes.\n\nDiscard them and close the editor?",
+                "Discard and close",
+                "Stay");
 
-            if (answer != MessageBoxResult.Yes)
+            if (!discard)
             {
                 e.Cancel = true;
                 return;

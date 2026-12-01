@@ -50,6 +50,7 @@ internal static class Program
                 ("capture arguments preserve quoted values", CaptureArguments),
                 ("capture preview excludes owner-conflicted applications by default", CaptureOwnerConflict),
                 ("capture preserves compatible window-management policy", CaptureManagementPolicy),
+                ("editor item cards expose friendly names and terminal launch details", EditorItemPresentation),
                 ("view model rejects revision mismatch", ViewModelRevisionMismatch),
                 ("view model recovers from malformed config", ViewModelMalformedConfigRecovery),
                 ("view model displays ambiguous and unreachable placement", ViewModelPlacementStates),
@@ -315,6 +316,68 @@ internal static class Program
         True(!positionMulti.CanInclude, "existing single-window definition refuses a multi-window group");
         True(!positionMulti.Include, "incompatible application is excluded");
         True(!string.IsNullOrWhiteSpace(positionMulti.TargetNote), "incompatible application gets a policy note");
+        return Task.CompletedTask;
+    }
+
+    private static Task EditorItemPresentation()
+    {
+        const string appJson = """
+        {
+          "itemId": "firefox",
+          "type": "app",
+          "enabled": true,
+          "windowHandling": "single",
+          "launchKind": "exe",
+          "launchValue": "C:\\Windows\\System32\\notepad.exe",
+          "matchKind": "exe",
+          "matchValue": "notepad.exe"
+        }
+        """;
+        const string terminalJson = """
+        {
+          "itemId": "slot",
+          "type": "terminal",
+          "enabled": true,
+          "windowHandling": "single",
+          "path": "C:\\Work\\slot",
+          "command": "opencode",
+          "args": ["--flag", "value"],
+          "tabCount": 2
+        }
+        """;
+        const string externalJson = """
+        {
+          "itemId": "browser",
+          "type": "app",
+          "enabled": true,
+          "windowHandling": "externalSession",
+          "launchKind": "exe",
+          "launchValue": "C:\\Windows\\System32\\notepad.exe"
+        }
+        """;
+
+        using var appDocument = JsonDocument.Parse(appJson);
+        var app = new ItemOption(ProjectedItem.Parse(appDocument.RootElement));
+        Equal("Firefox", app.FriendlyName, "application friendly name");
+        Equal("Application", app.TypeLabel, "application type label");
+        Equal("Restore position", app.BehaviorText, "application behavior");
+        True(app.IsApplication, "application classification");
+        True(!app.IsTerminal, "application is not a terminal");
+
+        using var terminalDocument = JsonDocument.Parse(terminalJson);
+        var terminal = new ItemOption(ProjectedItem.Parse(terminalDocument.RootElement));
+        Equal("Slot", terminal.FriendlyName, "terminal friendly name");
+        Equal(">_", terminal.Initial, "terminal fallback icon");
+        Equal("C:\\Work\\slot", terminal.WorkingDirectoryText, "terminal working directory");
+        Equal("opencode", terminal.CommandText, "terminal startup command");
+        Equal("--flag value", terminal.ArgumentsText, "terminal arguments");
+        Equal("2 tabs", terminal.TabsText, "terminal tab count");
+        True(terminal.IsTerminal, "terminal classification");
+
+        using var externalDocument = JsonDocument.Parse(externalJson);
+        var external = new ItemOption(ProjectedItem.Parse(externalDocument.RootElement));
+        Equal("Application-managed", external.BehaviorText, "application-managed behavior");
+        True(external.IsApplicationManaged, "application-managed classification");
         return Task.CompletedTask;
     }
 

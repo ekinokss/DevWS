@@ -24,6 +24,17 @@ public sealed class WorkspaceCanvas : FrameworkElement
     private static readonly Brush MutedTextBrush = Freeze(new SolidColorBrush(Color.FromRgb(165, 170, 180)));
     private static readonly Brush WarningBrush = Freeze(new SolidColorBrush(Color.FromRgb(255, 196, 87)));
     private static readonly Brush HandleBrush = Freeze(new SolidColorBrush(Color.FromRgb(255, 213, 79)));
+    private static readonly Brush[] ItemPalette =
+    {
+        Freeze(new SolidColorBrush(Color.FromRgb(57, 91, 121))),
+        Freeze(new SolidColorBrush(Color.FromRgb(52, 103, 88))),
+        Freeze(new SolidColorBrush(Color.FromRgb(91, 74, 122))),
+        Freeze(new SolidColorBrush(Color.FromRgb(116, 88, 54))),
+        Freeze(new SolidColorBrush(Color.FromRgb(49, 96, 110))),
+        Freeze(new SolidColorBrush(Color.FromRgb(105, 70, 84))),
+        Freeze(new SolidColorBrush(Color.FromRgb(71, 82, 116))),
+        Freeze(new SolidColorBrush(Color.FromRgb(83, 99, 55)))
+    };
     private static readonly Pen MonitorBorderPen = Freeze(new Pen(new SolidColorBrush(Color.FromRgb(90, 170, 210)), 1.5));
     private static readonly Pen MonitorPrimaryPen = Freeze(new Pen(new SolidColorBrush(Color.FromRgb(110, 210, 250)), 2.0));
     private static readonly Pen MonitorSelectedPen = Freeze(new Pen(new SolidColorBrush(Color.FromRgb(255, 213, 79)), 3.0));
@@ -50,6 +61,8 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
     private IReadOnlyList<MonitorInfo> _monitors = Array.Empty<MonitorInfo>();
     private IReadOnlyList<ProjectedItem> _items = Array.Empty<ProjectedItem>();
+    private IReadOnlyDictionary<string, ImageSource> _icons =
+        new Dictionary<string, ImageSource>(StringComparer.Ordinal);
     private HashSet<string> _warningItemIds = new(StringComparer.Ordinal);
     private Dictionary<string, RectInfo> _draftRects = new(StringComparer.Ordinal);
     private Dictionary<string, RectInfo> _previewRects = new(StringComparer.Ordinal);
@@ -131,13 +144,13 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
             if (selectedItem.GeometryControlledByApp)
             {
-                return $"Selected {selectedItem.ItemId} (external session). Window positions are controlled by the application; geometry editing is unavailable.";
+                return $"Selected {DisplayItemName(selectedItem.ItemId)} (application-managed). Window positions are controlled by the application; geometry editing is unavailable.";
             }
 
             var rect = GetSelectedDisplayRect();
             return rect is null
-                ? $"Selected {selectedItem.ItemId} with no verified rectangle."
-                : $"Selected {selectedItem.ItemId} at {rect.Display}.";
+                ? $"Selected {DisplayItemName(selectedItem.ItemId)} with no verified rectangle."
+                : $"Selected {DisplayItemName(selectedItem.ItemId)} at {rect.Display}.";
         }
     }
 
@@ -153,10 +166,14 @@ public sealed class WorkspaceCanvas : FrameworkElement
         RectInfo? virtualScreen,
         ISet<string>? warningItemIds,
         IReadOnlyDictionary<string, RectInfo>? draftRects = null,
-        IReadOnlyDictionary<string, RectInfo>? previewRects = null)
+        IReadOnlyDictionary<string, RectInfo>? previewRects = null,
+        IReadOnlyDictionary<string, ImageSource>? icons = null)
     {
         _monitors = monitors;
         _items = items;
+        _icons = icons is null
+            ? new Dictionary<string, ImageSource>(StringComparer.Ordinal)
+            : new Dictionary<string, ImageSource>(icons, StringComparer.Ordinal);
         _warningItemIds = warningItemIds is null
             ? new HashSet<string>(StringComparer.Ordinal)
             : new HashSet<string>(warningItemIds, StringComparer.Ordinal);
@@ -376,38 +393,35 @@ public sealed class WorkspaceCanvas : FrameworkElement
         }
         else
         {
-            var draftCount = _draftRects.Count;
-            var previewCount = _previewRects.Count;
-            var externalCount = _items.Count(item => item.GeometryControlledByApp);
-            var header = $"{_monitors.Count} monitors  |  {_items.Count} items  |  {Transform.Describe()}" +
-                         (externalCount > 0 ? $"  |  {externalCount} external session" : "") +
-                         (draftCount > 0 ? $"  |  {draftCount} local draft" : "") +
-                         (previewCount > 0 ? $"  |  {previewCount} preview change(s)" : "");
-            DrawText(drawingContext, header, new Point(12, 8), 12, MutedTextBrush);
+            var externalNames = _items
+                .Where(item => item.GeometryControlledByApp)
+                .Select(item => DisplayItemName(item.ItemId))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
 
-            if (externalCount > 0)
+            if (externalNames.Length > 0)
             {
-                DrawText(
+                DrawRightAlignedText(
                     drawingContext,
-                    "External session items are not drawn: window positions are controlled by the application.",
-                    new Point(12, 26),
-                    11,
-                    WarningBrush);
+                    "Managed by app: " + string.Join(", ", externalNames),
+                    new Point(Math.Max(12, RenderSize.Width - 12), 8),
+                    10,
+                    MutedTextBrush);
             }
 
             DrawText(
                 drawingContext,
-                previewCount > 0
-                    ? "solid = saved effective  ·  teal dashed = authoritative preview  ·  amber dashed = local unpreviewed  ·  handles = drag/resize"
-                    : "solid = saved effective  ·  amber dashed = local draft (not backend-validated)  ·  handles = drag/resize",
-                new Point(12, Math.Max(12, RenderSize.Height - 22)),
-                11,
+                "Drag to move  ·  corner handles resize  ·  scroll to zoom",
+                new Point(12, Math.Max(12, RenderSize.Height - 20)),
+                10,
                 MutedTextBrush);
         }
 
         AutomationProperties.SetHelpText(
             this,
-            $"Workspace canvas. {Transform.Describe()}. {SelectionAutomationText}");
+            _capturePreview
+                ? $"Captured desktop preview. {SelectionAutomationText}"
+                : $"Workspace canvas. {SelectionAutomationText} Drag a window to move it, or drag a corner to resize it.");
 
         renderWatch.Stop();
         RecordRender(renderWatch);
@@ -454,23 +468,10 @@ public sealed class WorkspaceCanvas : FrameworkElement
         drawingContext.DrawRectangle(null, WorkAreaPen, workRect);
 
         var name = string.IsNullOrWhiteSpace(monitor.FriendlyName)
-            ? (_capturePreview ? $"Display {index + 1}" : monitor.Identity)
+            ? $"Display {index + 1}"
             : monitor.FriendlyName;
-        var label = _capturePreview
-            ? name + (monitor.Primary ? "  ·  primary" : "")
-            : $"{name}  {monitor.MonitorRect.W}x{monitor.MonitorRect.H}" + (monitor.Primary ? "  [primary]" : "");
+        var label = name + (monitor.Primary ? "  ·  Primary" : "");
         DrawText(drawingContext, label, new Point(monitorRect.Left + 8, monitorRect.Top + 6), 12, TextBrush);
-
-        if (!_capturePreview)
-        {
-            var origin = $"{monitor.MonitorRect.X},{monitor.MonitorRect.Y}  work {monitor.WorkRect.W}x{monitor.WorkRect.H}";
-            DrawText(drawingContext, origin, new Point(monitorRect.Left + 8, monitorRect.Top + 24), 10, MutedTextBrush);
-        }
-
-        if (selected && !_capturePreview)
-        {
-            DrawText(drawingContext, "selected monitor", new Point(monitorRect.Left + 8, monitorRect.Bottom - 20), 10, TextBrush);
-        }
     }
 
     private void DrawItem(DrawingContext drawingContext, ProjectedItem item, int index)
@@ -490,7 +491,9 @@ public sealed class WorkspaceCanvas : FrameworkElement
             ? _interactiveRect
             : draftRect ?? previewRect ?? item.Rect;
         var rect = WorldRectToScreen(displayWorld.ToRect());
-        var brush = selected ? ItemSelectedBrush : BrushForSource(item.Source, item.Enabled);
+        var brush = _capturePreview
+            ? (selected ? ItemSelectedBrush : BrushForSource(item.Source, item.Enabled))
+            : (item.Enabled ? ColorForItem(item) : ItemUnavailableBrush);
         var pen = selected ? ItemSelectedPen : ItemBorderPen;
 
         if (draftRect is not null || previewRect is not null || (selected && _interactiveRect is not null))
@@ -519,22 +522,26 @@ public sealed class WorkspaceCanvas : FrameworkElement
         }
         else
         {
-            DrawText(drawingContext, item.ItemId, new Point(rect.Left + 5, rect.Top + 4), 11, TextBrush);
+            var label = DisplayItemName(item.ItemId);
+            var textLeft = rect.Left + 5;
 
-            if (rect.Width > 100 && rect.Height > 36)
+            if (_icons.TryGetValue(item.ItemId, out var icon) && rect.Width >= 58 && rect.Height >= 28)
             {
-                var detail = $"{item.Source}  {item.Rect.W}x{item.Rect.H}";
-                DrawText(drawingContext, detail, new Point(rect.Left + 5, rect.Top + 20), 9, MutedTextBrush);
+                const double iconSize = 14;
+                drawingContext.DrawImage(icon, new Rect(rect.Left + 5, rect.Top + 5, iconSize, iconSize));
+                textLeft = rect.Left + 23;
             }
+
+            DrawItemLabel(drawingContext, label, rect, textLeft, TextBrush);
         }
 
         if (selected && draftRect is not null)
         {
-            DrawText(drawingContext, "LOCAL", new Point(rect.Left + 5, Math.Max(rect.Top + 4, rect.Bottom - 18)), 9, WarningBrush);
+            DrawText(drawingContext, "Changed", new Point(rect.Left + 5, Math.Max(rect.Top + 4, rect.Bottom - 18)), 9, WarningBrush);
         }
         else if (selected && previewRect is not null)
         {
-            DrawText(drawingContext, "PREVIEW", new Point(rect.Left + 5, Math.Max(rect.Top + 4, rect.Bottom - 18)), 9, PreviewPen.Brush);
+            DrawText(drawingContext, "Proposed", new Point(rect.Left + 5, Math.Max(rect.Top + 4, rect.Bottom - 18)), 9, PreviewPen.Brush);
         }
 
         if (_warningItemIds.Contains(item.ItemId))
@@ -547,6 +554,64 @@ public sealed class WorkspaceCanvas : FrameworkElement
         if (selected && !_capturePreview)
         {
             DrawHandles(drawingContext, rect);
+        }
+    }
+
+    private void DrawItemLabel(
+        DrawingContext drawingContext,
+        string text,
+        Rect rect,
+        double left,
+        Brush brush)
+    {
+        if (!double.IsFinite(rect.Width) || !double.IsFinite(rect.Height) ||
+            rect.Width < 24 || rect.Height < 16)
+        {
+            return;
+        }
+
+        var formatted = new FormattedText(
+            text,
+            CultureInfo.InvariantCulture,
+            FlowDirection.LeftToRight,
+            Typeface,
+            11,
+            brush,
+            GetPixelsPerDip())
+        {
+            MaxTextWidth = Math.Max(1, rect.Right - left - 5),
+            MaxLineCount = 1,
+            Trimming = TextTrimming.CharacterEllipsis
+        };
+
+        drawingContext.PushClip(new RectangleGeometry(rect));
+        drawingContext.DrawText(formatted, new Point(left, rect.Top + 4));
+        drawingContext.Pop();
+    }
+
+    private static string DisplayItemName(string itemId)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            return "Item";
+        }
+
+        return char.ToUpperInvariant(itemId[0]) + itemId[1..];
+    }
+
+    private static Brush ColorForItem(ProjectedItem item)
+    {
+        unchecked
+        {
+            uint hash = 2166136261;
+
+            foreach (var character in item.ItemId)
+            {
+                hash ^= character;
+                hash *= 16777619;
+            }
+
+            return ItemPalette[(int)(hash % (uint)ItemPalette.Length)];
         }
     }
 
@@ -628,6 +693,17 @@ public sealed class WorkspaceCanvas : FrameworkElement
     private void DrawText(DrawingContext drawingContext, string text, Point origin, double size, Brush brush)
     {
         drawingContext.DrawText(GetText(text, size, brush), origin);
+    }
+
+    private void DrawRightAlignedText(
+        DrawingContext drawingContext,
+        string text,
+        Point rightBaseline,
+        double size,
+        Brush brush)
+    {
+        var formatted = GetText(text, size, brush);
+        drawingContext.DrawText(formatted, new Point(rightBaseline.X - formatted.Width, rightBaseline.Y));
     }
 
     private double GetPixelsPerDip()

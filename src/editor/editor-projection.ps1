@@ -729,6 +729,22 @@ function Get-EditorProjection {
             }
         }
 
+        $configItem = @($Set.windows | Where-Object { [string]$_.id -eq [string]$item.ItemId }) | Select-Object -First 1
+        $launch = Get-DevWSProperty -Object $configItem -Name "launch"
+        $match = Get-DevWSProperty -Object $configItem -Name "match"
+        $tabs = if (Test-DevWSProperty -Object $configItem -Name "tabs") { @($configItem.tabs) } else { @() }
+        $activeTab = [int](Get-DevWSProperty -Object $configItem -Name "activeTab")
+        if ($activeTab -lt 0 -or $activeTab -ge $tabs.Count) { $activeTab = 0 }
+        $activeTabInfo = if ($tabs.Count -gt 0) { $tabs[$activeTab] } else { $null }
+
+        $launchKind = [string](Get-DevWSProperty -Object $launch -Name "kind")
+        $launchValue = [string](Get-DevWSProperty -Object $launch -Name "value")
+        $matchKind = [string](Get-DevWSProperty -Object $match -Name "kind")
+        $matchValue = [string](Get-DevWSProperty -Object $match -Name "value")
+        $terminalPath = [string](Get-DevWSProperty -Object $configItem -Name "path")
+        $terminalCommand = [string](Get-DevWSProperty -Object $activeTabInfo -Name "command")
+        $terminalArgs = if (Test-DevWSProperty -Object $activeTabInfo -Name "args") { @($activeTabInfo.args) } else { @() }
+
         $items.Add([pscustomobject][ordered]@{
             itemId                    = [string]$item.ItemId
             type                      = [string]$item.Type
@@ -775,6 +791,14 @@ function Get-EditorProjection {
             visibleRatio              = $item.VisibleRatio
             visibleWidth              = $item.VisibleWidth
             visibleHeight             = $item.VisibleHeight
+            launchKind                = $launchKind
+            launchValue               = $launchValue
+            matchKind                 = $matchKind
+            matchValue                = $matchValue
+            path                      = $terminalPath
+            command                   = $terminalCommand
+            args                      = @($terminalArgs)
+            tabCount                  = [int]$tabs.Count
         }) | Out-Null
     }
 

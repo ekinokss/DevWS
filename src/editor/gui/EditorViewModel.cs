@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
+using System.Windows.Media;
 
 namespace DevWS.Editor;
 
@@ -43,14 +44,24 @@ public sealed class SetOption
 
 public sealed class MonitorOption
 {
-    public MonitorOption(MonitorInfo info)
+    public MonitorOption(MonitorInfo info, int index = 0)
     {
         Info = info;
+        Index = index;
     }
 
     public MonitorInfo Info { get; }
+    public int Index { get; }
+    public string FriendlyName => string.IsNullOrWhiteSpace(Info.FriendlyName)
+        ? $"Display {Index + 1}"
+        : Info.FriendlyName;
+
+    public string FriendlyDisplay =>
+        FriendlyName + (Info.Primary ? "  •  Primary" : "") +
+        $"  •  {Info.MonitorRect.W}×{Info.MonitorRect.H}";
+
     public string Display => Info.Display;
-    public override string ToString() => Display;
+    public override string ToString() => FriendlyDisplay;
 }
 
 public sealed class ItemOption
@@ -58,13 +69,65 @@ public sealed class ItemOption
     public ItemOption(ProjectedItem item)
     {
         Item = item;
+        Icon = item.Type == "app" &&
+               string.Equals(item.LaunchKind, "exe", StringComparison.OrdinalIgnoreCase)
+            ? CaptureIconLoader.Load(item.LaunchValue)
+            : null;
     }
 
     public ProjectedItem Item { get; }
+    public ImageSource? Icon { get; }
+    public bool HasIcon => Icon is not null;
+    public bool IsApplication => string.Equals(Item.Type, "app", StringComparison.OrdinalIgnoreCase);
+    public bool IsTerminal => string.Equals(Item.Type, "terminal", StringComparison.OrdinalIgnoreCase);
+    public bool IsApplicationManaged => Item.GeometryControlledByApp;
+
+    public string FriendlyName
+    {
+        get
+        {
+            var text = string.IsNullOrWhiteSpace(Item.ItemId) ? "Item" : Item.ItemId;
+            return char.ToUpperInvariant(text[0]) + text[1..];
+        }
+    }
+
+    public string TypeLabel => IsApplication ? "Application" : "Terminal";
+
+    public string BehaviorText => IsApplication
+        ? (IsApplicationManaged ? "Application-managed" : "Restore position")
+        : "Managed terminal";
+
+    public string BehaviorDetail => IsApplication
+        ? (IsApplicationManaged
+            ? "The app keeps its own window arrangement."
+            : "DevWS restores this window's position and size.")
+        : "DevWS recreates this terminal from its saved definition.";
+
+    public string Subtitle => BehaviorText;
+
+    public string Initial
+    {
+        get
+        {
+            if (IsTerminal)
+            {
+                return ">_";
+            }
+
+            var character = FriendlyName.FirstOrDefault(char.IsLetterOrDigit);
+            return character == default ? "?" : char.ToUpperInvariant(character).ToString();
+        }
+    }
+
+    public string WorkingDirectoryText => string.IsNullOrWhiteSpace(Item.Path) ? "Not set" : Item.Path;
+    public string CommandText => string.IsNullOrWhiteSpace(Item.Command) ? "Default shell" : Item.Command;
+    public string ArgumentsText => Item.Args.Count == 0 ? "None" : string.Join(" ", Item.Args);
+    public string TabsText => Item.TabCount <= 1 ? "1 tab" : $"{Item.TabCount} tabs";
+
     public string Display => Item.GeometryControlledByApp
         ? $"{Item.ItemId}  [{Item.Type}]  external session (application-controlled)"
         : $"{Item.ItemId}  [{Item.Type}]  {Item.Source}";
-    public override string ToString() => Display;
+    public override string ToString() => $"{FriendlyName} — {Subtitle}";
 }
 
 public sealed class WarningRow
@@ -186,7 +249,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
     public bool IsBusy => _isBusy;
     public bool IsNotBusy => !_isBusy;
     public bool HasError => _hasError;
-    public string ReadOnlyBadge => "DRAFT-ONLY";
+    public string ReadOnlyBadge => "Editing in memory";
     public string DevelopmentBadge => "DEVELOPMENT CONFIG — NOT PRODUCTION";
     public string IntegrityText => $"Integrity: {_integrityLevel}";
     public string BackendText => _backendPid is null
@@ -205,7 +268,11 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
     public string TopologyText => string.IsNullOrWhiteSpace(_topologyFingerprint)
         ? "Topology: unavailable"
         : $"Topology: {_topologyFingerprint[..Math.Min(12, _topologyFingerprint.Length)]}…";
-    public string CountsText => $"{Sets.Count} sets  •  {Monitors.Count} monitors  •  {Items.Count} items  •  {_warningCount} warnings";
+    public string CountsText => $"{Sets.Count} workspaces  •  {Items.Count} items  •  {_warningCount} warnings";
+    public string MonitorSummaryText => Monitors.Count == 0
+        ? "No displays detected"
+        : string.Join("  ·  ", Monitors.Select(monitor =>
+            monitor.FriendlyName + (monitor.Info.Primary ? " (Primary)" : "")));
     public string BusyText => _isBusy ? "Working…" : "";
     public string StatusMessage => _statusMessage;
     public string ErrorCode => _errorCode;
@@ -244,7 +311,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
     public bool HasDraft => _draft is not null;
     public bool IsDraftDirty => _draft?.IsDirty == true;
     public string DraftBadgeText => IsDraftDirty
-        ? $"UNSAVED DRAFT — {_draft!.DirtyItemIds().Count} item(s)"
+        ? $"Unsaved changes — {_draft!.DirtyItemIds().Count} item(s)"
         : "";
     public string SaveAvailabilityText
     {
@@ -321,8 +388,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             if (_saveResult is not null)
             {
                 return _saveResult.Changed
-                    ? $"Saved set '{SelectedSet?.Info.Id ?? "—"}' — revision {ShortRevision(_saveResult.NewSha256)}. Live windows unchanged."
-                    : $"No changes to save; revision {ShortRevision(_saveResult.NewSha256)} is already current.";
+                    ? $"Saved workspace '{SelectedSet?.Info.Id ?? "—"}'. Live windows unchanged."
+                    : "No changes to save.";
             }
 
             if (HasDraftConflict)
@@ -345,13 +412,15 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
                 return "Save unavailable: review the displayed warnings first.";
             }
 
-            return $"Ready to save set '{SelectedSet?.Info.Id ?? "—"}'.";
+            return $"Ready to save workspace '{SelectedSet?.Info.Id ?? "—"}'.";
         }
     }
     public bool HasDraftConflict => _hasDraftConflict;
     public string DraftConflictText => _hasDraftConflict
         ? $"{_draftConflictCode}: {_draftConflictMessage}"
         : "";
+
+    public string DraftConflictMessageText => _hasDraftConflict ? _draftConflictMessage : "";
     public bool CanDiscardDraft => HasDraft && (IsDraftDirty || HasDraftConflict);
     public bool CanEditGeometry => HasDraft && !HasDraftConflict && !_isBusy && _selectedItem is not null &&
         !_selectedItem.Item.GeometryControlledByApp;
@@ -391,6 +460,26 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
                 : $"Preview: {_preview.Diff.Count} stored change(s)";
         }
     }
+    public string ReviewHeadlineText
+    {
+        get
+        {
+            if (_preview is null)
+            {
+                return "No preview yet";
+            }
+
+            if (!IsPreviewCurrent)
+            {
+                return "Preview is out of date";
+            }
+
+            return _preview.Diff.Count == 0
+                ? "No proposed changes"
+                : $"{_preview.Diff.Count} proposed change(s)";
+        }
+    }
+
     public int PreviewDiffCount => IsPreviewCurrent && _preview is not null ? _preview.Diff.Count : 0;
     public int PreviewWarningCount => IsPreviewCurrent && _preview is not null ? _preview.Warnings.Count : 0;
     public bool PreviewNoChanges => IsPreviewCurrent && _preview is not null && _preview.Diff.Count == 0;
@@ -565,6 +654,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             if (Set(ref _selectedItem, value))
             {
                 OnPropertyChanged(nameof(SelectedItem));
+                OnPropertyChanged(nameof(HasSelectedItem));
+                OnPropertyChanged(nameof(SelectedItemPlacementText));
                 OnPropertyChanged(nameof(IsExternalSessionSelected));
                 OnPropertyChanged(nameof(ExternalSessionNote));
                 OnPropertyChanged(nameof(GeometryPolicyText));
@@ -574,6 +665,65 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(CanConvertToAbsolute));
                 OnPropertyChanged(nameof(ScopeDescription));
             }
+        }
+    }
+
+    public bool HasSelectedItem => _selectedItem is not null;
+
+    public string SelectedItemPlacementText
+    {
+        get
+        {
+            var item = _selectedItem?.Item;
+
+            if (item is null)
+            {
+                return "";
+            }
+
+            if (item.GeometryControlledByApp)
+            {
+                return "Managed by the application";
+            }
+
+            var rect = item.Rect;
+
+            if (rect is null)
+            {
+                return "No saved position";
+            }
+
+            MonitorOption? bestMonitor = null;
+            long bestArea = 0;
+
+            foreach (var monitor in Monitors)
+            {
+                var monitorRect = monitor.Info.MonitorRect;
+                var left = Math.Max(rect.X, monitorRect.X);
+                var top = Math.Max(rect.Y, monitorRect.Y);
+                var right = Math.Min(rect.X + rect.W, monitorRect.X + monitorRect.W);
+                var bottom = Math.Min(rect.Y + rect.H, monitorRect.Y + monitorRect.H);
+
+                if (right <= left || bottom <= top)
+                {
+                    continue;
+                }
+
+                var area = (long)(right - left) * (bottom - top);
+
+                if (area > bestArea)
+                {
+                    bestArea = area;
+                    bestMonitor = monitor;
+                }
+            }
+
+            if (bestMonitor is null)
+            {
+                return "Outside connected monitors";
+            }
+
+            return $"On {bestMonitor.FriendlyName}" + (bestMonitor.Info.Primary ? " (primary)" : "");
         }
     }
 
@@ -620,11 +770,12 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             _loadMs = watch.Elapsed.TotalMilliseconds;
             _refreshMs = preferredSetId is null ? 0 : _loadMs;
             UpdateRuntimeMetrics();
-            _statusMessage = $"Loaded {Sets.Count} sets, {Monitors.Count} monitors, {Items.Count} items.";
+            _statusMessage = $"Loaded {Sets.Count} workspaces with {Items.Count} items.";
             OnPropertyChanged(nameof(LoadMs));
             OnPropertyChanged(nameof(RefreshMs));
             OnPropertyChanged(nameof(StatusMessage));
             OnPropertyChanged(nameof(CountsText));
+            OnPropertyChanged(nameof(MonitorSummaryText));
         }
         catch (OperationCanceledException)
         {
@@ -662,7 +813,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         if (IsDraftDirty)
         {
             SetEditError("Discard the unsaved draft before switching workspace sets.");
-            _statusMessage = "Set switch blocked: the current draft is dirty.";
+            _statusMessage = "Finish or discard your unsaved changes before switching workspaces.";
             OnPropertyChanged(nameof(StatusMessage));
             return;
         }
@@ -684,7 +835,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             DraftErrors.Clear();
             ApplyProjection(projection, null);
             SelectedSet = set;
-            _statusMessage = $"Projected set '{set.Info.Id}': {Items.Count} items.";
+            _statusMessage = $"Loaded workspace '{set.Info.Id}' with {Items.Count} items.";
             RefreshDraftUi();
         }
         catch (Exception ex)
@@ -729,7 +880,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
                 SetDraftConflict(
                     "external-change",
                     "The canonical configuration changed while the draft is dirty. The draft was preserved; discard it to reload, or keep working without refreshing.");
-                _statusMessage = "Refresh stopped: the canonical configuration changed.";
+                _statusMessage = "The configuration changed outside the editor. Refresh to continue.";
                 return;
             }
 
@@ -741,7 +892,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
                 SetDraftConflict(
                     "topology-changed",
                     "The monitor topology changed while the draft is dirty. Relative/profile commits are blocked; discard the draft to reload.");
-                _statusMessage = "Refresh stopped: the monitor topology changed.";
+                _statusMessage = "The display arrangement changed. Refresh to continue.";
                 return;
             }
 
@@ -752,7 +903,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
                 _lifetime.Token);
 
             ApplyProjection(projection, inspect.Topology);
-            _statusMessage = $"Refreshed saved projection; draft preserved ({_draft.DirtyItemIds().Count} dirty item(s)).";
+            _statusMessage = $"Refreshed the saved workspace; unsaved changes were preserved ({_draft.DirtyItemIds().Count} item(s)).";
             RefreshDraftUi();
         }
         catch (Exception ex)
@@ -1045,7 +1196,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             }
 
             SetEditError(ex.Message);
-            _statusMessage = "Draft edit refused.";
+            _statusMessage = "Change refused.";
             OnPropertyChanged(nameof(StatusMessage));
             return false;
         }
@@ -1072,7 +1223,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         RebuildDetails();
         RefreshEditFields();
         RefreshDraftUi();
-        _statusMessage = $"Reverted the draft geometry for '{itemId}'.";
+        _statusMessage = $"Restored the saved position for '{itemId}'.";
         OnPropertyChanged(nameof(StatusMessage));
     }
 
@@ -1104,7 +1255,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         }
         else
         {
-            _statusMessage = "All in-memory draft changes were discarded.";
+            _statusMessage = "All unsaved changes were discarded.";
             OnPropertyChanged(nameof(StatusMessage));
         }
     }
@@ -1179,7 +1330,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
 
         _previewAcknowledged = true;
         _acknowledgedReviewToken = _preview.Review.ReviewToken;
-        _statusMessage = "Warnings reviewed explicitly. Saving still requires a separate confirmed action.";
+        _statusMessage = "Warnings reviewed. Saving still needs confirmation.";
         OnPropertyChanged(nameof(StatusMessage));
         NotifyPreviewState();
         return true;
@@ -1274,7 +1425,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             _saveError = ex.Message;
-            _statusMessage = "Save failed before confirmation; the draft was preserved.";
+            _statusMessage = "Save failed; your changes are still here.";
             OnPropertyChanged(nameof(StatusMessage));
             NotifySaveState();
             return false;
@@ -1483,6 +1634,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasPreviewError));
         OnPropertyChanged(nameof(PreviewErrorText));
         OnPropertyChanged(nameof(PreviewSummaryText));
+        OnPropertyChanged(nameof(ReviewHeadlineText));
         OnPropertyChanged(nameof(PreviewDiffCount));
         OnPropertyChanged(nameof(PreviewWarningCount));
         OnPropertyChanged(nameof(PreviewNoChanges));
@@ -1761,9 +1913,9 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         ClearEditError();
 
         Monitors.Clear();
-        foreach (var monitor in snapshot.Inspect.Topology.Monitors)
+        for (var monitorIndex = 0; monitorIndex < snapshot.Inspect.Topology.Monitors.Count; monitorIndex++)
         {
-            Monitors.Add(new MonitorOption(monitor));
+            Monitors.Add(new MonitorOption(snapshot.Inspect.Topology.Monitors[monitorIndex], monitorIndex));
         }
 
         SelectedMonitor = null;
@@ -1798,6 +1950,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(BackendText));
         OnPropertyChanged(nameof(BackendPid));
         OnPropertyChanged(nameof(CountsText));
+        OnPropertyChanged(nameof(MonitorSummaryText));
         OnPropertyChanged(nameof(HandshakeMs));
     }
 
@@ -1853,6 +2006,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(RevisionText));
         OnPropertyChanged(nameof(TopologyText));
         OnPropertyChanged(nameof(CountsText));
+        OnPropertyChanged(nameof(MonitorSummaryText));
         OnPropertyChanged(nameof(WarningItemIds));
     }
 
@@ -2155,6 +2309,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         InvalidatePreview(clearError: false);
         OnPropertyChanged(nameof(HasDraftConflict));
         OnPropertyChanged(nameof(DraftConflictText));
+        OnPropertyChanged(nameof(DraftConflictMessageText));
         OnPropertyChanged(nameof(CanEditGeometry));
         OnPropertyChanged(nameof(CanEditSelectedScope));
         OnPropertyChanged(nameof(CanDiscardDraft));
@@ -2174,7 +2329,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             _relativeCommitBlocked = true;
         }
 
-        _statusMessage = $"Draft edit refused: {exception.Code}.";
+        _statusMessage = $"Change refused: {exception.Code}.";
         OnPropertyChanged(nameof(StatusMessage));
     }
 
@@ -2200,6 +2355,10 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(EditErrorText));
         OnPropertyChanged(nameof(HasEditError));
         OnPropertyChanged(nameof(CountsText));
+        OnPropertyChanged(nameof(MonitorSummaryText));
+        OnPropertyChanged(nameof(HasDraftConflict));
+        OnPropertyChanged(nameof(DraftConflictText));
+        OnPropertyChanged(nameof(DraftConflictMessageText));
         NotifyPreviewState();
     }
 
@@ -2294,9 +2453,10 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         _projectedSet = null;
         _virtualScreenRect = null;
         _warningCount = 0;
-        _statusMessage = "The projection is stale. Refresh to load a consistent revision and topology.";
+        _statusMessage = "The workspace data is out of date. Refresh to continue.";
         OnPropertyChanged(nameof(VirtualScreenRect));
         OnPropertyChanged(nameof(CountsText));
+        OnPropertyChanged(nameof(MonitorSummaryText));
         OnPropertyChanged(nameof(WarningItemIds));
         OnPropertyChanged(nameof(StatusMessage));
     }

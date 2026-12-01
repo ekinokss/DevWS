@@ -36,6 +36,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         _configPath = configPath ?? "";
         InitializeComponent();
         DataContext = this;
+        SourceInitialized += (_, _) => WindowTheme.ApplyDarkTitleBar(this);
         Loaded += Window_Loaded;
     }
 
@@ -245,12 +246,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         {
             _loading = false;
             StatusText = ex.Message;
-            MessageBox.Show(
-                this,
-                ex.Message,
-                "Capture discovery failed",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
+            EditorDialog.ShowError(this, "Capture discovery failed", ex.Message);
         }
         finally
         {
@@ -520,16 +516,15 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         }
 
         var targetName = SelectedTarget.IsNew ? newSetId : SelectedTarget.Id;
-        var confirmation = MessageBox.Show(
+        var confirmed = EditorDialog.ShowConfirm(
             this,
-            $"Save workspace '{targetName}' with {applications.Length} application group(s) and {terminals.Length} terminal(s)?\n\n" +
+            "Save workspace",
+            $"Save workspace '{targetName}' with {applications.Length} application(s) and {terminals.Length} terminal(s)?\n\n" +
             "Only the configuration file is written. Live windows are not launched, closed, focused or moved.",
             "Save workspace",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Question,
-            MessageBoxResult.No);
+            "Cancel");
 
-        if (confirmation != MessageBoxResult.Yes)
+        if (!confirmed)
         {
             return;
         }
@@ -574,12 +569,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         catch (Exception ex)
         {
             StatusText = ex.Message;
-            MessageBox.Show(
-                this,
-                ex.Message,
-                "Capture save failed",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
+            EditorDialog.ShowError(this, "Capture save failed", ex.Message);
         }
         finally
         {
