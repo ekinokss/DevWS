@@ -1030,6 +1030,8 @@ function Invoke-DevWSDesktopCaptureSave {
         }
     }
 
+    $state = Read-DevWSRuntimeState
+
     foreach ($selection in @($Payload.terminals)) {
         if ($null -eq $selection) { continue }
 
@@ -1069,23 +1071,60 @@ function Invoke-DevWSDesktopCaptureSave {
         $managedSetId = [string]$terminalCandidate.managedSetId
         $managedTerminalId = [string]$terminalCandidate.managedTerminalId
         $terminalExisting = $null
+        $terminalCandidates = [System.Collections.Generic.List[object]]::new()
+        $targetTerminals = @(@($targetSet.windows) | Where-Object { [string]$_.type -eq "terminal" })
 
+        # Preview matches are tentative. Establish existing identity only
+        # through the canonical resolver, never through the title alone.
         if ([bool]$terminalCandidate.managed -and
             [string]::Equals($managedSetId, [string]$targetSet.id, [StringComparison]::OrdinalIgnoreCase)) {
-            $terminalExisting = @(@($targetSet.windows) | Where-Object {
-                [string]$_.type -eq "terminal" -and [string]$_.id -ieq $managedTerminalId
-            }) | Select-Object -First 1
+            $previewMatch = @($targetTerminals | Where-Object { [string]$_.id -ieq $managedTerminalId }) | Select-Object -First 1
+
+            if ($null -ne $previewMatch) {
+                $terminalCandidates.Add($previewMatch) | Out-Null
+            }
         }
 
-        if ($null -eq $terminalExisting -and -not [bool]$terminalCandidate.managed) {
-            # The fast preview may not have resolved a managed definition when
-            # the managed tab is not the window's active title. Recover the
-            # same identity from the target set here so save never creates a
-            # duplicate for a visible managed terminal.
-            $terminalExisting = @(@($targetSet.windows) | Where-Object {
-                [string]$_.type -eq "terminal" -and
-                (Test-DevWSDesktopCaptureManagedTitle -Title ([string]$terminalCandidate.title) -Terminal $_)
-            }) | Select-Object -First 1
+        foreach ($candidate in $targetTerminals) {
+            if (@($terminalCandidates | Where-Object { [string]$_.id -ieq [string]$candidate.id }).Count -gt 0) {
+                continue
+            }
+
+            $titleMatch = Test-DevWSDesktopCaptureManagedTitle -Title ([string]$terminalCandidate.title) -Terminal $candidate
+
+            if (-not $titleMatch) {
+                $entry = Get-DevWSRuntimeTerminal -State $state -SetId ([string]$targetSet.id) -Id ([string]$candidate.id)
+                $titleMatch = ($null -ne $entry -and [long]$entry.hwnd -eq [long]$terminalCandidate.hwnd)
+            }
+
+            if ($titleMatch) {
+                $terminalCandidates.Add($candidate) | Out-Null
+            }
+        }
+
+        $verifiedCandidates = [System.Collections.Generic.List[object]]::new()
+
+        foreach ($candidate in $terminalCandidates) {
+            $resolved = Resolve-DevWSTerminalHwnd `
+                -WindowId ([string](Get-DevWSProperty -Object $candidate -Name "windowId")) `
+                -SetId ([string]$targetSet.id) `
+                -State $state `
+                -TerminalId ([string]$candidate.id)
+
+            if ($null -ne $resolved -and [string]$resolved.Status -eq "present" -and
+                [long]$resolved.Hwnd -eq [long]$terminalCandidate.hwnd) {
+                $verifiedCandidates.Add($candidate) | Out-Null
+            }
+        }
+
+        if ($verifiedCandidates.Count -eq 1) {
+            $terminalExisting = $verifiedCandidates[0]
+        }
+        elseif ($verifiedCandidates.Count -gt 1) {
+            throw "The selected terminal window '$($terminalCandidate.title)' resolves to multiple managed definitions in workspace '$([string]$targetSet.id)'. Resolve the duplicate before capturing."
+        }
+        elseif ($terminalCandidates.Count -gt 0) {
+            throw "The selected terminal window '$($terminalCandidate.title)' could not be confirmed as an existing managed terminal. Capture again, or create a new terminal by closing the managed terminal first."
         }
 
         if ($null -ne $terminalExisting) {

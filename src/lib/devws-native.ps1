@@ -161,6 +161,32 @@ function Get-DevWSNativeRuntimeLayout {
     }
 }
 
+function Test-DevWSNativeRepositoryCacheAllowed {
+    # The repository cache lives in a user-writable location. Only normal
+    # (Medium) integrity may read or write it; elevated processes compile the
+    # tracked sources directly so a writable cache can never feed them code.
+    try {
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $integrity = @($identity.Groups | Where-Object { $_.Value -like "S-1-16-*" })
+
+        if ($integrity.Count -eq 1) {
+            return ([string]$integrity[0].Value -eq "S-1-16-8192")
+        }
+    }
+    catch {
+    }
+
+    try {
+        $rows = @(& whoami.exe /groups /fo csv /nh 2>$null)
+        $medium = @($rows | Where-Object { $_ -match "S-1-16-8192" }).Count -gt 0
+        $elevated = @($rows | Where-Object { $_ -match "S-1-16-(12288|16384)" }).Count -gt 0
+        return ($medium -and -not $elevated)
+    }
+    catch {
+        return $false
+    }
+}
+
 function Get-DevWSNativeRepositoryCachePath {
     param([Parameter(Mandatory)][string]$NativeRoot)
 
@@ -209,7 +235,8 @@ function Initialize-DevWSNativeRuntime {
         # generated assembly under LOCALAPPDATA so later capture processes load
         # it by bytes instead of recompiling. The cache key covers every
         # source file's content.
-        if ($sourcesToCompile.Count -eq $script:DevWSNativeSourceFileNames.Count) {
+        if ($sourcesToCompile.Count -eq $script:DevWSNativeSourceFileNames.Count -and
+            (Test-DevWSNativeRepositoryCacheAllowed)) {
             $cachePath = Get-DevWSNativeRepositoryCachePath -NativeRoot $layout.NativeRoot
             $loadedFromCache = $false
 
