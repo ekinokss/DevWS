@@ -39,6 +39,7 @@ failed capture or an interrupted operation leaves the previous file intact.
 {
   "version": 3,
   "defaultSet": "main",
+  "defaultHotkey": "alt+shift+t",
   "bindings": [],
   "sets": [
     { "id": "main", "windows": [] }
@@ -50,6 +51,7 @@ failed capture or an interrupted operation leaves the previous file intact.
 | --- | --- | --- | --- |
 | `version` | number | yes | Must be `3`. A version 2 document is recognised only by the installer's migration path; the runtime refuses it with a message telling you to run the installer. |
 | `defaultSet` | string | yes | Must be a non-empty id that resolves to exactly one configured set. Uses the stable-id character family. |
+| `defaultHotkey` | string | no | Optional canonical shortcut that launches the default set. Absent means `alt+shift+t`. Must not duplicate a set launch binding. |
 | `bindings` | array | yes | Additional set launch hotkeys. Use `[]` for none. |
 | `sets` | array | yes | At least one set definition. |
 
@@ -426,8 +428,12 @@ Additional set launch hotkeys, stored in canonical configuration:
 
 Objects must contain exactly these two properties. Unknown properties are rejected.
 
-**Reserved hotkeys.** `Alt+Shift+T` is permanently reserved and may not be bound; it
-launches the default set. `Alt+T` is **not** reserved and behaves like any other binding:
+**Reserved hotkeys.** `Alt+Shift+T` is permanently reserved for set bindings and may not
+be used in `bindings`; it launches the default set. A top-level `defaultHotkey` may move
+the default-workspace shortcut. When it is set to anything other than `alt+shift+t`, the
+generated include disables the built-in `Alt+Shift+T` and binds the configured default
+shortcut to the same default-workspace launch. `Alt+T` is **not** reserved by DevWS and
+behaves like any other binding:
 
 ```json
 { "hotkey": "alt+t", "setId": "main" }
