@@ -14,6 +14,10 @@ $script:DevWSDesktopCaptureShellProcesses = @(
     "startmenuexperiencehost.exe",
     "searchhost.exe",
     "textinputhost.exe",
+    "tabtip.exe",
+    "tabtip32.exe",
+    "inputhost.exe",
+    "ctfmon.exe",
     "applicationframehost.exe",
     "lockapp.exe",
     "devws.editor.exe",
@@ -31,7 +35,8 @@ $script:DevWSDesktopCaptureShellClasses = @(
     "Progman",
     "WorkerW",
     "Windows.UI.Core.CoreWindow",
-    "ApplicationFrameWindow"
+    "ApplicationFrameWindow",
+    "ShellHandwritingCanvas"
 )
 
 function Test-DevWSDesktopCaptureShellWindow {
@@ -45,9 +50,13 @@ function Test-DevWSDesktopCaptureShellWindow {
         return $true
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($ClassName) -and
-        $script:DevWSDesktopCaptureShellClasses -contains $ClassName) {
-        return $true
+    if (-not [string]::IsNullOrWhiteSpace($ClassName)) {
+        foreach ($shellClass in $script:DevWSDesktopCaptureShellClasses) {
+            if ([string]::Equals($ClassName, $shellClass, [StringComparison]::Ordinal) -or
+                $ClassName.StartsWith("$shellClass ", [StringComparison]::Ordinal)) {
+                return $true
+            }
+        }
     }
 
     return $false

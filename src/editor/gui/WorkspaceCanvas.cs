@@ -74,6 +74,8 @@ public sealed class WorkspaceCanvas : FrameworkElement
     private bool _needsInitialFit;
     private bool _panning;
     private Point _lastPanPoint;
+    private Point _lastPreviewClickPoint;
+    private bool _hasPreviewClick;
 
     private bool _capturePreview;
     private bool _livePreview;
@@ -229,6 +231,7 @@ public sealed class WorkspaceCanvas : FrameworkElement
         _virtualScreen = ComputeVirtualScreen(virtualScreen);
         _interactiveRect = null;
         _dragMode = DragMode.None;
+        _hasPreviewClick = false;
         SelectedItemIndex = -1;
         SelectedMonitorIndex = -1;
         _needsInitialFit = true;
@@ -835,11 +838,30 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
         if (_capturePreview || _livePreview)
         {
-            var previewItem = HitTestItem(screen);
+            var hits = HitTestItems(screen);
+            var previewItem = hits.Count == 0 ? -1 : hits[0];
+
+            if (hits.Count > 1)
+            {
+                var sameSpot = _hasPreviewClick &&
+                               (screen - _lastPreviewClickPoint).Length < 4.0;
+                var selectedPosition = hits.IndexOf(SelectedItemIndex);
+                previewItem = sameSpot && selectedPosition >= 0
+                    ? hits[(selectedPosition + 1) % hits.Count]
+                    : hits[0];
+                _lastPreviewClickPoint = screen;
+                _hasPreviewClick = true;
+            }
+            else
+            {
+                _hasPreviewClick = false;
+            }
+
             SelectItem(previewItem);
 
             if (previewItem < 0)
             {
+                _hasPreviewClick = false;
                 SelectMonitor(HitTestMonitor(screen));
             }
 
@@ -1126,7 +1148,14 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
     private int HitTestItem(Point screen)
     {
+        var hits = HitTestItems(screen);
+        return hits.Count > 0 ? hits[0] : -1;
+    }
+
+    private List<int> HitTestItems(Point screen)
+    {
         var world = Transform.ScreenToWorld(screen);
+        var hits = new List<int>();
 
         for (var index = _items.Count - 1; index >= 0; index--)
         {
@@ -1145,11 +1174,11 @@ public sealed class WorkspaceCanvas : FrameworkElement
 
             if (rect is not null && rect.ToRect().Contains(world))
             {
-                return index;
+                hits.Add(index);
             }
         }
 
-        return -1;
+        return hits;
     }
 
     private int HitTestMonitor(Point screen)

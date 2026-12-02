@@ -578,6 +578,11 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
         foreach (var application in Applications)
         {
+            if (!application.Include)
+            {
+                continue;
+            }
+
             foreach (var window in application.Windows)
             {
                 if (window.Rect is null)
@@ -602,7 +607,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
         foreach (var terminal in Terminals)
         {
-            if (terminal.Rect is null)
+            if (!terminal.Include || terminal.Rect is null)
             {
                 continue;
             }
