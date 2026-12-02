@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Threading;
 
 namespace DevWS.Editor;
@@ -32,6 +33,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
     private CancellationTokenSource? _directoryCts;
     private CancellationTokenSource? _discoveryCts;
     private bool _isEnrichingDirectories;
+    private readonly List<(CaptureTerminalRow Terminal, TerminalTabEdit Tab)> _bulkShellTabs = new();
 
     public CaptureCurrentDesktopWindow(
         CaptureRunner runner,
@@ -66,6 +68,8 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
     public ObservableCollection<CaptureSetOption> TargetSets { get; } = new();
 
     public string SavedSetId { get; private set; } = "";
+
+    public bool CanUndoBulkShellTabs => _bulkShellTabs.Count > 0;
 
     public bool TemporaryConfigVisible => _isDevelopmentConfig;
     public string TemporaryConfigText => string.IsNullOrWhiteSpace(_configPath)
@@ -337,6 +341,8 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             TargetSets.Clear();
             Applications.Clear();
             Terminals.Clear();
+            _bulkShellTabs.Clear();
+            OnPropertyChanged(nameof(CanUndoBulkShellTabs));
             _preview = preview;
 
             TargetSets.Add(new CaptureSetOption { IsNew = true, Id = "" });
@@ -750,12 +756,74 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             return;
         }
 
+        _bulkShellTabs.Clear();
+
         foreach (var terminal in terminals)
         {
-            terminal.TabsEditor.AddShellTab();
+            var tab = terminal.TabsEditor.AddShellTab();
+            _bulkShellTabs.Add((terminal, tab));
         }
 
-        StatusText = $"Added a shell tab to {terminals.Length} terminal(s).";
+        OnPropertyChanged(nameof(CanUndoBulkShellTabs));
+        StatusText = $"Added a shell tab to {terminals.Length} terminal(s). Undo is available.";
+    }
+
+    private void UndoAddShellTab_Click(object sender, RoutedEventArgs e)
+    {
+        if (_bulkShellTabs.Count == 0)
+        {
+            return;
+        }
+
+        var removed = 0;
+
+        foreach (var entry in _bulkShellTabs)
+        {
+            if (entry.Terminal.TabsEditor.Tabs.Contains(entry.Tab) &&
+                entry.Terminal.TabsEditor.Tabs.Count > 1)
+            {
+                entry.Terminal.TabsEditor.RemoveTab(entry.Tab);
+                removed++;
+            }
+        }
+
+        _bulkShellTabs.Clear();
+        OnPropertyChanged(nameof(CanUndoBulkShellTabs));
+        StatusText = $"Removed {removed} shell tab(s) added by the last bulk action.";
+    }
+
+    private void SelectTerminalCard(CaptureTerminalRow terminal)
+    {
+        SelectedTerminal = terminal;
+        TerminalsList.SelectedItem = terminal;
+    }
+
+    private void TerminalName_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: CaptureTerminalRow terminal })
+        {
+            SelectTerminalCard(terminal);
+            terminal.IsExpanded = true;
+            e.Handled = true;
+        }
+    }
+
+    private void TerminalExpandButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: CaptureTerminalRow terminal })
+        {
+            SelectTerminalCard(terminal);
+            terminal.IsExpanded = !terminal.IsExpanded;
+        }
+    }
+
+    private void TerminalEditButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: CaptureTerminalRow terminal })
+        {
+            SelectTerminalCard(terminal);
+            terminal.IsExpanded = true;
+        }
     }
 
     private async void SaveButton_Click(object sender, RoutedEventArgs e)

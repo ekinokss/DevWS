@@ -284,6 +284,7 @@ public sealed class CaptureApplicationRow : ObservableObject
 public sealed class CaptureTerminalRow : ObservableObject
 {
     private bool _include;
+    private bool _isExpanded;
     private TerminalTabsEditor? _tabsEditor;
 
     public string Hwnd { get; init; } = "";
@@ -405,6 +406,22 @@ public sealed class CaptureTerminalRow : ObservableObject
             }
         }
     }
+
+    public bool IsExpanded
+    {
+        get => _isExpanded;
+        set
+        {
+            if (Set(ref _isExpanded, value))
+            {
+                OnPropertyChanged(nameof(ExpandGlyph));
+                OnPropertyChanged(nameof(ExpandToolTip));
+            }
+        }
+    }
+
+    public string ExpandGlyph => IsExpanded ? "▼" : "▶";
+    public string ExpandToolTip => IsExpanded ? "Collapse terminal card" : "Expand terminal card";
 
     public string DisplayName => string.IsNullOrWhiteSpace(Title) ? "Terminal" : Title;
 
