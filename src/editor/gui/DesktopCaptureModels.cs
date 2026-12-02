@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.IO;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows.Media;
@@ -337,6 +338,10 @@ public sealed class CaptureTerminalRow : ObservableObject
             OnPropertyChanged(nameof(CanSaveRow));
             OnPropertyChanged(nameof(HasTabs));
             OnPropertyChanged(nameof(TabText));
+            OnPropertyChanged(nameof(IsPathMissing));
+            OnPropertyChanged(nameof(IsPathInvalid));
+            OnPropertyChanged(nameof(HasPathProblem));
+            OnPropertyChanged(nameof(PathProblemLabel));
         };
 
         if (Managed)
@@ -383,6 +388,10 @@ public sealed class CaptureTerminalRow : ObservableObject
             suggestion.Candidates);
         OnPropertyChanged(nameof(NeedsPath));
         OnPropertyChanged(nameof(CanSaveRow));
+        OnPropertyChanged(nameof(IsPathMissing));
+        OnPropertyChanged(nameof(IsPathInvalid));
+        OnPropertyChanged(nameof(HasPathProblem));
+        OnPropertyChanged(nameof(PathProblemLabel));
     }
 
     private static string DirectoryDetectionText(string status) => status switch
@@ -403,6 +412,10 @@ public sealed class CaptureTerminalRow : ObservableObject
             {
                 OnPropertyChanged(nameof(NeedsPath));
                 OnPropertyChanged(nameof(CanSaveRow));
+                OnPropertyChanged(nameof(IsPathMissing));
+                OnPropertyChanged(nameof(IsPathInvalid));
+                OnPropertyChanged(nameof(HasPathProblem));
+                OnPropertyChanged(nameof(PathProblemLabel));
             }
         }
     }
@@ -446,8 +459,20 @@ public sealed class CaptureTerminalRow : ObservableObject
             ? "OpenCode detected. Suggested tabs are editable; a new managed terminal will be created."
             : "A new terminal will be created when restoring this workspace.");
 
-    public bool NeedsPath => Include && !(_tabsEditor?.HasWorkingDirectory == true);
-    public bool CanSaveRow => !Include || !NeedsPath;
+    public bool IsPathMissing => Include && !(_tabsEditor?.HasWorkingDirectory == true);
+    public bool IsPathInvalid => Include &&
+        _tabsEditor?.HasWorkingDirectory == true &&
+        !Directory.Exists(_tabsEditor.WorkingDirectory.Trim());
+    public bool HasPathProblem => IsPathMissing || IsPathInvalid;
+    public bool NeedsPath => IsPathMissing;
+    public bool CanSaveRow => !Include || !HasPathProblem;
+
+    public string PathProblemLabel => IsPathMissing
+        ? "Working directory required"
+        : IsPathInvalid
+            ? "Working directory does not exist"
+            : "";
+
     public bool HasTabs => _tabsEditor?.Tabs.Count > 0;
     public string TabText => _tabsEditor?.TabCountText ?? "";
 }

@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace DevWS.Editor;
@@ -86,7 +87,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                 return;
             }
 
-            OnPropertyChanged(nameof(CanSave));
+            NotifySaveState();
             OnPropertyChanged(nameof(ShowNewSetName));
             UpdateNewSetBox();
 
@@ -154,7 +155,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         {
             if (Set(ref _newSetId, value))
             {
-                OnPropertyChanged(nameof(CanSave));
+                NotifySaveState();
             }
         }
     }
@@ -178,7 +179,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         {
             if (Set(ref _isBusy, value))
             {
-                OnPropertyChanged(nameof(CanSave));
+                NotifySaveState();
                 OnPropertyChanged(nameof(CanRetry));
             }
         }
@@ -191,7 +192,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         {
             if (Set(ref _isDiscovering, value))
             {
-                OnPropertyChanged(nameof(CanSave));
+                NotifySaveState();
                 OnPropertyChanged(nameof(CanRetry));
                 OnPropertyChanged(nameof(CanConfigure));
                 OnPropertyChanged(nameof(ShowNewSetName));
@@ -254,9 +255,138 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
             return (apps.Length > 0 || terminals.Length > 0) &&
                    apps.All(row => row.CanInclude) &&
-                   terminals.All(row => row.TabsEditor.HasWorkingDirectory &&
+                   terminals.All(row => !row.HasPathProblem &&
                                         row.TabsEditor.Tabs.Count > 0);
         }
+    }
+
+    public IReadOnlyList<CaptureTerminalRow> ProblemTerminals =>
+        Terminals.Where(row => row.Include && row.HasPathProblem).ToArray();
+
+    public bool HasValidationWarnings => ProblemTerminals.Count > 0;
+
+    public string ValidationWarningText
+    {
+        get
+        {
+            var terminals = ProblemTerminals;
+            if (terminals.Count == 0)
+            {
+                return "";
+            }
+
+            var verb = terminals.Count == 1 ? "needs" : "need";
+            return $"{FormatTerminalNames(terminals)} {verb} a valid working directory before this workspace can be saved.";
+        }
+    }
+
+    public string SaveDisabledExplanation
+    {
+        get
+        {
+            if (CanSave)
+            {
+                return "";
+            }
+
+            var terminals = ProblemTerminals;
+            if (terminals.Count > 0)
+            {
+                var verb = terminals.Count == 1 ? "needs" : "need";
+                return $"Save is disabled: {FormatTerminalNames(terminals)} {verb} a valid working directory.";
+            }
+
+            if (IsDiscovering || IsBusy)
+            {
+                return "Save is disabled while desktop discovery is running.";
+            }
+
+            if (HasDiscoveryError)
+            {
+                return "Save is disabled because desktop discovery failed. Retry the capture.";
+            }
+
+            if (_preview is null)
+            {
+                return "Save is disabled until a desktop capture is available.";
+            }
+
+            if (SelectedTarget is null)
+            {
+                return "Save is disabled: choose a workspace target.";
+            }
+
+            if (!_preview.TopologyAvailable || string.IsNullOrWhiteSpace(_preview.TopologyFingerprint))
+            {
+                return "Save is disabled: monitor topology is unavailable. Retry the capture.";
+            }
+
+            if (SelectedTarget.IsNew && !Regex.IsMatch(NewSetId.Trim(), "^[A-Za-z0-9._-]+$"))
+            {
+                return "Save is disabled: enter a workspace name using letters, digits, '.', '_' or '-'.";
+            }
+
+            if (SelectedTarget is { IsNew: false, Id: var id } && string.IsNullOrWhiteSpace(id))
+            {
+                return "Save is disabled: choose an existing workspace or name a new one.";
+            }
+
+            var apps = Applications.Where(row => row.Include).ToArray();
+            var includedTerminals = Terminals.Where(row => row.Include).ToArray();
+
+            if (apps.Length == 0 && includedTerminals.Length == 0)
+            {
+                return "Save is disabled: include at least one application or terminal.";
+            }
+
+            if (apps.Any(row => !row.CanInclude))
+            {
+                return "Save is disabled: one or more included applications cannot be added to this set.";
+            }
+
+            if (includedTerminals.Any(row => row.TabsEditor.Tabs.Count == 0))
+            {
+                return "Save is disabled: every included terminal needs at least one tab.";
+            }
+
+            return "Save is disabled until the current selection is valid.";
+        }
+    }
+
+    public bool HasSaveDisabledExplanation => !string.IsNullOrEmpty(SaveDisabledExplanation);
+
+    private static string FormatTerminalNames(IReadOnlyList<CaptureTerminalRow> terminals)
+    {
+        const int limit = 3;
+        var names = terminals
+            .Take(limit)
+            .Select(row =>
+            {
+                var name = row.DisplayName;
+                return name.Length <= 60 ? $"\"{name}\"" : $"\"{name[..57]}...\"";
+            })
+            .ToArray();
+
+        var suffix = terminals.Count > limit
+            ? $" and {terminals.Count - limit} more"
+            : "";
+
+        if (names.Length == 1)
+        {
+            return names[0] + suffix;
+        }
+
+        return string.Join(", ", names) + suffix;
+    }
+
+    private void NotifySaveState()
+    {
+        OnPropertyChanged(nameof(CanSave));
+        OnPropertyChanged(nameof(ProblemTerminals));
+        OnPropertyChanged(nameof(HasValidationWarnings));
+        OnPropertyChanged(nameof(ValidationWarningText));
+        OnPropertyChanged(nameof(SaveDisabledExplanation));
+        OnPropertyChanged(nameof(HasSaveDisabledExplanation));
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -266,7 +396,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             ApplyPreview(_initialPreview, TimeSpan.Zero, "recent desktop snapshot");
             IsDiscovering = false;
             IsBusy = false;
-            OnPropertyChanged(nameof(CanSave));
+            NotifySaveState();
             StartDirectoryEnrichment();
             return;
         }
@@ -325,7 +455,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             _loading = false;
             IsBusy = false;
             IsDiscovering = false;
-            OnPropertyChanged(nameof(CanSave));
+            NotifySaveState();
         }
     }
 
@@ -425,7 +555,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             StatusText = terminals.Length == 0
                 ? "Review the selection, then save the workspace."
                 : $"Working directories ready for {ready} of {terminals.Length} terminal(s). Review the selection, then save the workspace.";
-            OnPropertyChanged(nameof(CanSave));
+            NotifySaveState();
             return;
         }
 
@@ -470,7 +600,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             StatusText = terminals.Count == 0
                 ? $"Review the selection, then save the workspace.{topologyNote}"
                 : $"Working directories ready for {ready} of {terminals.Count} terminal(s). Review the selection, then save the workspace.{topologyNote}";
-            OnPropertyChanged(nameof(CanSave));
+            NotifySaveState();
             UpdateNewSetBox();
         }
         catch (OperationCanceledException)
@@ -490,7 +620,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             }
 
             StatusText = $"Working directories are unavailable for now: {ex.Message}";
-            OnPropertyChanged(nameof(CanSave));
+            NotifySaveState();
         }
         finally
         {
@@ -521,7 +651,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
         RefreshPreviewCanvas();
         FitPreview();
-        OnPropertyChanged(nameof(CanSave));
+        NotifySaveState();
     }
 
     private async void RetryButton_Click(object sender, RoutedEventArgs e)
@@ -537,7 +667,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             return;
         }
 
-        OnPropertyChanged(nameof(CanSave));
+        NotifySaveState();
 
         if (e.PropertyName is nameof(CaptureApplicationRow.Include) or nameof(CaptureTerminalRow.Include))
         {
@@ -569,7 +699,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             application.ApplyTargetPolicy(targetSetId);
         }
 
-        OnPropertyChanged(nameof(CanSave));
+        NotifySaveState();
         RefreshPreviewCanvas();
     }
 
@@ -796,6 +926,70 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
     {
         SelectedTerminal = terminal;
         TerminalsList.SelectedItem = terminal;
+    }
+
+    private void ReviewFirstTerminal_Click(object sender, RoutedEventArgs e)
+    {
+        ReviewFirstProblemTerminal();
+    }
+
+    private void ValidationWarning_Click(object sender, MouseButtonEventArgs e)
+    {
+        ReviewFirstProblemTerminal();
+        e.Handled = true;
+    }
+
+    private void ReviewFirstProblemTerminal()
+    {
+        var terminal = Terminals.FirstOrDefault(row => row.Include && row.HasPathProblem)
+            ?? Terminals.FirstOrDefault(row => row.HasPathProblem);
+
+        if (terminal is null)
+        {
+            return;
+        }
+
+        SelectTerminalCard(terminal);
+        terminal.IsExpanded = true;
+        BringRowIntoView(TerminalsList, terminal);
+
+        Dispatcher.BeginInvoke(
+            new Action(() =>
+            {
+                if (TerminalsList.ItemContainerGenerator.ContainerFromItem(terminal) is not DependencyObject container)
+                {
+                    return;
+                }
+
+                var box = FindVisualChild<TextBox>(container);
+                if (box is not null)
+                {
+                    box.Focus();
+                    box.SelectAll();
+                }
+            }),
+            DispatcherPriority.ContextIdle);
+    }
+
+    private static T? FindVisualChild<T>(DependencyObject parent) where T : DependencyObject
+    {
+        var count = VisualTreeHelper.GetChildrenCount(parent);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T match)
+            {
+                return match;
+            }
+
+            var nested = FindVisualChild<T>(child);
+            if (nested is not null)
+            {
+                return nested;
+            }
+        }
+
+        return null;
     }
 
     private void TerminalName_Click(object sender, MouseButtonEventArgs e)

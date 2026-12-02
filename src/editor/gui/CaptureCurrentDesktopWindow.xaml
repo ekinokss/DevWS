@@ -20,6 +20,7 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <Grid Grid.Row="0" Margin="0,0,0,12">
@@ -230,7 +231,17 @@
                                  SelectedItem="{Binding SelectedTerminal, Mode=TwoWay}">
                             <ListBox.ItemTemplate>
                                 <DataTemplate DataType="{x:Type local:CaptureTerminalRow}">
-                                    <Border Style="{StaticResource CardBorder}">
+                                    <Border>
+                                        <Border.Style>
+                                            <Style TargetType="Border" BasedOn="{StaticResource CardBorder}">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding HasPathProblem}" Value="True">
+                                                        <Setter Property="BorderBrush" Value="{StaticResource DangerBrush}" />
+                                                        <Setter Property="Background" Value="#331E1E" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
                                         <Grid>
                                             <Grid.RowDefinitions>
                                                 <RowDefinition Height="Auto" />
@@ -288,6 +299,9 @@
                                                     <TextBlock Text="{Binding PlacementText}" Style="{StaticResource MutedText}"
                                                                TextTrimming="CharacterEllipsis" />
                                                 </StackPanel>
+                                                <TextBlock Text="{Binding PathProblemLabel}" FontSize="11" FontWeight="SemiBold"
+                                                           Foreground="{StaticResource DangerBrush}" Margin="0,3,0,0"
+                                                           Visibility="{Binding HasPathProblem, Converter={StaticResource BoolToVisibility}}" />
                                             </StackPanel>
 
                                             <StackPanel Grid.Row="0" Grid.Column="3" Orientation="Horizontal"
@@ -439,7 +453,28 @@
             </Border>
         </Grid>
 
-        <Border Grid.Row="3" Margin="0,12,0,0" Padding="12" Background="{StaticResource PanelBrush}"
+        <Border Grid.Row="3" Margin="0,12,0,0" Padding="10,8" Background="#3A1C1C"
+                BorderBrush="#A34C4C" BorderThickness="1" CornerRadius="6" Cursor="Hand"
+                MouseLeftButtonUp="ValidationWarning_Click"
+                Visibility="{Binding HasValidationWarnings, Converter={StaticResource BoolToVisibility}}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock Text="Cannot save yet" Foreground="{StaticResource DangerBrush}" FontWeight="SemiBold" />
+                    <TextBlock Text="{Binding ValidationWarningText}" Foreground="#FFD7D7"
+                               TextWrapping="Wrap" Margin="0,2,0,0" />
+                    <TextBlock Text="Click this warning to review the first affected terminal."
+                               Foreground="#E8B8B8" FontSize="10" Margin="0,2,0,0" />
+                </StackPanel>
+                <Button Grid.Column="1" Content="Review first terminal" Margin="10,0,0,0"
+                        VerticalAlignment="Center" Click="ReviewFirstTerminal_Click" />
+            </Grid>
+        </Border>
+
+        <Border Grid.Row="4" Margin="0,12,0,0" Padding="12" Background="{StaticResource PanelBrush}"
                 BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="6">
             <Grid>
                 <Grid.RowDefinitions>
@@ -478,9 +513,15 @@
                           IsChecked="{Binding MakeDefault}" VerticalAlignment="Center" Margin="18,0,0,0"
                           Visibility="{Binding CanConfigure, Converter={StaticResource BoolToVisibility}}" />
 
-                <TextBlock Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="4" Text="{Binding StatusText}"
-                           Foreground="{StaticResource MutedTextBrush}" FontSize="11"
-                           TextWrapping="Wrap" Margin="0,10,12,0" VerticalAlignment="Bottom" />
+                <StackPanel Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="4" Margin="0,10,12,0" VerticalAlignment="Bottom">
+                    <TextBlock Text="{Binding SaveDisabledExplanation}"
+                               Foreground="{StaticResource DangerBrush}" FontSize="11" FontWeight="SemiBold"
+                               TextWrapping="Wrap"
+                               Visibility="{Binding HasSaveDisabledExplanation, Converter={StaticResource BoolToVisibility}}" />
+                    <TextBlock Text="{Binding StatusText}"
+                               Foreground="{StaticResource MutedTextBrush}" FontSize="11"
+                               TextWrapping="Wrap" Margin="0,3,0,0" />
+                </StackPanel>
                 <StackPanel Grid.Row="1" Grid.Column="4" Orientation="Horizontal" HorizontalAlignment="Right"
                             Margin="0,10,0,0">
                     <Button Content="Cancel" Click="CancelButton_Click" />
