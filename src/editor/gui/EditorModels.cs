@@ -581,6 +581,66 @@ public sealed class RelativeConversionResult
     }
 }
 
+public sealed record ShortcutBindingInfo(string Hotkey, string SetId);
+
+public sealed class WorkspaceAdminResult
+{
+    public bool Saved { get; init; }
+    public bool Changed { get; init; }
+    public string Action { get; init; } = "";
+    public string SetId { get; init; } = "";
+    public string NewSha256 { get; init; } = "";
+    public string Message { get; init; } = "";
+    public bool BindingsChanged { get; init; }
+    public bool HotkeysReloaded { get; init; }
+    public string BindingsWarning { get; init; } = "";
+
+    public static WorkspaceAdminResult Parse(JsonElement element)
+    {
+        return new WorkspaceAdminResult
+        {
+            Saved = JsonText.Bool(element, "saved"),
+            Changed = JsonText.Bool(element, "changed"),
+            Action = JsonText.String(element, "action"),
+            SetId = JsonText.String(element, "setId"),
+            NewSha256 = JsonText.String(element, "newSha256"),
+            Message = JsonText.String(element, "message"),
+            BindingsChanged = JsonText.Bool(element, "bindingsChanged"),
+            HotkeysReloaded = JsonText.Bool(element, "hotkeysReloaded"),
+            BindingsWarning = JsonText.String(element, "bindingsWarning")
+        };
+    }
+}
+
+public sealed class ShortcutSaveResult
+{
+    public bool Saved { get; init; }
+    public bool Changed { get; init; }
+    public string NewSha256 { get; init; } = "";
+    public string DefaultHotkey { get; init; } = "";
+    public bool BindingsChanged { get; init; }
+    public string BindingsPath { get; init; } = "";
+    public bool HotkeysReloaded { get; init; }
+    public string Warning { get; init; } = "";
+    public string Message { get; init; } = "";
+
+    public static ShortcutSaveResult Parse(JsonElement element)
+    {
+        return new ShortcutSaveResult
+        {
+            Saved = JsonText.Bool(element, "saved"),
+            Changed = JsonText.Bool(element, "changed"),
+            NewSha256 = JsonText.String(element, "newSha256"),
+            DefaultHotkey = JsonText.String(element, "defaultHotkey"),
+            BindingsChanged = JsonText.Bool(element, "bindingsChanged"),
+            BindingsPath = JsonText.String(element, "bindingsPath"),
+            HotkeysReloaded = JsonText.Bool(element, "hotkeysReloaded"),
+            Warning = JsonText.String(element, "warning"),
+            Message = JsonText.String(element, "message")
+        };
+    }
+}
+
 public sealed class EditorException : Exception
 {
     public EditorException(

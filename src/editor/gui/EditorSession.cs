@@ -252,6 +252,68 @@ public sealed class EditorSession : IDisposable
         return result;
     }
 
+    public async Task<WorkspaceAdminResult> ManageSetAsync(
+        string action,
+        string? setId,
+        string? newId,
+        string baseSha256,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed)
+        {
+            throw new ObjectDisposedException(nameof(EditorSession));
+        }
+
+        var parameters = new Dictionary<string, object?>
+        {
+            ["action"] = action,
+            ["expectedSha256"] = baseSha256
+        };
+
+        if (!string.IsNullOrWhiteSpace(setId))
+        {
+            parameters["setId"] = setId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(newId))
+        {
+            parameters["newId"] = newId;
+        }
+
+        var response = await _client
+            .SendMutationAsync("set-admin", parameters, cancellationToken)
+            .ConfigureAwait(false);
+
+        return WorkspaceAdminResult.Parse(response.Result);
+    }
+
+    public async Task<ShortcutSaveResult> SaveShortcutsAsync(
+        IReadOnlyList<ShortcutBindingInfo> bindings,
+        string defaultHotkey,
+        string baseSha256,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed)
+        {
+            throw new ObjectDisposedException(nameof(EditorSession));
+        }
+
+        var parameters = new Dictionary<string, object?>
+        {
+            ["bindings"] = bindings
+                .Select(binding => new { hotkey = binding.Hotkey, setId = binding.SetId })
+                .ToArray(),
+            ["defaultHotkey"] = defaultHotkey,
+            ["expectedSha256"] = baseSha256
+        };
+
+        var response = await _client
+            .SendMutationAsync("shortcuts", parameters, cancellationToken)
+            .ConfigureAwait(false);
+
+        return ShortcutSaveResult.Parse(response.Result);
+    }
+
     public async Task<RelativeConversionResult> ConvertAsync(
         RectInfo rect,
         RelativeAnchorInfo anchor,

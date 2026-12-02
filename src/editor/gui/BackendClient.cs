@@ -202,6 +202,22 @@ public sealed class BackendClient : IDisposable
             cancellationToken);
     }
 
+    public Task<BackendResponse> SendMutationAsync(
+        string op,
+        object parameters,
+        CancellationToken cancellationToken = default)
+    {
+        // Immediate canonical-config mutations are never retried automatically:
+        // a timeout may mean the file was already replaced.
+        return SendCoreAsync(
+            op,
+            parameters,
+            _options.SaveRequestTimeout,
+            retryTransportFailure: false,
+            outcomeSensitive: true,
+            cancellationToken);
+    }
+
     private async Task<BackendResponse> SendCoreAsync(
         string op,
         object? parameters,

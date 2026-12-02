@@ -10059,7 +10059,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
     return $null
 }
 
-    Test-Case "editor backend loads only the approved six libraries and no privileged symbols" {
+    Test-Case "editor backend loads only the approved libraries and no privileged symbols" {
         $editorRoot = Join-Path $RepoRoot 'src\editor'
         $backend = Get-Content -LiteralPath (Join-Path $editorRoot 'ws-editor-backend.ps1') -Raw
         $projection = Get-Content -LiteralPath (Join-Path $editorRoot 'editor-projection.ps1') -Raw
@@ -10069,11 +10069,13 @@ function Find-DevWSReversiblyEncodedPrintableContent {
             'devws-native.ps1',
             'devws-monitor.ps1',
             'devws-relative-layout.ps1',
-            'devws-layout-profile.ps1'
+            'devws-layout-profile.ps1',
+            'devws-mutation.ps1',
+            'devws-bindings.ps1'
         )
         $libraryBlock = [regex]::Match($backend, '(?s)foreach \(\$library in @\((.*?)\)\) \{').Groups[1].Value
         $loadedLibraries = @([regex]::Matches($libraryBlock, "'([^']+\.ps1)'") | ForEach-Object { $_.Groups[1].Value })
-        Assert-Equal ($allowlist -join ',') ($loadedLibraries -join ',') "the editor backend dot-sources exactly the approved six libraries"
+        Assert-Equal ($allowlist -join ',') ($loadedLibraries -join ',') "the editor backend dot-sources exactly the approved eight libraries"
 
         foreach ($forbidden in @(
             'NamedPipeClientStream',

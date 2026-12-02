@@ -397,7 +397,7 @@ function Invoke-IsolatedBundledDefaultTest {
 
         Assert-True $hello.ok 'hello succeeds'
         Assert-Equal 'devws-editor/1' $hello.protocol 'hello protocol'
-        Assert-Equal 9 @($hello.result.supportedOps).Count 'hello advertises nine operations'
+        Assert-Equal 11 @($hello.result.supportedOps).Count 'hello advertises eleven operations'
         Assert-True ($hello.result.supportedOps -contains 'save') 'hello advertises save'
         Assert-Equal $true $hello.result.capabilities.saveSupported 'hello reports save supported'
         Assert-Equal $false $hello.result.capabilities.readOnly 'hello reports writable capabilities'
@@ -564,7 +564,7 @@ try {
     $hello = Invoke-One -ConfigPath $configPath -Id 'hello' -Op 'hello'
     Assert-True $hello.ok 'hello succeeds'
     Assert-Equal 'devws-editor/1' $hello.protocol 'hello protocol'
-    Assert-Equal 9 @($hello.result.supportedOps).Count 'hello advertises exactly nine operations'
+    Assert-Equal 11 @($hello.result.supportedOps).Count 'hello advertises exactly eleven operations'
     Assert-True ($hello.result.supportedOps -contains 'read-config') 'hello advertises read-config'
     Assert-True ($hello.result.supportedOps -contains 'save') 'hello advertises save'
     Assert-Equal $true $hello.result.capabilities.saveSupported 'hello says save is supported'
@@ -1808,10 +1808,10 @@ Save-DevWSConfig -Config `$cfg -Location `$loc -ExpectedSha256 '$mutexAfter'
 
     $backendText = Get-Content -LiteralPath $backend -Raw
     $projectionText = Get-Content -LiteralPath (Join-Path $RepoRoot 'src\editor\editor-projection.ps1') -Raw
-    $allowlist = @('devws-paths.ps1', 'devws-config.ps1', 'devws-native.ps1', 'devws-monitor.ps1', 'devws-relative-layout.ps1', 'devws-layout-profile.ps1')
+    $allowlist = @('devws-paths.ps1', 'devws-config.ps1', 'devws-native.ps1', 'devws-monitor.ps1', 'devws-relative-layout.ps1', 'devws-layout-profile.ps1', 'devws-mutation.ps1', 'devws-bindings.ps1')
     $libraryBlock = [regex]::Match($backendText, '(?s)foreach \(\$library in @\((.*?)\)\) \{').Groups[1].Value
     $loadedLibraries = @([regex]::Matches($libraryBlock, "'([^']+\.ps1)'") | ForEach-Object { $_.Groups[1].Value })
-    Assert-Equal $allowlist.Count $loadedLibraries.Count 'backend dot-sources exactly six approved libraries'
+    Assert-Equal $allowlist.Count $loadedLibraries.Count 'backend dot-sources exactly eight approved libraries'
     Assert-Equal ($allowlist -join ',') ($loadedLibraries -join ',') 'backend library allowlist is exact and ordered'
     Assert-Equal 1 ([regex]::Matches($backendText, '\. \$libraryPath')).Count 'backend has exactly one library dot-source site'
     Assert-Equal 1 ([regex]::Matches($backendText, '\. \(Join-Path \$editorRoot ''editor-projection\.ps1''\)')).Count 'backend loads exactly one internal helper'

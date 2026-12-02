@@ -107,6 +107,40 @@ public sealed class DraftDocument
 
     public JsonObject CreateDraftSnapshot() => (JsonObject)_root.DeepClone();
 
+    public IReadOnlyList<ShortcutBindingInfo> GetShortcutBindings()
+    {
+        var bindings = new List<ShortcutBindingInfo>();
+
+        if (_root["bindings"] is not JsonArray array)
+        {
+            return bindings;
+        }
+
+        foreach (var entry in array)
+        {
+            if (entry is not JsonObject binding)
+            {
+                continue;
+            }
+
+            var hotkey = binding["hotkey"]?.GetValue<string>();
+            var setId = binding["setId"]?.GetValue<string>();
+
+            if (!string.IsNullOrWhiteSpace(hotkey) && !string.IsNullOrWhiteSpace(setId))
+            {
+                bindings.Add(new ShortcutBindingInfo(hotkey!, setId!));
+            }
+        }
+
+        return bindings;
+    }
+
+    public string GetDefaultHotkey()
+    {
+        var hotkey = _root["defaultHotkey"]?.GetValue<string>();
+        return string.IsNullOrWhiteSpace(hotkey) ? "alt+shift+t" : hotkey!;
+    }
+
     public RectInfo GetAbsoluteLayout(string itemId)
     {
         var item = FindItem(_root, _setId, itemId);

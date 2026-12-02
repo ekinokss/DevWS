@@ -1,0 +1,167 @@
+<Window x:Class="DevWS.Editor.ShortcutManagerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="DevWS - Shortcuts"
+        Width="760" Height="720"
+        MinWidth="640" MinHeight="560"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource WindowBrush}"
+        Foreground="{DynamicResource TextBrush}"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+    <Window.Resources>
+        <ResourceDictionary Source="EditorTheme.xaml" />
+    </Window.Resources>
+
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <StackPanel>
+            <TextBlock Text="Keyboard shortcuts" FontSize="20" FontWeight="SemiBold" />
+            <TextBlock Text="Press a key combination in a shortcut field. One or more of Ctrl, Alt, Shift or Win is required."
+                       Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,5,0,0" />
+        </StackPanel>
+
+        <ScrollViewer Grid.Row="1" Margin="0,14,0,10"
+                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel>
+                <Border Style="{StaticResource CardBorder}" Padding="12" Margin="0,0,0,12">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <TextBlock Text="Default workspace" FontSize="14" FontWeight="SemiBold" />
+                                <TextBlock x:Name="DefaultSetText" Style="{StaticResource MutedText}"
+                                           TextWrapping="Wrap" Margin="0,2,0,0" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                                <TextBox x:Name="DefaultHotkeyBox" Width="180" IsReadOnly="True"
+                                         PreviewKeyDown="DefaultHotkeyBox_PreviewKeyDown"
+                                         GotKeyboardFocus="HotkeyBox_GotKeyboardFocus"
+                                         AutomationProperties.Name="Default workspace shortcut"
+                                         ToolTip="Press the shortcut that launches the default workspace." />
+                                <Button Content="Reset" Style="{StaticResource CompactButton}"
+                                        Click="ResetDefaultHotkey_Click"
+                                        ToolTip="Reset to the built-in Alt+Shift+T shortcut." />
+                            </StackPanel>
+                        </Grid>
+                        <TextBlock Text="The built-in Alt+Shift+T shortcut is shown by default. Changing it disables the built-in shortcut on the next hotkey reload."
+                                   Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,7,0,0" />
+                    </StackPanel>
+                </Border>
+
+                <Grid Margin="0,0,0,7">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                        <TextBlock Text="Workspace shortcuts" Style="{StaticResource SectionTitle}" />
+                        <TextBlock Text="Each workspace can have its own launch shortcut."
+                                   Style="{StaticResource MutedText}" Margin="0,2,0,0" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="1" Text="{Binding BindingCountText}"
+                               Style="{StaticResource MutedText}" VerticalAlignment="Bottom" />
+                </Grid>
+
+                <ItemsControl x:Name="BindingsList" ItemsSource="{Binding Bindings}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Style="{StaticResource CardBorder}" Padding="10" Margin="0,0,0,6">
+                                <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="190" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox ItemsSource="{Binding DataContext.WorkspaceOptions, RelativeSource={RelativeSource AncestorType=Window}}"
+                                              SelectedValue="{Binding SetId, Mode=TwoWay}"
+                                              SelectedValuePath="Id"
+                                              DisplayMemberPath="Label"
+                                              AutomationProperties.Name="Shortcut workspace" />
+                                    <TextBox Grid.Column="1" Margin="8,0,0,0" IsReadOnly="True"
+                                             Text="{Binding Hotkey, Mode=OneWay}"
+                                             PreviewKeyDown="BindingHotkeyBox_PreviewKeyDown"
+                                             GotKeyboardFocus="HotkeyBox_GotKeyboardFocus"
+                                             AutomationProperties.Name="Workspace shortcut"
+                                             ToolTip="Press the shortcut that launches this workspace." />
+                                    <Button Grid.Column="2" Content="Remove" Style="{StaticResource CompactButton}"
+                                            Margin="8,0,0,0" Click="RemoveBinding_Click"
+                                            AutomationProperties.Name="Remove workspace shortcut" />
+                                    <TextBlock Grid.Row="1" Grid.ColumnSpan="3" Text="{Binding ValidationText}"
+                                               Foreground="{StaticResource DangerBrush}" FontSize="11"
+                                               TextWrapping="Wrap" Margin="0,5,0,0"
+                                               Visibility="{Binding HasValidationText, Converter={StaticResource BoolToVisibility}}" />
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <Border Style="{StaticResource CardBorder}" Padding="10" Margin="0,2,0,0">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="190" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ComboBox x:Name="NewWorkspaceCombo" ItemsSource="{Binding WorkspaceOptions}"
+                                  SelectedValuePath="Id" DisplayMemberPath="Label"
+                                  AutomationProperties.Name="New shortcut workspace" />
+                        <TextBox x:Name="NewHotkeyBox" Grid.Column="1" Margin="8,0,0,0" IsReadOnly="True"
+                                 PreviewKeyDown="NewHotkeyBox_PreviewKeyDown"
+                                 GotKeyboardFocus="HotkeyBox_GotKeyboardFocus"
+                                 AutomationProperties.Name="New workspace shortcut"
+                                 ToolTip="Press the shortcut for the new assignment." />
+                        <Button Grid.Column="2" Content="Add" Style="{StaticResource CompactButton}"
+                                Margin="8,0,0,0" Click="AddBinding_Click"
+                                AutomationProperties.Name="Add workspace shortcut" />
+                        <TextBlock Grid.Row="1" Grid.ColumnSpan="3" Text="{Binding NewBindingHint}"
+                                   Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,5,0,0" />
+                    </Grid>
+                </Border>
+
+                <Border x:Name="ValidationBanner" Background="#3A1C1C" BorderBrush="#A34C4C"
+                        BorderThickness="1" CornerRadius="5" Padding="10" Margin="0,12,0,0"
+                        Visibility="Collapsed">
+                    <StackPanel>
+                        <TextBlock Text="Fix these shortcuts before saving" Foreground="{StaticResource DangerBrush}"
+                                   FontWeight="SemiBold" />
+                        <TextBlock x:Name="ValidationText" Foreground="#FFD7D7"
+                                   TextWrapping="Wrap" Margin="0,3,0,0" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="StatusText" Style="{StaticResource MutedText}" TextWrapping="Wrap"
+                       VerticalAlignment="Center" Margin="0,0,12,0" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button Content="Cancel" Click="CancelButton_Click" />
+                <Button Content="Save shortcuts" x:Name="SaveButton" Style="{StaticResource PrimaryButton}"
+                        Click="SaveButton_Click" AutomationProperties.Name="Save shortcuts" />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

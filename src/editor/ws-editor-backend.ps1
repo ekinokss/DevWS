@@ -1,10 +1,9 @@
 # DevWS v0.4 P7 editor backend.
 #
 # Normal-integrity, stdin/stdout JSON Lines protocol host. This file deliberately
-# loads only the six approved DevWS libraries plus the local projection helper.
-# It performs no configuration writes, no worker/broker/coordinator contact, and
-# no live-window operations. P7 adds guarded `save`; P6 added authoritative `preview`.
-# relative-geometry `convert`.
+# loads only the approved DevWS libraries plus the local projection helper. It
+# writes configuration only through explicit save/set-admin/shortcuts operations
+# and never touches worker/broker/coordinator state or live windows.
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -15,7 +14,7 @@ $script:MaxRequestBytes = 4194304
 $script:MaxResponseBytes = 16777216
 $script:MaxJsonDepth = 32
 $script:MaxConfigBytes = 4194304
-$script:SupportedOps = @('hello', 'inspect', 'read-config', 'project', 'validate', 'preview', 'convert', 'save', 'shutdown')
+$script:SupportedOps = @('hello', 'inspect', 'read-config', 'project', 'validate', 'preview', 'convert', 'save', 'set-admin', 'shortcuts', 'shutdown')
 $script:UnsupportedOps = @()
 
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false, $true)
@@ -31,7 +30,9 @@ foreach ($library in @(
     'devws-native.ps1',
     'devws-monitor.ps1',
     'devws-relative-layout.ps1',
-    'devws-layout-profile.ps1'
+    'devws-layout-profile.ps1',
+    'devws-mutation.ps1',
+    'devws-bindings.ps1'
 )) {
     $libraryPath = Join-Path $libRoot $library
 
@@ -406,6 +407,43 @@ function Test-EditorParams {
         return $null
     }
 
+    if ($Op -eq 'set-admin') {
+        $unknown = @($names | Where-Object { $_ -notin @('action', 'setId', 'newId', 'expectedSha256') })
+        if ($unknown.Count -gt 0) {
+            return New-EditorError -Code 'request-invalid' -Message "Unknown set-admin parameter(s): $($unknown -join ', ')."
+        }
+        if ($names -notcontains 'action' -or $Params.action -isnot [string] -or $Params.action -notin @('create', 'duplicate', 'rename', 'delete', 'set-default')) {
+            return New-EditorError -Code 'request-invalid' -Message "set-admin 'action' must be create, duplicate, rename, delete or set-default."
+        }
+        if ($names -notcontains 'expectedSha256' -or $Params.expectedSha256 -isnot [string] -or $Params.expectedSha256 -notmatch '^[0-9a-f]{64}$') {
+            return New-EditorError -Code 'request-invalid' -Message "set-admin 'expectedSha256' must be 64 lowercase hexadecimal characters."
+        }
+        if ($Params.action -ne 'create' -and ($names -notcontains 'setId' -or $Params.setId -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.setId))) {
+            return New-EditorError -Code 'request-invalid' -Message "set-admin '$($Params.action)' requires a non-empty 'setId'."
+        }
+        if ($Params.action -in @('create', 'duplicate', 'rename') -and ($names -notcontains 'newId' -or $Params.newId -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.newId))) {
+            return New-EditorError -Code 'request-invalid' -Message "set-admin '$($Params.action)' requires a non-empty 'newId'."
+        }
+        return $null
+    }
+
+    if ($Op -eq 'shortcuts') {
+        $unknown = @($names | Where-Object { $_ -notin @('bindings', 'defaultHotkey', 'expectedSha256') })
+        if ($unknown.Count -gt 0) {
+            return New-EditorError -Code 'request-invalid' -Message "Unknown shortcuts parameter(s): $($unknown -join ', ')."
+        }
+        if ($names -notcontains 'expectedSha256' -or $Params.expectedSha256 -isnot [string] -or $Params.expectedSha256 -notmatch '^[0-9a-f]{64}$') {
+            return New-EditorError -Code 'request-invalid' -Message "shortcuts 'expectedSha256' must be 64 lowercase hexadecimal characters."
+        }
+        if ($names -notcontains 'bindings' -or $Params.bindings -isnot [System.Array]) {
+            return New-EditorError -Code 'request-invalid' -Message "shortcuts requires a 'bindings' array."
+        }
+        if ($names -notcontains 'defaultHotkey' -or $Params.defaultHotkey -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.defaultHotkey)) {
+            return New-EditorError -Code 'request-invalid' -Message "shortcuts requires a non-empty 'defaultHotkey' string."
+        }
+        return $null
+    }
+
     return $null
 }
 
@@ -520,6 +558,178 @@ function ConvertTo-EditorRectArgument {
             h = [int]$Value.h
         }
         Message = $null
+    }
+}
+
+function Write-EditorBindingsState {
+    param(
+        [Parameter(Mandatory)]
+        $Config,
+        [Parameter(Mandatory)]
+        $Location
+    )
+
+    $result = [ordered]@{
+        Written  = $false
+        Current  = $false
+        Path     = $null
+        Reloaded = $false
+        Warning  = $null
+    }
+
+    if (-not [bool]$Location.IsWritable) {
+        $result.Warning = "The configuration is read-only; hotkeys were not written."
+        return [pscustomobject]$result
+    }
+
+    if ([string]$Location.Source -ne 'user') {
+        $result.Warning = "Temporary configuration: production hotkeys were not changed."
+        return [pscustomobject]$result
+    }
+
+    try {
+        $appScriptPath = Join-Path (Split-Path $editorRoot -Parent) 'ws.ps1'
+        $defaultHotkey = "alt+shift+t"
+        $property = $Config.PSObject.Properties["defaultHotkey"]
+
+        if ($null -ne $property -and $property.Value -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$property.Value)) {
+            $defaultHotkey = [string]$property.Value
+        }
+
+        $content = New-DevWSBindingsAhkContent `
+            -Bindings @(Get-DevWSBindings -Config $Config) `
+            -AppScriptPath $appScriptPath `
+            -DefaultHotkey $defaultHotkey
+
+        $path = Get-DevWSBindingsAhkPath
+        $result.Path = $path
+
+        $current = $null
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $current = Get-Content -LiteralPath $path -Raw
+        }
+
+        if ($current -ceq $content) {
+            $result.Current = $true
+        }
+        else {
+            $directory = [System.IO.Path]::GetDirectoryName($path)
+            if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+                New-Item -ItemType Directory -Path $directory -Force | Out-Null
+            }
+
+            $tempPath = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+
+            try {
+                [System.IO.File]::WriteAllText($tempPath, $content, [System.Text.UTF8Encoding]::new($false))
+                [System.IO.File]::Move($tempPath, $path, $true)
+            }
+            finally {
+                if (Test-Path -LiteralPath $tempPath) {
+                    Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+                }
+            }
+
+            $result.Written = $true
+        }
+
+        if ($result.Written) {
+            $reload = Restart-EditorTerminalShortcut
+            $result.Reloaded = [bool]$reload.Reloaded
+
+            if (-not [string]::IsNullOrWhiteSpace([string]$reload.Warning)) {
+                $result.Warning = [string]$reload.Warning
+            }
+        }
+    }
+    catch {
+        $result.Warning = "Configuration was saved, but generated hotkeys could not be updated: $($_.Exception.Message)"
+    }
+
+    return [pscustomobject]$result
+}
+
+function Restart-EditorTerminalShortcut {
+    $result = [ordered]@{
+        Reloaded = $false
+        Warning  = $null
+    }
+
+    try {
+        $candidates = @(Get-CimInstance Win32_Process -Filter "Name='AutoHotkey64.exe' OR Name='AutoHotkey32.exe'" -ErrorAction Stop |
+            Where-Object { $_.CommandLine -match 'TerminalShortcut\.ahk' })
+
+        if ($candidates.Count -eq 0) {
+            $result.Warning = "Hotkeys were saved; no running TerminalShortcut.ahk process was found to reload."
+            return [pscustomobject]$result
+        }
+
+        if ($candidates.Count -gt 1) {
+            $result.Warning = "Hotkeys were saved; multiple TerminalShortcut.ahk processes are running, so no automatic reload was attempted."
+            return [pscustomobject]$result
+        }
+
+        $process = $candidates[0]
+        $scriptPath = $null
+
+        if ([string]$process.CommandLine -match '"([^"]+\.ahk)"') {
+            $scriptPath = $Matches[1]
+        }
+        else {
+            $tokens = @(([string]$process.CommandLine -split '\s+') | Where-Object { $_ -match '\.ahk$' })
+            if ($tokens.Count -gt 0) {
+                $scriptPath = $tokens[0].Trim('"')
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($scriptPath) -or -not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+            $result.Warning = "Hotkeys were saved, but the running TerminalShortcut.ahk script path could not be determined."
+            return [pscustomobject]$result
+        }
+
+        $exePath = [string]$process.ExecutablePath
+        if ([string]::IsNullOrWhiteSpace($exePath) -or -not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            $result.Warning = "Hotkeys were saved, but the AutoHotkey executable path could not be determined."
+            return [pscustomobject]$result
+        }
+
+        # #SingleInstance Force in the script replaces the existing instance.
+        $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+        $startInfo.FileName = $exePath
+        $startInfo.Arguments = "`"$scriptPath`""
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        [void][System.Diagnostics.Process]::Start($startInfo)
+        Start-Sleep -Milliseconds 600
+        $result.Reloaded = $true
+    }
+    catch {
+        $result.Warning = "Hotkeys were saved, but TerminalShortcut.ahk could not be reloaded: $($_.Exception.Message)"
+    }
+
+    return [pscustomobject]$result
+}
+
+function Set-EditorDefaultHotkey {
+    param(
+        [Parameter(Mandatory)]
+        $Config,
+        [Parameter(Mandatory)]
+        [string]$CanonicalHotkey
+    )
+
+    if ($CanonicalHotkey -ceq 'alt+shift+t') {
+        if ($null -ne $Config.PSObject.Properties['defaultHotkey']) {
+            $Config.PSObject.Properties.Remove('defaultHotkey')
+        }
+        return
+    }
+
+    if ($null -ne $Config.PSObject.Properties['defaultHotkey']) {
+        $Config.defaultHotkey = $CanonicalHotkey
+    }
+    else {
+        $Config | Add-Member -NotePropertyName 'defaultHotkey' -NotePropertyValue $CanonicalHotkey
     }
 }
 
@@ -961,6 +1171,351 @@ function Invoke-EditorOperation {
                 Ok          = $true
                 Result      = $confirmation.Result
                 Warnings    = @($preview.Warnings)
+                ErrorObject = $null
+            }
+        }
+
+        'set-admin' {
+            $snapshot = Read-EditorConfigSnapshot -StartPath $editorRoot -MaxBytes $script:MaxConfigBytes
+
+            if (-not $snapshot.Ok) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code $snapshot.Code -Message $snapshot.Message
+                }
+            }
+
+            if (-not $snapshot.Valid) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code 'config-invalid' -Message $snapshot.ValidationError
+                }
+            }
+
+            if (-not [bool]$snapshot.Location.IsWritable) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code 'config-not-writable' -Message "The effective configuration '$($snapshot.Location.Path)' is not writable."
+                }
+            }
+
+            if ([string]$Params.expectedSha256 -cne [string]$snapshot.Sha256) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code 'external-change' -Message 'The canonical configuration changed before the workspace action could be applied.' -Details ([ordered]@{
+                        expectedSha256 = [string]$Params.expectedSha256
+                        actualSha256   = [string]$snapshot.Sha256
+                    })
+                }
+            }
+
+            $action = [string]$Params.action
+            $reference = if ($null -ne $Params.PSObject.Properties['setId']) { [string]$Params.setId } else { $null }
+            $newId = if ($null -ne $Params.PSObject.Properties['newId']) { [string]$Params.newId } else { $null }
+            $selectSetId = $null
+            $message = ""
+            $changed = $true
+
+            try {
+                switch ($action) {
+                    'create' {
+                        $set = Add-DevWSSet -Config $snapshot.Config -Id $newId
+                        $selectSetId = [string]$set.id
+                        $message = "Created empty workspace '$selectSetId'."
+                    }
+                    'duplicate' {
+                        $clone = Clone-DevWSSet -Config $snapshot.Config -SourceId $reference -NewId $newId
+                        $selectSetId = [string]$clone.Clone.id
+                        $message = "Duplicated workspace '$reference' as '$selectSetId'."
+                    }
+                    'rename' {
+                        $rename = Rename-DevWSSet -Config $snapshot.Config -OldReference $reference -NewId $newId
+                        $selectSetId = [string]$rename.NewId
+                        $changed = [bool]$rename.Changed
+
+                        if ($changed) {
+                            $message = "Renamed workspace '$($rename.OldId)' to '$($rename.NewId)'."
+                        }
+                        else {
+                            $message = "Workspace '$($rename.NewId)' already has that name."
+                        }
+                    }
+                    'delete' {
+                        $removed = Remove-DevWSSet -Config $snapshot.Config -Reference $reference
+                        $selectSetId = [string]$snapshot.Config.defaultSet
+                        $message = "Deleted workspace '$($removed.id)'. Running windows were not closed."
+                    }
+                    'set-default' {
+                        $default = Set-DevWSDefaultSet -Config $snapshot.Config -Reference $reference
+                        $selectSetId = [string]$default.Set.id
+                        $changed = [bool]$default.Changed
+                        $message = if ($changed) {
+                            "Default workspace is now '$selectSetId'."
+                        }
+                        else {
+                            "'$selectSetId' is already the default workspace."
+                        }
+                    }
+                }
+
+                $newSha256 = [string]$snapshot.Sha256
+                $bindingsState = $null
+
+                if ($changed) {
+                    Save-DevWSConfig `
+                        -Config $snapshot.Config `
+                        -Location $snapshot.Location `
+                        -ExpectedSha256 ([string]$Params.expectedSha256) `
+                        -WrittenSha256 ([ref]$newSha256)
+
+                    if ($action -eq 'rename') {
+                        $bindingsState = Write-EditorBindingsState -Config $snapshot.Config -Location $snapshot.Location
+                    }
+                }
+            }
+            catch {
+                $code = if ($null -ne $_.Exception.Data -and $_.Exception.Data.Contains('DevWSCode')) {
+                    [string]$_.Exception.Data['DevWSCode']
+                }
+                else {
+                    'set-admin-failed'
+                }
+
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code $code -Message ([string]$_.Exception.Message)
+                }
+            }
+
+            return [pscustomobject]@{
+                Ok          = $true
+                Result      = [pscustomobject][ordered]@{
+                    saved             = $true
+                    changed           = $changed
+                    action            = $action
+                    setId             = $selectSetId
+                    newSha256         = $newSha256
+                    message           = $message
+                    bindingsChanged   = ($null -ne $bindingsState -and [bool]$bindingsState.Written)
+                    hotkeysReloaded   = ($null -ne $bindingsState -and [bool]$bindingsState.Reloaded)
+                    bindingsWarning   = if ($null -ne $bindingsState) { [string]$bindingsState.Warning } else { "" }
+                }
+                Warnings    = @()
+                ErrorObject = $null
+            }
+        }
+
+        'shortcuts' {
+            $snapshot = Read-EditorConfigSnapshot -StartPath $editorRoot -MaxBytes $script:MaxConfigBytes
+
+            if (-not $snapshot.Ok) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code $snapshot.Code -Message $snapshot.Message
+                }
+            }
+
+            if (-not $snapshot.Valid) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code 'config-invalid' -Message $snapshot.ValidationError
+                }
+            }
+
+            if (-not [bool]$snapshot.Location.IsWritable) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code 'config-not-writable' -Message "The effective configuration '$($snapshot.Location.Path)' is not writable."
+                }
+            }
+
+            if ([string]$Params.expectedSha256 -cne [string]$snapshot.Sha256) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code 'external-change' -Message 'The canonical configuration changed before the shortcuts could be applied.' -Details ([ordered]@{
+                        expectedSha256 = [string]$Params.expectedSha256
+                        actualSha256   = [string]$snapshot.Sha256
+                    })
+                }
+            }
+
+            $knownSetIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($set in @(Get-DevWSSets -Config $snapshot.Config)) {
+                if ($null -ne $set -and -not [string]::IsNullOrWhiteSpace([string]$set.id)) {
+                    [void]$knownSetIds.Add([string]$set.id)
+                }
+            }
+
+            $normalized = [System.Collections.Generic.List[object]]::new()
+            $seenHotkeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+
+            foreach ($binding in @($Params.bindings)) {
+                if ($null -eq $binding -or $binding -isnot [System.Management.Automation.PSCustomObject]) {
+                    return [pscustomobject]@{
+                        Ok          = $false
+                        Result      = $null
+                        Warnings    = @()
+                        ErrorObject = New-EditorError -Code 'shortcut-invalid' -Message 'Each shortcut must be an object with hotkey and workspace.'
+                    }
+                }
+
+                $bindingNames = @($binding.PSObject.Properties.Name)
+                if ($bindingNames.Count -ne 2 -or $bindingNames -notcontains 'hotkey' -or $bindingNames -notcontains 'setId') {
+                    return [pscustomobject]@{
+                        Ok          = $false
+                        Result      = $null
+                        Warnings    = @()
+                        ErrorObject = New-EditorError -Code 'shortcut-invalid' -Message 'Each shortcut must contain exactly hotkey and setId.'
+                    }
+                }
+
+                if ($binding.hotkey -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$binding.hotkey)) {
+                    return [pscustomobject]@{
+                        Ok          = $false
+                        Result      = $null
+                        Warnings    = @()
+                        ErrorObject = New-EditorError -Code 'shortcut-invalid' -Message 'A shortcut hotkey must be a non-empty string.'
+                    }
+                }
+
+                if ($binding.setId -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$binding.setId)) {
+                    return [pscustomobject]@{
+                        Ok          = $false
+                        Result      = $null
+                        Warnings    = @()
+                        ErrorObject = New-EditorError -Code 'shortcut-invalid' -Message 'A shortcut must name a workspace.'
+                    }
+                }
+
+                try {
+                    $canonical = ConvertTo-DevWSBindingHotkey -Hotkey ([string]$binding.hotkey)
+                }
+                catch {
+                    return [pscustomobject]@{
+                        Ok          = $false
+                        Result      = $null
+                        Warnings    = @()
+                        ErrorObject = New-EditorError -Code 'shortcut-invalid' -Message $_.Exception.Message
+                    }
+                }
+
+                if (Test-DevWSReservedBindingHotkey -Hotkey $canonical) {
+                    return [pscustomobject]@{
+                        Ok          = $false
+                        Result      = $null
+                        Warnings    = @()
+                        ErrorObject = New-EditorError -Code 'shortcut-reserved' -Message "$canonical is reserved for the default workspace shortcut."
+                    }
+                }
+
+                if (-not $seenHotkeys.Add($canonical)) {
+                    return [pscustomobject]@{
+                        Ok          = $false
+                        Result      = $null
+                        Warnings    = @()
+                        ErrorObject = New-EditorError -Code 'shortcut-duplicate' -Message "Shortcut '$canonical' is assigned more than once."
+                    }
+                }
+
+                if (-not $knownSetIds.Contains([string]$binding.setId)) {
+                    return [pscustomobject]@{
+                        Ok          = $false
+                        Result      = $null
+                        Warnings    = @()
+                        ErrorObject = New-EditorError -Code 'set-not-found' -Message "Workspace '$($binding.setId)' does not exist."
+                    }
+                }
+
+                $normalized.Add([pscustomobject][ordered]@{
+                    hotkey = $canonical
+                    setId  = [string]$binding.setId
+                })
+            }
+
+            try {
+                $defaultCanonical = ConvertTo-DevWSBindingHotkey -Hotkey ([string]$Params.defaultHotkey)
+            }
+            catch {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code 'shortcut-invalid' -Message $_.Exception.Message
+                }
+            }
+
+            if ($seenHotkeys.Contains($defaultCanonical)) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code 'shortcut-duplicate' -Message "Shortcut '$defaultCanonical' is also assigned to a workspace."
+                }
+            }
+
+            $snapshot.Config.bindings = @($normalized.ToArray())
+            Set-EditorDefaultHotkey -Config $snapshot.Config -CanonicalHotkey $defaultCanonical
+
+            try {
+                Assert-DevWSConfig -Config $snapshot.Config -Source "editor shortcuts"
+                $newSha256 = [string]$snapshot.Sha256
+                Save-DevWSConfig `
+                    -Config $snapshot.Config `
+                    -Location $snapshot.Location `
+                    -ExpectedSha256 ([string]$Params.expectedSha256) `
+                    -WrittenSha256 ([ref]$newSha256)
+            }
+            catch {
+                $code = if ($null -ne $_.Exception.Data -and $_.Exception.Data.Contains('DevWSCode')) {
+                    [string]$_.Exception.Data['DevWSCode']
+                }
+                else {
+                    'shortcuts-failed'
+                }
+
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code $code -Message ([string]$_.Exception.Message)
+                }
+            }
+
+            $bindingsState = Write-EditorBindingsState -Config $snapshot.Config -Location $snapshot.Location
+
+            return [pscustomobject]@{
+                Ok          = $true
+                Result      = [pscustomobject][ordered]@{
+                    saved           = $true
+                    changed         = $true
+                    newSha256       = $newSha256
+                    defaultHotkey   = $defaultCanonical
+                    bindings        = @($normalized.ToArray())
+                    bindingsChanged = [bool]$bindingsState.Written
+                    bindingsPath    = [string]$bindingsState.Path
+                    hotkeysReloaded = [bool]$bindingsState.Reloaded
+                    warning         = [string]$bindingsState.Warning
+                    message         = "Shortcuts saved."
+                }
+                Warnings    = @()
                 ErrorObject = $null
             }
         }

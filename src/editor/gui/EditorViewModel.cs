@@ -440,6 +440,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         (_selectedScope?.Kind != GeometryScopeKind.ProfileEntry || !_relativeCommitBlocked);
     public bool CanPreview => HasDraft && !HasDraftConflict && !_isBusy;
     public bool CanCaptureCurrentDesktop => !_isBusy && !IsDraftDirty && !HasDraftConflict && Writable;
+    public bool CanManageWorkspace => HasDraft && !IsDraftDirty && !HasDraftConflict && !_isBusy && _writable && !_saveOutcomeUncertain;
+    public bool CanManageShortcuts => CanManageWorkspace;
     public bool HasPreview => _preview is not null;
     public PreviewResult? Preview => _preview;
     public bool IsPreviewCurrent =>
@@ -821,6 +823,98 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         {
             SetBusy(false);
         }
+    }
+
+    public async Task<WorkspaceAdminResult?> ManageWorkspaceAsync(
+        string action,
+        string? setId,
+        string? newId)
+    {
+        if (!CanManageWorkspace || _draft is null)
+        {
+            SetEditError("Save or discard the current draft before changing workspaces.");
+            return null;
+        }
+
+        WorkspaceAdminResult? result = null;
+        SetBusy(true);
+        ClearError();
+
+        try
+        {
+            result = await _session.ManageSetAsync(
+                action,
+                setId,
+                newId,
+                _draft.BaseSha256,
+                _lifetime.Token);
+            _statusMessage = result.Message;
+            OnPropertyChanged(nameof(StatusMessage));
+        }
+        catch (Exception ex)
+        {
+            SetError(ex);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+
+        if (result is not null)
+        {
+            await LoadAsync(result.SetId);
+            _statusMessage = result.Message;
+            OnPropertyChanged(nameof(StatusMessage));
+        }
+
+        return result;
+    }
+
+    public async Task<ShortcutSaveResult?> SaveShortcutsAsync(
+        IReadOnlyList<ShortcutBindingInfo> bindings,
+        string defaultHotkey)
+    {
+        if (!CanManageShortcuts || _draft is null)
+        {
+            SetEditError("Save or discard the current draft before changing shortcuts.");
+            return null;
+        }
+
+        ShortcutSaveResult? result = null;
+        SetBusy(true);
+        ClearError();
+
+        try
+        {
+            result = await _session.SaveShortcutsAsync(
+                bindings,
+                defaultHotkey,
+                _draft.BaseSha256,
+                _lifetime.Token);
+            _statusMessage = string.IsNullOrWhiteSpace(result.Warning)
+                ? result.Message
+                : $"{result.Message} {result.Warning}";
+            OnPropertyChanged(nameof(StatusMessage));
+        }
+        catch (Exception ex)
+        {
+            SetError(ex);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+
+        if (result is not null)
+        {
+            await LoadAsync(SelectedSet?.Info.Id);
+            _statusMessage = string.IsNullOrWhiteSpace(result.Warning)
+                ? result.Message
+                : $"{result.Message} {result.Warning}";
+            OnPropertyChanged(nameof(StatusMessage));
+        }
+
+        return result;
     }
 
     public async Task SelectSetAsync(SetOption? set)
@@ -1772,6 +1866,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SaveObservedRevisionText));
         OnPropertyChanged(nameof(SaveStatusText));
         OnPropertyChanged(nameof(SaveAvailabilityText));
+        OnPropertyChanged(nameof(CanManageWorkspace));
+        OnPropertyChanged(nameof(CanManageShortcuts));
         OnPropertyChanged(nameof(LastSaveMs));
     }
 
@@ -2427,6 +2523,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(CanDiscardDraft));
         OnPropertyChanged(nameof(CanPreview));
         OnPropertyChanged(nameof(CanSave));
+        OnPropertyChanged(nameof(CanManageWorkspace));
+        OnPropertyChanged(nameof(CanManageShortcuts));
         OnPropertyChanged(nameof(SaveStatusText));
         OnPropertyChanged(nameof(SaveAvailabilityText));
     }
@@ -2452,6 +2550,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(DraftBadgeText));
         OnPropertyChanged(nameof(CanDiscardDraft));
         OnPropertyChanged(nameof(CanCaptureCurrentDesktop));
+        OnPropertyChanged(nameof(CanManageWorkspace));
+        OnPropertyChanged(nameof(CanManageShortcuts));
         OnPropertyChanged(nameof(CanEditGeometry));
         OnPropertyChanged(nameof(CanEditSelectedScope));
         OnPropertyChanged(nameof(CanConvertToRelative));
@@ -2486,6 +2586,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(CanConvertToAbsolute));
             OnPropertyChanged(nameof(CanPreview));
             OnPropertyChanged(nameof(CanCaptureCurrentDesktop));
+            OnPropertyChanged(nameof(CanManageWorkspace));
+            OnPropertyChanged(nameof(CanManageShortcuts));
             OnPropertyChanged(nameof(CanAcknowledgePreview));
             OnPropertyChanged(nameof(CanSave));
             OnPropertyChanged(nameof(SaveStatusText));

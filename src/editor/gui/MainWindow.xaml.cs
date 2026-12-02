@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -205,6 +206,251 @@ public partial class MainWindow : Window
     private async void CaptureDesktopButton_Click(object sender, RoutedEventArgs e)
     {
         await OpenCaptureAsync(GetRecentCapturePreview());
+    }
+
+    private void ShortcutsButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_viewModel.Draft is null || _viewModel.SelectedSet is null)
+        {
+            return;
+        }
+
+        var defaultSetId = _viewModel.Sets
+            .FirstOrDefault(set => set.Info.IsDefault)?.Info.Id ?? _viewModel.SelectedSet.Info.Id;
+        var dialog = new ShortcutManagerWindow(
+            _viewModel.Sets,
+            defaultSetId,
+            _viewModel.Draft.GetDefaultHotkey(),
+            _viewModel.Draft.GetShortcutBindings(),
+            async (bindings, defaultHotkey) =>
+            {
+                var result = await _viewModel.SaveShortcutsAsync(bindings, defaultHotkey);
+
+                if (result is null)
+                {
+                    return new ShortcutApplyOutcome(false, _viewModel.ErrorText);
+                }
+
+                RefreshAfterAdminChange();
+
+                var message = string.IsNullOrWhiteSpace(result.Warning)
+                    ? result.Message
+                    : $"{result.Message} {result.Warning}";
+
+                return new ShortcutApplyOutcome(true, message);
+            })
+        {
+            Owner = this
+        };
+
+        dialog.ShowDialog();
+    }
+
+    private async void NewWorkspaceButton_Click(object sender, RoutedEventArgs e)
+    {
+        var suggested = SuggestWorkspaceId("new-workspace");
+        var id = EditorTextInputDialog.Show(
+            this,
+            "Create empty workspace",
+            "Create a configuration-only workspace with no windows. Nothing is launched or captured.",
+            suggested,
+            "Create",
+            "Workspace name",
+            ValidateWorkspaceId);
+
+        if (id is null)
+        {
+            return;
+        }
+
+        await RunWorkspaceAdminAsync("create", null, id);
+    }
+
+    private async void DuplicateWorkspaceButton_Click(object sender, RoutedEventArgs e)
+    {
+        var current = _viewModel.SelectedSet?.Info.Id;
+
+        if (string.IsNullOrWhiteSpace(current))
+        {
+            return;
+        }
+
+        var suggested = SuggestWorkspaceId($"{current}-copy");
+        var id = EditorTextInputDialog.Show(
+            this,
+            "Duplicate workspace",
+            $"Create a copy of '{current}', including its items, tabs, geometry and layout profiles.",
+            suggested,
+            "Duplicate",
+            "New workspace name",
+            ValidateWorkspaceId);
+
+        if (id is null)
+        {
+            return;
+        }
+
+        await RunWorkspaceAdminAsync("duplicate", current, id);
+    }
+
+    private async void RenameWorkspaceButton_Click(object sender, RoutedEventArgs e)
+    {
+        var current = _viewModel.SelectedSet?.Info.Id;
+
+        if (string.IsNullOrWhiteSpace(current))
+        {
+            return;
+        }
+
+        var id = EditorTextInputDialog.Show(
+            this,
+            "Rename workspace",
+            "Rename the workspace in configuration. Running windows are not closed, moved or relaunched.",
+            current,
+            "Rename",
+            "Workspace name",
+            ValidateWorkspaceId);
+
+        if (id is null)
+        {
+            return;
+        }
+
+        await RunWorkspaceAdminAsync("rename", current, id);
+    }
+
+    private async void DefaultWorkspaceButton_Click(object sender, RoutedEventArgs e)
+    {
+        var current = _viewModel.SelectedSet?.Info.Id;
+
+        if (string.IsNullOrWhiteSpace(current))
+        {
+            return;
+        }
+
+        if (_viewModel.SelectedSet?.Info.IsDefault == true)
+        {
+            EditorDialog.ShowInfo(this, "Default workspace", $"'{current}' is already the default workspace.");
+            return;
+        }
+
+        var confirmed = EditorDialog.ShowConfirm(
+            this,
+            "Make default workspace",
+            $"Make '{current}' the workspace restored by the default shortcut and bare 'ws launch'?",
+            "Make default",
+            "Cancel");
+
+        if (!confirmed)
+        {
+            return;
+        }
+
+        await RunWorkspaceAdminAsync("set-default", current, null);
+    }
+
+    private async void DeleteWorkspaceButton_Click(object sender, RoutedEventArgs e)
+    {
+        var current = _viewModel.SelectedSet?.Info.Id;
+
+        if (string.IsNullOrWhiteSpace(current))
+        {
+            return;
+        }
+
+        if (_viewModel.Sets.Count <= 1)
+        {
+            EditorDialog.ShowInfo(this, "Delete workspace", "At least one workspace must remain configured.");
+            return;
+        }
+
+        if (_viewModel.SelectedSet?.Info.IsDefault == true)
+        {
+            EditorDialog.ShowInfo(
+                this,
+                "Delete workspace",
+                $"'{current}' is the default workspace. Make another workspace the default first.");
+            return;
+        }
+
+        var boundHotkeys = _viewModel.Draft?.GetShortcutBindings()
+            .Where(binding => string.Equals(binding.SetId, current, StringComparison.OrdinalIgnoreCase))
+            .Select(binding => binding.Hotkey)
+            .ToArray() ?? Array.Empty<string>();
+
+        if (boundHotkeys.Length > 0)
+        {
+            EditorDialog.ShowInfo(
+                this,
+                "Delete workspace",
+                $"'{current}' still has shortcut assignments: {string.Join(", ", boundHotkeys)}.\n\nRemove them in Shortcuts first.");
+            return;
+        }
+
+        var confirmed = EditorDialog.ShowConfirm(
+            this,
+            "Delete workspace",
+            $"Delete workspace '{current}' from configuration?\n\nRunning windows are not closed and no files are deleted.",
+            "Delete",
+            "Cancel");
+
+        if (!confirmed)
+        {
+            return;
+        }
+
+        await RunWorkspaceAdminAsync("delete", current, null);
+    }
+
+    private async Task RunWorkspaceAdminAsync(string action, string? setId, string? newId)
+    {
+        var result = await _viewModel.ManageWorkspaceAsync(action, setId, newId);
+
+        if (result is null)
+        {
+            EditorDialog.ShowError(this, "Workspace action failed", _viewModel.ErrorText);
+            return;
+        }
+
+        RefreshAfterAdminChange();
+
+        if (!string.IsNullOrWhiteSpace(result.BindingsWarning))
+        {
+            EditorDialog.ShowInfo(this, "Workspace updated", $"{result.Message}\n\n{result.BindingsWarning}");
+        }
+    }
+
+    private void RefreshAfterAdminChange()
+    {
+        UpdateCanvasFromViewModel(resetView: true);
+        SyncSelectionFromViewModel();
+        SyncScopeSelection();
+        _viewModel.RefreshEditFields();
+        UpdateModeChrome();
+        UpdateStatus();
+    }
+
+    private string SuggestWorkspaceId(string baseId)
+    {
+        var id = baseId;
+        var suffix = 2;
+
+        while (_viewModel.Sets.Any(set => string.Equals(set.Info.Id, id, StringComparison.OrdinalIgnoreCase)))
+        {
+            id = $"{baseId}-{suffix++}";
+        }
+
+        return id;
+    }
+
+    private static string? ValidateWorkspaceId(string value)
+    {
+        if (!Regex.IsMatch(value, "^[A-Za-z0-9._-]+$"))
+        {
+            return "Use only letters, digits, '.', '_' and '-'.";
+        }
+
+        return null;
     }
 
     private async void CaptureLiveArrangement_Click(object sender, RoutedEventArgs e)

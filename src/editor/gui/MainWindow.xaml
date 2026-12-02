@@ -163,6 +163,10 @@
                             <TextBlock Text="Create or update a workspace" FontSize="10" Foreground="#D6F8F4" />
                         </StackPanel>
                     </Button>
+                    <Button Content="Shortcuts" Click="ShortcutsButton_Click"
+                            IsEnabled="{Binding CanManageShortcuts}"
+                            ToolTip="Manage default-workspace and per-workspace launch shortcuts. Save or discard draft changes first."
+                            AutomationProperties.Name="Manage shortcuts" />
                     <Button Content="Save changes" Click="SaveButton_Click"
                             IsEnabled="{Binding CanPreview}"
                             ToolTip="{Binding SaveAvailabilityText}"
@@ -236,6 +240,7 @@
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
                     <Grid Margin="12,12,10,7">
@@ -251,7 +256,34 @@
                         <TextBlock Grid.Column="1" Text="{Binding Items.Count, StringFormat={}{0} items}"
                                    Style="{StaticResource MutedText}" VerticalAlignment="Bottom" />
                     </Grid>
-                    <ScrollViewer Grid.Row="1" Margin="8,0,4,10"
+                    <WrapPanel Grid.Row="1" Margin="10,0,10,8">
+                        <Button Content="New empty" Style="{StaticResource CompactButton}"
+                                Click="NewWorkspaceButton_Click"
+                                IsEnabled="{Binding CanManageWorkspace}"
+                                ToolTip="Create an empty workspace without capturing the desktop."
+                                AutomationProperties.Name="Create empty workspace" />
+                        <Button Content="Duplicate" Style="{StaticResource CompactButton}"
+                                Click="DuplicateWorkspaceButton_Click"
+                                IsEnabled="{Binding CanManageWorkspace}"
+                                ToolTip="Duplicate the selected workspace and its settings."
+                                AutomationProperties.Name="Duplicate workspace" />
+                        <Button Content="Rename" Style="{StaticResource CompactButton}"
+                                Click="RenameWorkspaceButton_Click"
+                                IsEnabled="{Binding CanManageWorkspace}"
+                                ToolTip="Rename the selected workspace. Running windows are not changed."
+                                AutomationProperties.Name="Rename workspace" />
+                        <Button Content="Default" Style="{StaticResource CompactButton}"
+                                Click="DefaultWorkspaceButton_Click"
+                                IsEnabled="{Binding CanManageWorkspace}"
+                                ToolTip="Make the selected workspace the default."
+                                AutomationProperties.Name="Make workspace default" />
+                        <Button Content="Delete" Style="{StaticResource CompactButton}"
+                                Click="DeleteWorkspaceButton_Click"
+                                IsEnabled="{Binding CanManageWorkspace}"
+                                ToolTip="Delete the selected workspace after confirmation. Change the default or remove bindings first when required."
+                                AutomationProperties.Name="Delete workspace" />
+                    </WrapPanel>
+                    <ScrollViewer Grid.Row="2" Margin="8,0,4,10"
                                   VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled">
                         <ListBox x:Name="ItemList"

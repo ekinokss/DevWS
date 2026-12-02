@@ -803,6 +803,68 @@ function Add-DevWSBindingValidationErrors {
     }
 }
 
+function Add-DevWSDefaultHotkeyValidationErrors {
+    param(
+        [Parameter(Mandatory)]
+        $Errors,
+        [Parameter(Mandatory)]
+        $Config,
+        [AllowNull()]
+        $Bindings
+    )
+
+    $property = $Config.PSObject.Properties["defaultHotkey"]
+
+    if ($null -eq $property) {
+        return
+    }
+
+    if ($property.Value -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$property.Value)) {
+        $Errors.Add("'defaultHotkey' must be a non-empty string like 'alt+shift+t'.")
+        return
+    }
+
+    $raw = [string]$property.Value
+    $canonical = $null
+
+    try {
+        $canonical = ConvertTo-DevWSBindingHotkey -Hotkey $raw
+    }
+    catch {
+        $Errors.Add("'defaultHotkey' '$raw' is invalid: $($_.Exception.Message)")
+        return
+    }
+
+    if ($raw -cne $canonical) {
+        $Errors.Add("'defaultHotkey' must be stored in canonical lowercase form: '$canonical' (got '$raw').")
+        return
+    }
+
+    foreach ($binding in @($Bindings)) {
+        if ($null -eq $binding -or $binding -isnot [System.Management.Automation.PSCustomObject]) {
+            continue
+        }
+
+        $hotkey = Get-DevWSProperty -Object $binding -Name "hotkey"
+
+        if ($hotkey -isnot [string]) {
+            continue
+        }
+
+        try {
+            $bindingCanonical = ConvertTo-DevWSBindingHotkey -Hotkey $hotkey
+        }
+        catch {
+            continue
+        }
+
+        if ($bindingCanonical -ceq $canonical) {
+            $Errors.Add("'defaultHotkey' '$canonical' duplicates a set launch binding. One hotkey may only have one action.")
+            return
+        }
+    }
+}
+
 function Add-DevWSRectValidationErrors {
     # Shared absolute-rectangle validation for item.layout and topology-profile
     # layout entries. Identical messages and semantics for both callers.
@@ -1829,6 +1891,7 @@ function Assert-DevWSConfig {
     # Global set launch bindings (global config, not owned by a set; the
     # installer-only relaxed recognizer uses these same rules).
     Add-DevWSBindingValidationErrors -Errors $errors -Bindings $bindings -KnownSetIds $seenSetIds
+    Add-DevWSDefaultHotkeyValidationErrors -Errors $errors -Config $Config -Bindings $bindings
 
     # Phase 8 transitional cross-set rule: when explicit instance modes are
     # present, the same app id (case-insensitive) must not be 'shared' in one
