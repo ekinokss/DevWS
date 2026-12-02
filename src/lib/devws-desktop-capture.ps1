@@ -265,6 +265,26 @@ function Get-DevWSDesktopCaptureManagedTerminals {
     return $map
 }
 
+function ConvertFrom-DevWSDesktopCaptureHwndCandidate {
+    param([AllowEmptyString()][string]$Value)
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return [long]0
+    }
+
+    if ($Value -match '^\s*hwnd:([0-9a-fA-F]+)\s*$') {
+        return [long][Convert]::ToInt64([string]$matches[1], 16)
+    }
+
+    $parsed = [long]0
+
+    if ([long]::TryParse($Value, [ref]$parsed) -and $parsed -gt 0) {
+        return [long]$parsed
+    }
+
+    return [long]0
+}
+
 function Test-DevWSDesktopCaptureManagedTitle {
     param(
         [string]$Title,
@@ -1050,6 +1070,12 @@ function Invoke-DevWSDesktopCaptureSave {
             throw "The selected terminal window '$hwnd' changed process since the desktop was captured. Capture again."
         }
 
+        $selectedHwnd = ConvertFrom-DevWSDesktopCaptureHwndCandidate -Value ([string]$terminalCandidate.hwnd)
+
+        if ($selectedHwnd -le 0) {
+            throw "The selected terminal window '$hwnd' has an unreadable HWND. Capture again."
+        }
+
         $path = [string]$selection.path
         if ([string]::IsNullOrWhiteSpace($path)) {
             throw "Terminal '$($terminalCandidate.title)' has no working directory. Enter a path before saving."
@@ -1094,7 +1120,7 @@ function Invoke-DevWSDesktopCaptureSave {
 
             if (-not $titleMatch) {
                 $entry = Get-DevWSRuntimeTerminal -State $state -SetId ([string]$targetSet.id) -Id ([string]$candidate.id)
-                $titleMatch = ($null -ne $entry -and [long]$entry.hwnd -eq [long]$terminalCandidate.hwnd)
+                $titleMatch = ($null -ne $entry -and [long]$entry.hwnd -eq $selectedHwnd)
             }
 
             if ($titleMatch) {
@@ -1112,7 +1138,7 @@ function Invoke-DevWSDesktopCaptureSave {
                 -TerminalId ([string]$candidate.id)
 
             if ($null -ne $resolved -and [string]$resolved.Status -eq "present" -and
-                [long]$resolved.Hwnd -eq [long]$terminalCandidate.hwnd) {
+                [long]$resolved.Hwnd -eq $selectedHwnd) {
                 $verifiedCandidates.Add($candidate) | Out-Null
             }
         }
