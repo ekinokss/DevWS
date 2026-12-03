@@ -74,6 +74,26 @@
                                 <TextBox Grid.Column="1" Text="{Binding Command, UpdateSourceTrigger=PropertyChanged}"
                                          ToolTip="Startup command. Leave empty for an ordinary shell." />
                             </Grid>
+                            <Grid Margin="0,6,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="Title" Style="{StaticResource MutedText}" VerticalAlignment="Center" Margin="0,0,7,0" />
+                                <ComboBox Grid.Column="1" SelectedValuePath="Tag"
+                                          SelectedValue="{Binding TitleMode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                          AutomationProperties.Name="Tab title mode">
+                                    <ComboBoxItem Content="Automatic (shell controls title)" Tag="auto" />
+                                    <ComboBoxItem Content="Custom title" Tag="custom" />
+                                    <ComboBoxItem Content="Terminal name" Tag="terminal" />
+                                    <ComboBoxItem Content="Workspace name" Tag="workspace" />
+                                </ComboBox>
+                            </Grid>
+                            <TextBox Margin="0,5,0,0"
+                                     Text="{Binding CustomTitle, UpdateSourceTrigger=PropertyChanged}"
+                                     Visibility="{Binding IsCustomTitle, Converter={StaticResource BoolToVisibility}}"
+                                     ToolTip="Visible tab title used when Custom title is selected."
+                                     AutomationProperties.Name="Custom tab title" />
                             <WrapPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
                                 <Button Content="Up" Padding="9,3" Click="MoveUp_Click"
                                         ToolTip="Move this tab up." />
@@ -123,5 +143,7 @@
                 </ComboBox.ItemTemplate>
             </ComboBox>
         </Grid>
+        <TextBlock Text="Visible title changes apply when the tab is next created or recreated. Windows Terminal does not expose a supported live tab-rename API."
+                   Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,7,0,0" />
     </StackPanel>
 </UserControl>

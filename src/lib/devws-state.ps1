@@ -100,8 +100,10 @@ function Read-DevWSRuntimeState {
         }
 
         $state.terminals[$property.Name] = [pscustomobject]@{
-            windowId = [string]$record.windowId
-            hwnd     = [long]$record.hwnd
+            windowId            = [string]$record.windowId
+            hwnd                = [long]$record.hwnd
+            processId           = if ($null -ne $record.PSObject.Properties["processId"] -and (Test-DevWSInteger $record.processId)) { [int]$record.processId } else { 0 }
+            processStartTimeUtc = if ($null -ne $record.PSObject.Properties["processStartTimeUtc"] -and $record.processStartTimeUtc -is [string]) { [string]$record.processStartTimeUtc } else { "" }
         }
     }
 
@@ -144,7 +146,10 @@ function Set-DevWSRuntimeTerminal {
         [Parameter(Mandatory)]
         [string]$WindowId,
         [Parameter(Mandatory)]
-        $Hwnd
+        $Hwnd,
+        [int]$ProcessId = 0,
+        [AllowEmptyString()]
+        [string]$ProcessStartTimeUtc = ""
     )
 
     $key = Get-DevWSRuntimeTerminalKey -SetId $SetId -Id $Id
@@ -156,8 +161,10 @@ function Set-DevWSRuntimeTerminal {
     }
 
     $State.terminals[$key] = [pscustomobject]@{
-        windowId = $WindowId
-        hwnd     = [long]$Hwnd
+        windowId            = $WindowId
+        hwnd                = [long]$Hwnd
+        processId           = [int]$ProcessId
+        processStartTimeUtc = [string]$ProcessStartTimeUtc
     }
 }
 
@@ -235,10 +242,27 @@ function Update-DevWSRuntimeTerminal {
         [string]$WindowId,
         [Parameter(Mandatory)]
         $Hwnd,
+        [int]$ProcessId = 0,
+        [AllowEmptyString()]
+        [string]$ProcessStartTimeUtc = "",
         [string]$Path
     )
 
     $state = Read-DevWSRuntimeState -Path $Path
-    Set-DevWSRuntimeTerminal -State $state -SetId $SetId -Id $Id -WindowId $WindowId -Hwnd $Hwnd
+
+    if ($ProcessId -le 0 -or [string]::IsNullOrWhiteSpace($ProcessStartTimeUtc)) {
+        $identityCommand = Get-Command Get-DevWSWindowProcessIdentity -ErrorAction SilentlyContinue
+
+        if ($null -ne $identityCommand) {
+            $identity = Get-DevWSWindowProcessIdentity -Hwnd ([long]$Hwnd)
+
+            if ($null -ne $identity) {
+                $ProcessId = [int]$identity.ProcessId
+                $ProcessStartTimeUtc = [string]$identity.ProcessStartTimeUtc
+            }
+        }
+    }
+
+    Set-DevWSRuntimeTerminal -State $state -SetId $SetId -Id $Id -WindowId $WindowId -Hwnd $Hwnd -ProcessId $ProcessId -ProcessStartTimeUtc $ProcessStartTimeUtc
     Save-DevWSRuntimeState -State $state -Path $Path
 }

@@ -373,7 +373,9 @@ public sealed class DraftDocument
                     SourceIndex = index,
                     Command = ReadTextNode(tab["command"]),
                     Args = arguments,
-                    PathOverride = ReadTextNode(tab["path"])
+                    PathOverride = ReadTextNode(tab["path"]),
+                    TitleMode = string.IsNullOrWhiteSpace(ReadTextNode(tab["titleMode"])) ? "auto" : ReadTextNode(tab["titleMode"]),
+                    CustomTitle = ReadTextNode(tab["title"])
                 });
             }
         }
@@ -439,6 +441,26 @@ public sealed class DraftDocument
             else
             {
                 target["path"] = tab.PathOverride;
+            }
+
+            var titleMode = string.IsNullOrWhiteSpace(tab.TitleMode) ? "auto" : tab.TitleMode.Trim().ToLowerInvariant();
+
+            if (titleMode == "auto")
+            {
+                target.Remove("titleMode");
+            }
+            else
+            {
+                target["titleMode"] = titleMode;
+            }
+
+            if (string.IsNullOrWhiteSpace(tab.CustomTitle))
+            {
+                target.Remove("title");
+            }
+            else
+            {
+                target["title"] = tab.CustomTitle.Trim();
             }
 
             newTabs.Add(target);
@@ -580,7 +602,7 @@ public sealed class DraftDocument
             new Regex($@"^/sets/{targetIndex}/windows/\d+/path$", RegexOptions.CultureInvariant),
             new Regex($@"^/sets/{targetIndex}/windows/\d+/activeTab$", RegexOptions.CultureInvariant),
             new Regex($@"^/sets/{targetIndex}/windows/\d+/tabs( \(presence\)| \(array length\))?$", RegexOptions.CultureInvariant),
-            new Regex($@"^/sets/{targetIndex}/windows/\d+/tabs/\d+/(command|path)( \(presence\))?$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/tabs/\d+/(command|path|title|titleMode)( \(presence\))?$", RegexOptions.CultureInvariant),
             new Regex($@"^/sets/{targetIndex}/windows/\d+/tabs/\d+/args( \(array length\)|/\d+( \(presence\))?)?$", RegexOptions.CultureInvariant)
         };
 

@@ -147,6 +147,8 @@ A terminal must not define `instanceMode`.
 | `command` | string or `null` | yes | `null` means an idle shell tab. A non-null command must be a non-empty string with no newline characters. |
 | `args` | array | yes | Strings or numbers, no newline characters. Literal tool arguments such as `-w 5` are preserved and passed through unchanged. |
 | `path` | string | no | Optional per-tab working-directory override. Must be an **absolute** path. |
+| `titleMode` | string | no | Visible-title policy: `auto` (default), `custom`, `terminal` or `workspace`. |
+| `title` | string | for `custom` | Custom visible title. Non-empty, no newline characters. Ignored by other modes. |
 
 **Effective path rule.** A tab's working directory is its own `path` override when present,
 otherwise the terminal's `path`. Every creation, reset, validation and mutation path uses
@@ -158,13 +160,25 @@ startup intent for that tab (storing `command: null` and an empty `args`), so a
 long-running command is not restarted on every reset. Retirement never affects the tab's
 working directory.
 
-### Managed tab titles
+### Visible tab titles and identity
 
-DevWS gives each configured tab a canonical managed title: the window id for tab 0, and a
-suffixed form for later tabs. These titles are generated and parsed by one pair of helpers,
-and configuration validation refuses any pair of terminals where one window id would parse
-as a managed title of another. This prevents one terminal from impersonating another's
-tabs.
+Each configured tab has a visible-title policy:
+
+- `auto` (default): Windows Terminal lets the shell or running application control the
+  title normally.
+- `custom`: a fixed user-provided title that the application cannot overwrite.
+- `terminal`: the configured terminal item id.
+- `workspace`: the configured workspace/set id.
+
+DevWS keeps a runtime HWND association to the exact Windows Terminal process instance
+(process id and start time) for managed terminals. That association is the primary
+title-independent identity. The historical canonical tab-title family remains a compatible
+fallback for older runtime state and pre-existing windows. When a managed window is
+recreated, its runtime association is replaced atomically.
+
+Windows Terminal does not expose a supported API or command-line operation for renaming an
+existing tab in place. Title edits therefore apply when that tab is next created or
+recreated; they never close or recreate a session by themselves.
 
 ## 7. App definitions
 

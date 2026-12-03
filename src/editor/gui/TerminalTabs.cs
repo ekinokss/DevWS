@@ -9,6 +9,8 @@ public sealed class TerminalTabValue
     public string Command { get; init; } = "";
     public IReadOnlyList<string> Args { get; init; } = Array.Empty<string>();
     public string PathOverride { get; init; } = "";
+    public string TitleMode { get; init; } = "auto";
+    public string CustomTitle { get; init; } = "";
 }
 
 public sealed class TerminalTabsState
@@ -83,6 +85,36 @@ public sealed class TerminalTabEdit : ObservableObject
         get => _pathOverride;
         set => Set(ref _pathOverride, value);
     }
+
+    private string _titleMode = "auto";
+    private string _customTitle = "";
+
+    public string TitleMode
+    {
+        get => _titleMode;
+        set
+        {
+            if (Set(ref _titleMode, value))
+            {
+                OnPropertyChanged(nameof(IsCustomTitle));
+                OnPropertyChanged(nameof(DisplayTitle));
+            }
+        }
+    }
+
+    public string CustomTitle
+    {
+        get => _customTitle;
+        set
+        {
+            if (Set(ref _customTitle, value))
+            {
+                OnPropertyChanged(nameof(DisplayTitle));
+            }
+        }
+    }
+
+    public bool IsCustomTitle => string.Equals(TitleMode, "custom", StringComparison.Ordinal);
 
     public string ActiveLabel => IsActive ? "Active" : "";
     public string DisplayTitle => $"Tab {Number}: {(string.IsNullOrWhiteSpace(Command) ? "Shell" : Command)}";
@@ -224,7 +256,9 @@ public sealed class TerminalTabsEditor : ObservableObject
                     Number = Tabs.Count + 1,
                     Command = value.Command,
                     ArgsText = JoinArguments(value.Args),
-                    PathOverride = value.PathOverride
+                    PathOverride = value.PathOverride,
+                    TitleMode = string.IsNullOrWhiteSpace(value.TitleMode) ? "auto" : value.TitleMode,
+                    CustomTitle = value.CustomTitle
                 };
                 tab.PropertyChanged += Tab_PropertyChanged;
                 Tabs.Add(tab);
@@ -332,7 +366,9 @@ public sealed class TerminalTabsEditor : ObservableObject
             SourceIndex = tab.SourceIndex,
             Command = tab.Command.Trim(),
             Args = tab.Arguments,
-            PathOverride = tab.PathOverride.Trim()
+            PathOverride = tab.PathOverride.Trim(),
+            TitleMode = string.IsNullOrWhiteSpace(tab.TitleMode) ? "auto" : tab.TitleMode,
+            CustomTitle = tab.CustomTitle.Trim()
         }).ToArray();
     }
 
@@ -390,3 +426,4 @@ public sealed class TerminalTabsEditor : ObservableObject
         return string.Join(" ", arguments.Select(CapturePreviewData.QuoteArgument));
     }
 }
+

@@ -3132,6 +3132,53 @@ function Invoke-DevWSSetCommand {
     Write-Host "Running terminals keep their current command until reset." -ForegroundColor DarkGray
 }
 
+function Invoke-DevWSSetTabTitle {
+    param(
+        [string]$Reference,
+        [string]$TabIndexText,
+        [string]$Mode,
+        [AllowEmptyCollection()]
+        [string[]]$TitleParts = @()
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Reference) -or
+        [string]::IsNullOrWhiteSpace($TabIndexText) -or
+        [string]::IsNullOrWhiteSpace($Mode)) {
+        throw "Usage: ws set-tab-title <terminal-ref> <tab-index> <auto|custom|terminal|workspace> [title]"
+    }
+
+    $tabIndex = 0
+
+    if (-not [int]::TryParse($TabIndexText, [ref]$tabIndex)) {
+        throw "ws set-tab-title: '$TabIndexText' is not a valid 0-based tab index."
+    }
+
+    $title = (@($TitleParts) -join " ").Trim()
+    $context = Get-DevWSContext
+    $configReference = Resolve-DevWSConfigReference -Config $context.Config -Reference $Reference -CommandName "ws set-tab-title"
+    $terminal = Resolve-DevWSTerminalById -Config $context.Config -Reference $configReference.ItemId -CommandName "ws set-tab-title" -Set $configReference.Set
+
+    [void](Set-DevWSTerminalTabTitle `
+        -Config $context.Config `
+        -Terminal $terminal `
+        -TabIndex $tabIndex `
+        -Mode $Mode `
+        -Title $title)
+
+    Save-DevWSConfig -Config $context.Config -Location $context.Location
+
+    $label = Get-DevWSItemDisplayLabel -Config $context.Config -SetId $configReference.SetId -ItemId $terminal.id -Scoped:$configReference.Scoped
+    $tab = @($terminal.tabs)[$tabIndex]
+    $effectiveMode = Get-DevWSTerminalTabTitleMode -Tab $tab
+    $effectiveTitle = Get-DevWSTerminalTabVisibleTitle -Terminal $terminal -Tab $tab -SetId $configReference.SetId
+
+    Write-Host "Terminal '$label' tab $tabIndex title updated." -ForegroundColor Green
+    Write-Host "  mode:  $effectiveMode"
+    Write-Host "  title: $(if ($null -eq $effectiveTitle) { '(application controlled)' } else { $effectiveTitle })"
+    Write-Host ""
+    Write-Host "Visible titles apply when the tab is next created or recreated." -ForegroundColor DarkGray
+}
+
 # --- Set management commands ---
 
 function Invoke-DevWSAddSet {
@@ -3890,6 +3937,24 @@ try {
                 -Reference $Arg1 `
                 -CommandText $commandText `
                 -Arguments $commandArgs
+        }
+
+        "set-tab-title" {
+            $parts = @()
+
+            if ($Remaining) {
+                $parts += $Remaining
+            }
+
+            if ($parts.Count -lt 2) {
+                throw "Usage: ws set-tab-title <terminal-ref> <tab-index> <auto|custom|terminal|workspace> [title]"
+            }
+
+            Invoke-DevWSSetTabTitle `
+                -Reference $Arg1 `
+                -TabIndexText $parts[0] `
+                -Mode $parts[1] `
+                -TitleParts $(if ($parts.Count -ge 3) { @($parts[2..($parts.Count - 1)]) } else { @() })
         }
 
         "add-app" {

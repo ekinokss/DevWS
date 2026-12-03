@@ -986,7 +986,9 @@ public partial class MainWindow : Window
             {
                 command = string.IsNullOrWhiteSpace(tab.Command) ? null : tab.Command,
                 args = tab.Args,
-                path = string.IsNullOrWhiteSpace(tab.PathOverride) ? null : tab.PathOverride
+                path = string.IsNullOrWhiteSpace(tab.PathOverride) ? null : tab.PathOverride,
+                titleMode = string.IsNullOrWhiteSpace(tab.TitleMode) ? "auto" : tab.TitleMode,
+                title = tab.CustomTitle
             }).ToArray()
         };
 

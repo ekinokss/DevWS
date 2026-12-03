@@ -1088,7 +1088,9 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                     {
                         ["command"] = tab.Command,
                         ["args"] = tab.Args.ToArray(),
-                        ["path"] = tab.PathOverride
+                        ["path"] = tab.PathOverride,
+                        ["titleMode"] = string.IsNullOrWhiteSpace(tab.TitleMode) ? "auto" : tab.TitleMode,
+                        ["title"] = tab.CustomTitle
                     };
 
                     if (tab.SourceIndex is int sourceIndex)

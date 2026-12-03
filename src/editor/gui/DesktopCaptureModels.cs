@@ -699,7 +699,9 @@ public sealed class CapturePreviewData
                         SourceIndex = configuredTabIndex,
                         Command = JsonText.String(tab, "command"),
                         Args = JsonText.StringArray(tab, "args"),
-                        PathOverride = JsonText.String(tab, "path")
+                        PathOverride = JsonText.String(tab, "path"),
+                        TitleMode = string.IsNullOrWhiteSpace(JsonText.String(tab, "titleMode")) ? "auto" : JsonText.String(tab, "titleMode"),
+                        CustomTitle = JsonText.String(tab, "title")
                     });
                     configuredTabIndex++;
                 }

@@ -750,9 +750,11 @@ function Get-EditorProjection {
 
         foreach ($configTab in $configTabs) {
             $projectedTabs += [pscustomobject][ordered]@{
-                command = [string](Get-DevWSProperty -Object $configTab -Name "command")
-                args    = $(if (Test-DevWSProperty -Object $configTab -Name "args") { @($configTab.args) } else { @() })
-                path    = [string](Get-DevWSProperty -Object $configTab -Name "path")
+                command   = [string](Get-DevWSProperty -Object $configTab -Name "command")
+                args      = $(if (Test-DevWSProperty -Object $configTab -Name "args") { @($configTab.args) } else { @() })
+                path      = [string](Get-DevWSProperty -Object $configTab -Name "path")
+                titleMode = $(if (Test-DevWSProperty -Object $configTab -Name "titleMode") { [string]$configTab.titleMode } else { "auto" })
+                title     = [string](Get-DevWSProperty -Object $configTab -Name "title")
             }
         }
 
@@ -1084,7 +1086,7 @@ function Test-EditorAllowedMutationPath {
         "^$prefix/windows/\d+/path$",
         "^$prefix/windows/\d+/activeTab$",
         "^$prefix/windows/\d+/tabs$",
-        "^$prefix/windows/\d+/tabs/\d+/(command|path)$",
+        "^$prefix/windows/\d+/tabs/\d+/(command|path|title|titleMode)$",
         "^$prefix/windows/\d+/tabs/\d+/args$",
         "^$prefix/windows/\d+/tabs/\d+/args/\d+$"
     )
@@ -1495,7 +1497,7 @@ function Get-EditorSemanticDiff {
                 }
                 else {
                     for ($tabIndex = 0; $tabIndex -lt $afterTabs.Count; $tabIndex++) {
-                        foreach ($tabField in @('command', 'args', 'path')) {
+                        foreach ($tabField in @('command', 'args', 'path', 'titleMode', 'title')) {
                             $beforeValue = Get-DevWSProperty -Object $beforeTabs[$tabIndex] -Name $tabField
                             $afterValue = Get-DevWSProperty -Object $afterTabs[$tabIndex] -Name $tabField
 

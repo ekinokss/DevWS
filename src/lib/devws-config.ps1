@@ -253,6 +253,55 @@ function Get-DevWSTerminalTabTitle {
     return ("{0}#DevWS:{1}" -f $WindowId, $TabIndex)
 }
 
+function Get-DevWSTerminalTabTitleMode {
+    param(
+        [AllowNull()]
+        $Tab
+    )
+
+    $mode = Get-DevWSProperty -Object $Tab -Name "titleMode"
+
+    if ($null -eq $mode -or [string]::IsNullOrWhiteSpace([string]$mode)) {
+        return "auto"
+    }
+
+    return ([string]$mode).ToLowerInvariant()
+}
+
+function Get-DevWSTerminalTabVisibleTitle {
+    param(
+        [Parameter(Mandatory)]
+        $Terminal,
+        [AllowNull()]
+        $Tab,
+        [AllowEmptyString()]
+        [string]$SetId = ""
+    )
+
+    $mode = Get-DevWSTerminalTabTitleMode -Tab $Tab
+
+    switch ($mode) {
+        "auto" { return $null }
+        "custom" {
+            $title = [string](Get-DevWSProperty -Object $Tab -Name "title")
+            if ([string]::IsNullOrWhiteSpace($title)) {
+                throw "Terminal '$($Terminal.id)' has a custom tab title without title text."
+            }
+            return $title
+        }
+        "terminal" { return [string]$Terminal.id }
+        "workspace" {
+            if ([string]::IsNullOrWhiteSpace($SetId)) {
+                throw "A workspace-name tab title requires the workspace set id."
+            }
+            return $SetId
+        }
+        default {
+            throw "Terminal '$($Terminal.id)' has unsupported tab title mode '$mode'."
+        }
+    }
+}
+
 function Resolve-DevWSTerminalTabTitle {
     param(
         [Parameter(Mandatory)]
@@ -1286,6 +1335,41 @@ function Add-DevWSWindowValidationErrors {
                         elseif (-not [System.IO.Path]::IsPathRooted([string]$tabPath)) {
                             $Errors.Add("$tabLabel 'path' must be an absolute path.")
                         }
+                    }
+                    # Optional visible-title policy. Internal window/tab identity is
+                    # never stored in this field.
+                    $titleMode = "auto"
+
+                    if (Test-DevWSProperty -Object $tab -Name "titleMode") {
+                        if ($tab.titleMode -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$tab.titleMode)) {
+                            $Errors.Add("$tabLabel 'titleMode' must be one of: auto, custom, terminal, workspace.")
+                        }
+                        else {
+                            $titleMode = ([string]$tab.titleMode).ToLowerInvariant()
+
+                            if ($titleMode -notin @("auto", "custom", "terminal", "workspace")) {
+                                $Errors.Add("$tabLabel 'titleMode' must be one of: auto, custom, terminal, workspace (got '$($tab.titleMode)').")
+                            }
+                            elseif ([string]$tab.titleMode -cne $titleMode) {
+                                $Errors.Add("$tabLabel 'titleMode' must be stored in lowercase canonical form: '$titleMode'.")
+                            }
+                        }
+                    }
+
+                    if (Test-DevWSProperty -Object $tab -Name "title") {
+                        if ($tab.title -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$tab.title)) {
+                            $Errors.Add("$tabLabel 'title' must be a non-empty string when present.")
+                        }
+                        elseif ($tab.title -match "[\r\n]") {
+                            $Errors.Add("$tabLabel 'title' must not contain newline characters.")
+                        }
+                    }
+
+                    if ($titleMode -eq "custom" -and
+                        (-not (Test-DevWSProperty -Object $tab -Name "title") -or
+                         $tab.title -isnot [string] -or
+                         [string]::IsNullOrWhiteSpace([string]$tab.title))) {
+                        $Errors.Add("$tabLabel custom titleMode requires non-empty 'title' text.")
                     }
                 }
             }

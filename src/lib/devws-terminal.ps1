@@ -89,7 +89,9 @@ function New-DevWSTerminalCreateArguments {
         [Parameter(Mandatory)]
         $Terminal,
         [AllowNull()]
-        [object[]]$TrackingContexts = $null
+        [object[]]$TrackingContexts = $null,
+        [AllowEmptyString()]
+        [string]$SetId = ""
     )
 
     $windowId  = [string]$Terminal.windowId
@@ -158,16 +160,24 @@ function New-DevWSTerminalCreateArguments {
     for ($tabIndex = 0; $tabIndex -lt $tabs.Count; $tabIndex++) {
         $tab = $tabs[$tabIndex]
         $effectivePath = Get-DevWSTerminalTabEffectivePath -Terminal $Terminal -TabIndex $tabIndex
-        $tabTitle      = Get-DevWSTerminalTabTitle -WindowId $windowId -TabIndex $tabIndex
+        $titleMode = Get-DevWSTerminalTabTitleMode -Tab $tab
+        $visibleTitle = Get-DevWSTerminalTabVisibleTitle -Terminal $Terminal -Tab $tab -SetId $SetId
 
         $arguments.Add("new-tab")
         $arguments.Add("-p")
         $arguments.Add("PowerShell")
         $arguments.Add("-d")
         $arguments.Add($effectivePath)
-        $arguments.Add("--title")
-        $arguments.Add($tabTitle)
-        $arguments.Add("--suppressApplicationTitle")
+
+        if ($null -ne $visibleTitle -and -not [string]::IsNullOrWhiteSpace([string]$visibleTitle)) {
+            $arguments.Add("--title")
+            $arguments.Add([string]$visibleTitle)
+            $arguments.Add("--suppressApplicationTitle")
+        }
+        else {
+            # Automatic mode: the shell or running application owns the title.
+            $arguments.Add("--useApplicationTitle")
+        }
 
         if ($null -ne $contextByTab) {
             # Pass 6B tracked tab: static bootstrap + encoded child payload for

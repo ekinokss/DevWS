@@ -265,6 +265,23 @@ ws set-command notes npm run dev
 ws set-command notes somecmd -w 5
 ```
 
+### `ws set-tab-title <terminal-ref> <tab-index> <auto|custom|terminal|workspace> [title]`
+
+Set one configured tab's visible-title policy (config only).
+
+- `auto` lets the shell or application control the title.
+- `custom` requires title text and suppresses application title changes.
+- `terminal` follows the terminal item id.
+- `workspace` follows the workspace/set id.
+- Visible titles are applied when the tab is next created or recreated; running sessions
+  are never renamed or recreated by this command.
+
+```powershell
+ws set-tab-title notes 0 custom Build
+ws set-tab-title notes 1 workspace
+ws set-tab-title notes 2 auto
+```
+
 ### `ws add-app <id> <launch-kind> <launch-value> <match-kind> <match-value> <instance-mode>`
 
 Add an app with an explicit dedicated/shared mode (config only).

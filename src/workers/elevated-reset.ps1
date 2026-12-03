@@ -59,6 +59,8 @@ function Reset-DevWSTerminal {
         [scriptblock]$StatePublisher = $null
     )
 
+    $usingDefaultCreateProvider = ($null -eq $CreateProvider)
+
     if ($null -eq $PresenceProvider) {
         $PresenceProvider = {
             param($TargetConfig, $TargetSetId, $TargetState, $TargetTerminal)
@@ -68,15 +70,15 @@ function Reset-DevWSTerminal {
 
     if ($null -eq $ConflictProvider) {
         $ConflictProvider = {
-            param([long]$SelectedHwnd, $WtHwnds, [string]$TargetWindowId)
-            Get-DevWSResetIdentityConflict -SelectedHwnd $SelectedHwnd -WtHwnds @($WtHwnds) -WindowId $TargetWindowId
+            param([long]$SelectedHwnd, $WtHwnds, [string]$TargetWindowId, $TargetState = $null, [string]$TargetSetId = "", [string]$TargetTerminalId = "")
+            Get-DevWSResetIdentityConflict -SelectedHwnd $SelectedHwnd -WtHwnds @($WtHwnds) -WindowId $TargetWindowId -State $TargetState -SelectedSetId $TargetSetId -SelectedTerminalId $TargetTerminalId
         }
     }
 
     if ($null -eq $IdentityProvider) {
         $IdentityProvider = {
-            param([long]$TargetHwnd, [string]$TargetWindowId)
-            Test-DevWSResetTargetIdentity -Hwnd $TargetHwnd -WindowId $TargetWindowId
+            param([long]$TargetHwnd, [string]$TargetWindowId, [int]$TargetProcessId = 0, [string]$TargetProcessStartTimeUtc = "")
+            Test-DevWSResetTargetIdentity -Hwnd $TargetHwnd -WindowId $TargetWindowId -ExpectedProcessId $TargetProcessId -ExpectedProcessStartTimeUtc $TargetProcessStartTimeUtc
         }
     }
 
@@ -190,7 +192,7 @@ function Reset-DevWSTerminal {
         # Only a positively verified present identity with no conflicting
         # managed window identity may reach this close.
         try {
-            $conflict = & $ConflictProvider ([long]$decision.Hwnd) @($preflight.WtHwnds) $windowId
+            $conflict = & $ConflictProvider ([long]$decision.Hwnd) @($preflight.WtHwnds) $windowId $State $SetId $terminalId
         }
         catch {
             throw "Refusing to reset terminal '$terminalId' ($windowId): duplicate-identity preflight failed before the destructive close: $($_.Exception.Message)"
@@ -205,7 +207,7 @@ function Reset-DevWSTerminal {
         # before the destructive call; a gone, foreign, unreadable, or
         # title-family-mismatched target refuses instead of guessing identity.
         try {
-            $revalidation = & $IdentityProvider ([long]$decision.Hwnd) $windowId
+            $revalidation = & $IdentityProvider ([long]$decision.Hwnd) $windowId $decision.ProcessId $decision.ProcessStartTimeUtc
         }
         catch {
             throw "Refusing to reset terminal '$terminalId' ($windowId): target identity revalidation failed immediately before the destructive close: $($_.Exception.Message)"
@@ -234,10 +236,47 @@ function Reset-DevWSTerminal {
 
     # Recreate exactly the configured tab set (any count, command-only
     # terminals included), then restore geometry and the configured activeTab.
-    [string[]]$createArguments = @(New-DevWSTerminalCreateArguments -Terminal $Terminal -TrackingContexts $trackingContexts)
+    [string[]]$createArguments = @(New-DevWSTerminalCreateArguments -Terminal $Terminal -TrackingContexts $trackingContexts -SetId $SetId)
+    $beforeCreateHwnds = if ($usingDefaultCreateProvider) { @(Get-DevWSTerminalTopLevelHwnds) } else { @() }
     & $CreateProvider ([string[]]$createArguments)
 
-    $recovery = & $RecoveryProvider $Config $SetId $State $Terminal
+    $createdHwnd = [long]0
+
+    if ($usingDefaultCreateProvider) {
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(15)
+
+        while ([DateTimeOffset]::UtcNow -lt $deadline) {
+            $afterCreate = @(Get-DevWSTerminalTopLevelHwnds)
+            $new = @($afterCreate | Where-Object { -not ($beforeCreateHwnds -contains [long]$_) })
+
+            if ($new.Count -eq 1) {
+                $createdHwnd = [long]$new[0]
+                break
+            }
+
+            if ($new.Count -gt 1) {
+                throw "Terminal '$terminalId' ($windowId) was recreated but $($new.Count) new Windows Terminal windows appeared; refusing to choose an identity."
+            }
+
+            Start-Sleep -Milliseconds 150
+        }
+
+        if ($createdHwnd -le 0) {
+            throw "Terminal '$terminalId' ($windowId) was recreated but a new Windows Terminal window identity did not appear."
+        }
+
+        $recovery = [pscustomobject]@{
+            Ok         = $true
+            Hwnd       = $createdHwnd
+            State      = "present"
+            Source     = "window-diff"
+            Diagnostic = $null
+            Attempts   = 1
+        }
+    }
+    else {
+        $recovery = & $RecoveryProvider $Config $SetId $State $Terminal
+    }
 
     if (-not $recovery.Ok) {
         $detail = if ([string]::IsNullOrWhiteSpace([string]$recovery.Diagnostic)) {

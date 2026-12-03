@@ -90,6 +90,69 @@ function Get-DevWSWindowHwndProcessName {
     return Get-DevWSProcessNameById -ProcessId $procId
 }
 
+function Get-DevWSWindowProcessIdentity {
+    param([Parameter(Mandatory)][long]$Hwnd)
+
+    if (-not (Test-DevWSWindowHwnd -Hwnd $Hwnd)) {
+        return $null
+    }
+
+    $procId = Get-DevWSWindowProcessId -Hwnd $Hwnd
+
+    if ($procId -le 0) {
+        return $null
+    }
+
+    try {
+        $process = [System.Diagnostics.Process]::GetProcessById($procId)
+
+        try {
+            return [pscustomobject]@{
+                ProcessId          = [int]$procId
+                ProcessStartTimeUtc = $process.StartTime.ToUniversalTime().ToString("o")
+            }
+        }
+        finally {
+            $process.Dispose()
+        }
+    }
+    catch {
+        return $null
+    }
+}
+
+function Test-DevWSWindowProcessIdentity {
+    param(
+        [Parameter(Mandatory)][long]$Hwnd,
+        [Parameter(Mandatory)][int]$ProcessId,
+        [AllowEmptyString()][string]$ProcessStartTimeUtc
+    )
+
+    if ($ProcessId -le 0 -or [string]::IsNullOrWhiteSpace($ProcessStartTimeUtc)) {
+        return $false
+    }
+
+    $identity = Get-DevWSWindowProcessIdentity -Hwnd $Hwnd
+
+    if ($null -eq $identity) {
+        return $false
+    }
+
+    if ([int]$identity.ProcessId -ne [int]$ProcessId) {
+        return $false
+    }
+
+    $expected = [DateTimeOffset]::MinValue
+    $actual   = [DateTimeOffset]::MinValue
+
+    if (-not [DateTimeOffset]::TryParse($ProcessStartTimeUtc, [ref]$expected) -or
+        -not [DateTimeOffset]::TryParse([string]$identity.ProcessStartTimeUtc, [ref]$actual)) {
+        return $false
+    }
+
+    return ([Math]::Abs(($expected - $actual).TotalSeconds) -lt 1)
+}
+
 function Restore-DevWSWindowHwnd {
     # WinRestore-equivalent for the move path: only minimized or maximized
     # targets are restored; normal windows are never touched and restoring

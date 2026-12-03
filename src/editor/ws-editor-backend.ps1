@@ -1682,6 +1682,14 @@ function Invoke-EditorOperation {
                                 $definition['path'] = [string]$tab.path
                             }
 
+                            if ($null -ne $tab.PSObject.Properties['titleMode'] -and $tab.titleMode -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$tab.titleMode)) {
+                                $definition['titleMode'] = ([string]$tab.titleMode).ToLowerInvariant()
+                            }
+
+                            if ($null -ne $tab.PSObject.Properties['title'] -and $tab.title -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$tab.title)) {
+                                $definition['title'] = [string]$tab.title
+                            }
+
                             $tabList.Add([pscustomobject]$definition) | Out-Null
                         }
 

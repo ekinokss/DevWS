@@ -5156,7 +5156,7 @@ try {
         Assert-Equal 2 (@($arguments | Where-Object { $_ -eq "new-tab" }).Count) "one new-tab per configured tab"
         Assert-Equal "-w" $arguments[0] "window flag first"
         Assert-Equal "DevWS-slot" $arguments[1] "windowId second"
-        Assert-Contains $joined "new-tab -p PowerShell -d C:\DevWS-Fixture\workspaces\slot --title DevWS-slot --suppressApplicationTitle" "tab creation options"
+        Assert-Contains $joined "new-tab -p PowerShell -d C:\DevWS-Fixture\workspaces\slot --useApplicationTitle" "automatic title mode leaves the title to the shell"
         Assert-Contains $joined "pwsh -NoExit -Command & 'devws-shell'" "configured command"
         Assert-Equal "devws-shell + idle" (Get-DevWSTerminalTabSummary -Terminal $slot) "tab summary"
 
@@ -5173,7 +5173,7 @@ try {
 
         $tail = @($arguments | Select-Object -Last 6)
         Assert-Equal 6 $tail.Count "tail length"
-        Assert-Equal "--suppressApplicationTitle" $tail[0] "tail: final tab options"
+        Assert-Equal "--useApplicationTitle" $tail[0] "tail: final tab options"
         Assert-Equal "pwsh" $tail[1] "tail: final tab shell"
         Assert-Equal ";" $tail[2] "tail: separator"
         Assert-Equal "focus-tab" $tail[3] "tail: focus command"
@@ -30097,7 +30097,7 @@ Start-Sleep -Seconds 6
         Assert-Throws { Get-DevWSTerminalTabEffectivePath -Terminal $terminal -TabIndex 3 } "does not exist"
     }
 
-    Test-Case "creation arguments use per-tab effective paths and canonical titles" {
+    Test-Case "creation arguments use per-tab effective paths and automatic titles" {
         $dirA = Join-Path $TestRoot "p6c-args-a"
         $dirB = Join-Path $TestRoot "p6c-args-b"
 
@@ -30120,11 +30120,34 @@ Start-Sleep -Seconds 6
         }
 
         Assert-Equal "$dirA,$dirB,$dirA" ($dValues -join ",") "per-tab effective -d values in order"
-        Assert-Contains $joined "--title PT-ARGS --suppressApplicationTitle" "tab 0 keeps the exact historical title"
-        Assert-Contains $joined "--title PT-ARGS#DevWS:1" "tab 1 uses the canonical family title"
-        Assert-Contains $joined "--title PT-ARGS#DevWS:2" "tab 2 uses the canonical family title"
-        Assert-Equal 3 ([regex]::Matches($joined, [regex]::Escape("--suppressApplicationTitle")).Count) "every tab suppresses the application title"
+        Assert-Equal 3 ([regex]::Matches($joined, [regex]::Escape("--useApplicationTitle")).Count) "every default tab lets the application control its title"
+        Assert-NotContains $joined "--suppressApplicationTitle" "automatic titles are not suppressed"
+        Assert-NotContains $joined "#DevWS:" "visible titles are not identity markers"
         Assert-Contains $joined "focus-tab -t 2" "activeTab preserved"
+    }
+
+    Test-Case "visible title modes build fixed and automatic tabs" {
+        $terminal = New-TerminalDefinition -Id "titles" -WindowId "TITLES" -Path $TestRoot
+        $terminal.tabs = @(
+            [ordered]@{ command = $null; args = @(); titleMode = "auto" },
+            [ordered]@{ command = $null; args = @(); titleMode = "custom"; title = "Build" },
+            [ordered]@{ command = $null; args = @(); titleMode = "terminal" },
+            [ordered]@{ command = $null; args = @(); titleMode = "workspace" }
+        )
+        $terminal.activeTab = 0
+
+        $item      = (ConvertTo-TestConfig -Windows @($terminal)).sets[0].windows[0]
+        $arguments = @(New-DevWSTerminalCreateArguments -Terminal $item -SetId "daily")
+        $joined    = $arguments -join " "
+
+        Assert-Contains $joined "--useApplicationTitle" "automatic tab lets the application control the title"
+        Assert-Contains $joined "--title Build --suppressApplicationTitle" "custom title is fixed"
+        Assert-Contains $joined "--title titles --suppressApplicationTitle" "terminal-name title follows the terminal id"
+        Assert-Contains $joined "--title daily --suppressApplicationTitle" "workspace-name title follows the set id"
+        Assert-Equal 3 ([regex]::Matches($joined, [regex]::Escape("--suppressApplicationTitle")).Count) "fixed titles suppress application changes"
+
+        Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($terminal)) -Source "title test"
+        Assert-True $true "title fields validate"
     }
 
     Test-Case "operation path validation covers every effective tab and stays scoped" {

@@ -497,6 +497,8 @@ function Get-DevWSDesktopCapturePreview {
                         command     = [string](Get-DevWSProperty -Object $configuredTab -Name "command")
                         args        = $(if (Test-DevWSProperty -Object $configuredTab -Name "args") { @($configuredTab.args) } else { @() })
                         path        = [string](Get-DevWSProperty -Object $configuredTab -Name "path")
+                        titleMode   = $(if (Test-DevWSProperty -Object $configuredTab -Name "titleMode") { [string]$configuredTab.titleMode } else { "auto" })
+                        title       = [string](Get-DevWSProperty -Object $configuredTab -Name "title")
                     }
                     $tabIndex++
                 }
@@ -860,6 +862,26 @@ function Set-DevWSDesktopCaptureTerminalTabs {
         }
         else {
             $target | Add-Member -NotePropertyName "path" -NotePropertyValue $tabPath -Force
+        }
+
+        $titleMode = [string](Get-DevWSProperty -Object $tab -Name "titleMode")
+        if ([string]::IsNullOrWhiteSpace($titleMode) -or $titleMode -ieq "auto") {
+            if (Test-DevWSProperty -Object $target -Name "titleMode") {
+                $target.PSObject.Properties.Remove("titleMode")
+            }
+        }
+        else {
+            $target | Add-Member -NotePropertyName "titleMode" -NotePropertyValue $titleMode.ToLowerInvariant() -Force
+        }
+
+        $tabTitle = [string](Get-DevWSProperty -Object $tab -Name "title")
+        if ([string]::IsNullOrWhiteSpace($tabTitle)) {
+            if (Test-DevWSProperty -Object $target -Name "title") {
+                $target.PSObject.Properties.Remove("title")
+            }
+        }
+        else {
+            $target | Add-Member -NotePropertyName "title" -NotePropertyValue $tabTitle -Force
         }
 
         $newTabs.Add($target) | Out-Null

@@ -921,6 +921,64 @@ function Set-DevWSItemAbsoluteGeometry {
     return $Item
 }
 
+function Set-DevWSTerminalTabTitle {
+    param(
+        [Parameter(Mandatory)]
+        $Config,
+        [Parameter(Mandatory)]
+        $Terminal,
+        [Parameter(Mandatory)]
+        [int]$TabIndex,
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Mode,
+        [AllowEmptyString()]
+        [string]$Title = ""
+    )
+
+    $canonicalMode = ([string]$Mode).Trim().ToLowerInvariant()
+
+    if ($canonicalMode -notin @("auto", "custom", "terminal", "workspace")) {
+        throw "ws set-tab-title: mode must be auto, custom, terminal or workspace."
+    }
+
+    $tabs = @($Terminal.tabs)
+
+    if ($TabIndex -lt 0 -or $TabIndex -ge $tabs.Count) {
+        throw "ws set-tab-title: tab $TabIndex does not address terminal '$([string]$Terminal.id)' (valid range: 0..$($tabs.Count - 1))."
+    }
+
+    if ($canonicalMode -eq "custom" -and [string]::IsNullOrWhiteSpace($Title)) {
+        throw "ws set-tab-title: custom mode requires title text."
+    }
+
+    if ($Title -match "[\r\n]") {
+        throw "ws set-tab-title: title must not contain newline characters."
+    }
+
+    $tab = $tabs[$TabIndex]
+
+    if ($canonicalMode -eq "auto") {
+        if ($null -ne $tab.PSObject.Properties["titleMode"]) {
+            $tab.PSObject.Properties.Remove("titleMode")
+        }
+    }
+    else {
+        $tab | Add-Member -NotePropertyName "titleMode" -NotePropertyValue $canonicalMode -Force
+    }
+
+    if ($canonicalMode -eq "custom") {
+        $tab | Add-Member -NotePropertyName "title" -NotePropertyValue $Title.Trim() -Force
+    }
+    elseif ($null -ne $tab.PSObject.Properties["title"]) {
+        $tab.PSObject.Properties.Remove("title")
+    }
+
+    Assert-DevWSConfig -Config $Config -Source "workspace mutation"
+
+    return $tab
+}
+
 function Copy-DevWSTerminalTabs {
     param(
         [Parameter(Mandatory)]
@@ -949,6 +1007,18 @@ function Copy-DevWSTerminalTabs {
 
             if (-not [string]::IsNullOrWhiteSpace($tabPath)) {
                 $copy["path"] = $tabPath
+            }
+
+            $titleMode = Get-DevWSTerminalTabTitleMode -Tab $tab
+
+            if ($titleMode -ne "auto") {
+                $copy["titleMode"] = $titleMode
+            }
+
+            $tabTitle = [string](Get-DevWSProperty -Object $tab -Name "title")
+
+            if (-not [string]::IsNullOrWhiteSpace($tabTitle)) {
+                $copy["title"] = $tabTitle
             }
         }
 

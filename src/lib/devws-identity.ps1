@@ -33,6 +33,10 @@ function Test-DevWSHwndAssociation {
         [string]$ExpectedWindowId,
         [string]$ProcessName,
         $TabNames,
+        [int]$ExpectedProcessId = 0,
+        [AllowEmptyString()][string]$ExpectedProcessStartTimeUtc = "",
+        [int]$ProcessId = 0,
+        [AllowEmptyString()][string]$ProcessStartTimeUtc = "",
         [switch]$RequireProcess
     )
 
@@ -50,10 +54,27 @@ function Test-DevWSHwndAssociation {
         return $false
     }
 
-    # Pass 6C: association accepts the FULL managed tab-title family for the
-    # windowId (exact base title or any canonical <windowId>#DevWS:<N> member),
-    # so a stored or recovered HWND stays valid when tab 0 is gone. Lookalike
-    # names that do not parse canonically still fail.
+    # Title-independent state identity: the recorded HWND's Windows Terminal
+    # process instance (PID + start time) must still match. This remains valid
+    # while the user-visible tab titles are automatic or custom.
+    if ($ExpectedProcessId -gt 0 -and -not [string]::IsNullOrWhiteSpace($ExpectedProcessStartTimeUtc)) {
+        if ($ProcessId -le 0 -or [int]$ProcessId -ne [int]$ExpectedProcessId) {
+            return $false
+        }
+
+        $expectedStart = [DateTimeOffset]::MinValue
+        $actualStart   = [DateTimeOffset]::MinValue
+
+        if (-not [DateTimeOffset]::TryParse($ExpectedProcessStartTimeUtc, [ref]$expectedStart) -or
+            -not [DateTimeOffset]::TryParse($ProcessStartTimeUtc, [ref]$actualStart)) {
+            return $false
+        }
+
+        return ([Math]::Abs(($expectedStart - $actualStart).TotalSeconds) -lt 1)
+    }
+
+    # Legacy state without process identity (and title-based recovery) still
+    # requires the managed title family.
     if (-not (Test-DevWSTerminalTitleFamily -WindowId $WindowId -TabNames $TabNames)) {
         return $false
     }
@@ -80,6 +101,10 @@ function Select-DevWSTerminalHwndCandidate {
             -ExpectedWindowId $candidate.ExpectedWindowId `
             -ProcessName $candidate.ProcessName `
             -TabNames $candidate.TabNames `
+            -ExpectedProcessId $(if ($null -ne $candidate.PSObject.Properties['ExpectedProcessId']) { [int]$candidate.ExpectedProcessId } else { 0 }) `
+            -ExpectedProcessStartTimeUtc $(if ($null -ne $candidate.PSObject.Properties['ExpectedProcessStartTimeUtc']) { [string]$candidate.ExpectedProcessStartTimeUtc } else { "" }) `
+            -ProcessId $(if ($null -ne $candidate.PSObject.Properties['ProcessId']) { [int]$candidate.ProcessId } else { 0 }) `
+            -ProcessStartTimeUtc $(if ($null -ne $candidate.PSObject.Properties['ProcessStartTimeUtc']) { [string]$candidate.ProcessStartTimeUtc } else { "" }) `
             -RequireProcess:$RequireProcess) {
             return [pscustomobject]@{
                 Hwnd        = [long]$candidate.Hwnd
@@ -122,11 +147,20 @@ function Get-DevWSHwndCandidate {
         return $null
     }
 
+    $processIdentity = if ($null -ne (Get-Command Get-DevWSWindowProcessIdentity -ErrorAction SilentlyContinue)) {
+        Get-DevWSWindowProcessIdentity -Hwnd $Hwnd
+    }
+    else {
+        $null
+    }
+
     return [pscustomobject]@{
-        Hwnd             = $Hwnd
-        ExpectedWindowId = $ExpectedWindowId
-        ProcessName      = (Get-DevWSWindowHwndProcessName -Hwnd $Hwnd)
-        TabNames         = (Get-DevWSPresentTabNamesFromHwnd -Hwnd $Hwnd)
+        Hwnd                    = $Hwnd
+        ExpectedWindowId        = $ExpectedWindowId
+        ProcessName             = (Get-DevWSWindowHwndProcessName -Hwnd $Hwnd)
+        ProcessId               = if ($null -ne $processIdentity) { [int]$processIdentity.ProcessId } else { 0 }
+        ProcessStartTimeUtc     = if ($null -ne $processIdentity) { [string]$processIdentity.ProcessStartTimeUtc } else { "" }
+        TabNames                = (Get-DevWSPresentTabNamesFromHwnd -Hwnd $Hwnd)
     }
 }
 
@@ -190,6 +224,9 @@ function Get-DevWSResetIdentityConflict {
         [Parameter(Mandatory)][long]$SelectedHwnd,
         [AllowEmptyCollection()][long[]]$WtHwnds = @(),
         [Parameter(Mandatory)][string]$WindowId,
+        $State = $null,
+        [AllowEmptyString()][string]$SelectedSetId = "",
+        [AllowEmptyString()][string]$SelectedTerminalId = "",
         [scriptblock]$CandidateReader = $null,
         [scriptblock]$ProcessNameProvider = $null
     )
@@ -203,6 +240,25 @@ function Get-DevWSResetIdentityConflict {
     }
 
     $conflicts = [System.Collections.Generic.List[long]]::new()
+
+    if ($null -ne $State -and
+        -not [string]::IsNullOrWhiteSpace($SelectedSetId) -and
+        -not [string]::IsNullOrWhiteSpace($SelectedTerminalId)) {
+        $selectedKey = Get-DevWSRuntimeTerminalKey -SetId $SelectedSetId -Id $SelectedTerminalId
+
+        foreach ($key in @($State.terminals.Keys)) {
+            if ([string]$key -ieq $selectedKey) {
+                continue
+            }
+
+            $entry = $State.terminals[$key]
+
+            if ($null -ne $entry -and [long]$entry.hwnd -eq $SelectedHwnd) {
+                $conflicts.Add([long]$SelectedHwnd) | Out-Null
+                break
+            }
+        }
+    }
 
     foreach ($hwnd in @($WtHwnds)) {
         if ([long]$hwnd -eq $SelectedHwnd) {
@@ -253,12 +309,14 @@ function Get-DevWSResetIdentityConflict {
 function Test-DevWSResetTargetIdentity {
     # Narrow TOCTOU revalidation run immediately before the destructive close.
     # It re-observes the EXACT selected HWND and requires that it still exists,
-    # still belongs to WindowsTerminal, and still exposes the canonical managed
-    # title family for the configured windowId. A gone, foreign, unreadable, or
-    # mismatched target refuses the close. There is no fallback identity guess.
+    # still belongs to WindowsTerminal, and either still exposes the canonical
+    # managed title family (legacy state) or still belongs to the recorded
+    # Windows Terminal process instance (title-independent state).
     param(
         [Parameter(Mandatory)][long]$Hwnd,
         [Parameter(Mandatory)][string]$WindowId,
+        [int]$ExpectedProcessId = 0,
+        [AllowEmptyString()][string]$ExpectedProcessStartTimeUtc = "",
         [scriptblock]$HwndExistsProvider = $null,
         [scriptblock]$ProcessNameProvider = $null,
         [scriptblock]$TabReadProvider = $null
@@ -291,6 +349,22 @@ function Test-DevWSResetTargetIdentity {
             Ok         = $false
             Reason     = "process-mismatch"
             Diagnostic = "HWND $Hwnd is owned by '$processName', not WindowsTerminal"
+        }
+    }
+
+    if ($ExpectedProcessId -gt 0 -and -not [string]::IsNullOrWhiteSpace($ExpectedProcessStartTimeUtc)) {
+        if (-not (Test-DevWSWindowProcessIdentity -Hwnd $Hwnd -ProcessId $ExpectedProcessId -ProcessStartTimeUtc $ExpectedProcessStartTimeUtc)) {
+            return [pscustomobject]@{
+                Ok         = $false
+                Reason     = "process-identity-mismatch"
+                Diagnostic = "HWND $Hwnd no longer belongs to the recorded Windows Terminal process instance"
+            }
+        }
+
+        return [pscustomobject]@{
+            Ok         = $true
+            Reason     = "verified-process-identity"
+            Diagnostic = $null
         }
     }
 
@@ -423,12 +497,14 @@ function Get-DevWSResetPreflightDecision {
             }
 
             return [pscustomobject]@{
-                Action     = "close-recreate"
-                Hwnd       = $hwnd
-                State      = $state
-                Reason     = "verified-present"
-                Diagnostic = $diagnostic
-                Message    = $null
+                Action              = "close-recreate"
+                Hwnd                = $hwnd
+                State               = $state
+                Reason              = "verified-present"
+                Diagnostic          = $diagnostic
+                ProcessId           = if ($null -ne $Observation.PSObject.Properties["ProcessId"]) { [int]$Observation.ProcessId } else { 0 }
+                ProcessStartTimeUtc = if ($null -ne $Observation.PSObject.Properties["ProcessStartTimeUtc"]) { [string]$Observation.ProcessStartTimeUtc } else { "" }
+                Message             = $null
             }
         }
         "missing" {
@@ -502,6 +578,12 @@ function Resolve-DevWSTerminalHwnd {
 
         if ($null -ne $entry -and $entry.hwnd) {
             $candidate = Get-DevWSHwndCandidate -Hwnd ([long]$entry.hwnd) -ExpectedWindowId $entry.windowId
+
+            if ($null -ne $candidate) {
+                $candidate | Add-Member -NotePropertyName ExpectedProcessId -NotePropertyValue ([int]$entry.processId) -Force
+                $candidate | Add-Member -NotePropertyName ExpectedProcessStartTimeUtc -NotePropertyValue ([string]$entry.processStartTimeUtc) -Force
+            }
+
             $selected  = Select-DevWSTerminalHwndCandidate `
                 -Candidates @($candidate) `
                 -WindowId $WindowId `
