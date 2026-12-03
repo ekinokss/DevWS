@@ -124,13 +124,17 @@
                 BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,0,1"
                 Padding="18,12">
             <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <StackPanel Grid.RowSpan="2" Orientation="Horizontal" VerticalAlignment="Center">
                     <Border Width="36" Height="36" CornerRadius="9"
                             Background="{StaticResource AccentDeepBrush}"
                             BorderBrush="{StaticResource AccentDarkBrush}" BorderThickness="1">
@@ -190,7 +194,18 @@
                             <TextBlock Text="Create or update a workspace" FontSize="10" Foreground="#D6F8F4" />
                         </StackPanel>
                     </Button>
-                    <Button Content="Shortcuts" Click="ShortcutsButton_Click"
+                    <Button Content="Save changes" Click="SaveButton_Click"
+                            IsEnabled="{Binding CanPreview}"
+                            ToolTip="{Binding SaveAvailabilityText}"
+                            AutomationProperties.Name="Save workspace" />
+                    <Button Content="Discard" Click="DiscardDraftButton_Click"
+                            Visibility="{Binding CanDiscardDraft, Converter={StaticResource BoolToVisibility}}"
+                            IsEnabled="{Binding IsNotBusy}"
+                            ToolTip="Discard every unsaved change."
+                            AutomationProperties.Name="Discard unsaved changes" />
+                </StackPanel>
+                <StackPanel Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
+<Button Content="Shortcuts" Click="ShortcutsButton_Click"
                             IsEnabled="{Binding CanManageShortcuts}"
                             ToolTip="Manage default-workspace and per-workspace launch shortcuts. Save or discard draft changes first."
                             AutomationProperties.Name="Manage shortcuts" />
@@ -241,16 +256,7 @@
                             </ContextMenu>
                         </Button.ContextMenu>
                     </Button>
-                    <Button Content="Save changes" Click="SaveButton_Click"
-                            IsEnabled="{Binding CanPreview}"
-                            ToolTip="{Binding SaveAvailabilityText}"
-                            AutomationProperties.Name="Save workspace" />
-                    <Button Content="Discard" Click="DiscardDraftButton_Click"
-                            Visibility="{Binding CanDiscardDraft, Converter={StaticResource BoolToVisibility}}"
-                            IsEnabled="{Binding IsNotBusy}"
-                            ToolTip="Discard every unsaved change."
-                            AutomationProperties.Name="Discard unsaved changes" />
-                </StackPanel>
+                    </StackPanel>
             </Grid>
         </Border>
 
@@ -962,3 +968,4 @@
         </Border>
     </Grid>
 </Window>
+
