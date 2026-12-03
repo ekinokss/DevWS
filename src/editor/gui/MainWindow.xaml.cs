@@ -470,6 +470,184 @@ public partial class MainWindow : Window
         return Task.CompletedTask;
     }
 
+    private void ToolsButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { ContextMenu: not null } button)
+        {
+            button.ContextMenu.PlacementTarget = button;
+            button.ContextMenu.IsOpen = true;
+        }
+    }
+
+    private async void HealthCheckMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        await RunDiagnosticCommandAsync(
+            "Installation health",
+            "Running the DevWS installation health check",
+            "Read-only checks of installed files, tasks, protected runtime, configuration and generated hotkeys.",
+            new[] { "doctor" },
+            TimeSpan.FromSeconds(120));
+    }
+
+    private async void LiveStatusMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(CurrentSetId()))
+        {
+            return;
+        }
+
+        await RunDiagnosticCommandAsync(
+            "Live workspace status",
+            $"Live status for '{CurrentSetId()}'",
+            "Read-only observation of managed terminals, applications, host readiness and cwd tracking.",
+            new[] { "status", CurrentSetId() },
+            TimeSpan.FromSeconds(60));
+    }
+
+    private async void MonitorTopologyMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        await RunDiagnosticCommandAsync(
+            "Monitor topology",
+            "Reading monitor topology",
+            "Read-only monitor identities, rectangles, work areas and exact topology fingerprint.",
+            new[] { "monitors" },
+            TimeSpan.FromSeconds(30));
+    }
+
+    private async void EditConfigurationMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (_viewModel.IsDraftDirty || _viewModel.HasDraftConflict)
+        {
+            EditorDialog.ShowInfo(this, "Edit configuration", "Save or discard the current draft before editing the canonical configuration externally.");
+            return;
+        }
+
+        await RunDiagnosticCommandAsync(
+            "Edit configuration",
+            "Safe configuration editing",
+            "The external editor opens a validated copy. Close the editor to validate and commit changes; invalid JSON or schema leaves the canonical file unchanged.",
+            new[] { "edit" },
+            TimeSpan.FromHours(2),
+            reloadAfter: true,
+            successMessage: "Configuration editing session completed.");
+    }
+
+    private void ReloadShortcutsMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        OperationDialog.Run(
+            this,
+            "Reload shortcuts",
+            "Reloading the managed shortcut handler",
+            "Regenerates the derived bindings from canonical configuration and reloads the running customized TerminalShortcut process. It does not start the disabled Startup script.",
+            async (progress, cancellationToken) =>
+            {
+                progress.Report("Reloading TerminalShortcut.ahk...");
+                var result = await _viewModel.ReloadHotkeysAsync();
+
+                if (result is null)
+                {
+                    return new OperationDialogResult(false, _viewModel.ErrorText);
+                }
+
+                if (!result.HotkeysReloaded)
+                {
+                    var warning = string.IsNullOrWhiteSpace(result.Warning)
+                        ? "A replacement AutoHotkey process was not confirmed."
+                        : result.Warning;
+                    progress.Report(warning);
+                    return new OperationDialogResult(false, warning);
+                }
+
+                var message = $"Shortcuts reloaded. AutoHotkey PID {result.OldPid} -> {result.NewPid}.";
+                progress.Report(message);
+
+                if (!string.IsNullOrWhiteSpace(result.Warning))
+                {
+                    progress.Report(result.Warning);
+                }
+
+                return new OperationDialogResult(true, message);
+            });
+    }
+
+    private async void ResetFallbackLayoutMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (_viewModel.IsDraftDirty || _viewModel.HasDraftConflict)
+        {
+            EditorDialog.ShowInfo(this, "Restore fallback layout", "Save or discard the current draft before resetting canonical layout defaults.");
+            return;
+        }
+
+        var confirmed = EditorDialog.ShowConfirm(
+            this,
+            "Restore bundled fallback layout",
+            "Restore universal fallback rectangles for matching items from the bundled default workspace?\n\nDisplay profiles and all other configuration are preserved. No live window is moved.",
+            "Restore fallbacks",
+            "Cancel");
+
+        if (!confirmed)
+        {
+            return;
+        }
+
+        await RunDiagnosticCommandAsync(
+            "Restore fallback layout",
+            "Restoring bundled fallback geometry",
+            "Only universal fallback item.layout rectangles are restored. Display profiles, commands, paths and workspace membership are unchanged.",
+            new[] { "reset-layout", CurrentSetId(), "-Force" },
+            TimeSpan.FromSeconds(60),
+            reloadAfter: true,
+            successMessage: "Bundled fallback layout defaults restored.");
+    }
+
+    private Task RunDiagnosticCommandAsync(
+        string title,
+        string heading,
+        string description,
+        IReadOnlyList<string> arguments,
+        TimeSpan timeout,
+        bool reloadAfter = false,
+        string successMessage = "Command completed.")
+    {
+        var setId = CurrentSetId();
+        var runner = new WorkspaceCommandRunner(
+            PwshLocator.Resolve(),
+            WorkspaceScriptLocator.Resolve(),
+            _viewModel.IsDevelopmentConfig ? _viewModel.ConfigEffectivePath : null);
+
+        OperationDialog.Run(
+            this,
+            title,
+            heading,
+            description,
+            async (progress, cancellationToken) =>
+            {
+                progress.Report($"Running: ws {string.Join(" ", arguments)}");
+                var result = await runner.RunAsync(arguments, timeout, cancellationToken);
+
+                if (!string.IsNullOrWhiteSpace(result.Combined))
+                {
+                    progress.Report(result.Combined);
+                }
+
+                if (!result.Success)
+                {
+                    return new OperationDialogResult(false, $"Command failed with exit code {result.ExitCode}.");
+                }
+
+                if (reloadAfter && !string.IsNullOrWhiteSpace(setId))
+                {
+                    progress.Report("Reloading the saved configuration...");
+                    await _viewModel.LoadAsync(setId);
+                    RefreshAfterAdminChange();
+                }
+
+                return new OperationDialogResult(true, successMessage);
+            });
+
+        return Task.CompletedTask;
+    }
+
     private void ShortcutsButton_Click(object sender, RoutedEventArgs e)
     {
         if (_viewModel.Draft is null || _viewModel.SelectedSet is null)

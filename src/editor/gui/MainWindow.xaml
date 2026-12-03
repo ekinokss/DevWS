@@ -219,6 +219,28 @@
                             </ContextMenu>
                         </Button.ContextMenu>
                     </Button>
+                    <Button Content="Tools" Click="ToolsButton_Click"
+                            ToolTip="Health, live status, monitor topology, configuration editing, shortcut reload and fallback layout reset."
+                            AutomationProperties.Name="Tools">
+                        <Button.ContextMenu>
+                            <ContextMenu>
+                                <MenuItem Header="Installation health check"
+                                          Click="HealthCheckMenuItem_Click" />
+                                <MenuItem Header="Live workspace status"
+                                          Click="LiveStatusMenuItem_Click" />
+                                <MenuItem Header="Monitor topology information"
+                                          Click="MonitorTopologyMenuItem_Click" />
+                                <Separator />
+                                <MenuItem Header="Edit configuration safely..."
+                                          Click="EditConfigurationMenuItem_Click" />
+                                <MenuItem Header="Reload shortcuts"
+                                          Click="ReloadShortcutsMenuItem_Click" />
+                                <Separator />
+                                <MenuItem Header="Restore bundled fallback layout defaults..."
+                                          Click="ResetFallbackLayoutMenuItem_Click" />
+                            </ContextMenu>
+                        </Button.ContextMenu>
+                    </Button>
                     <Button Content="Save changes" Click="SaveButton_Click"
                             IsEnabled="{Binding CanPreview}"
                             ToolTip="{Binding SaveAvailabilityText}"

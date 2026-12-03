@@ -606,6 +606,31 @@ public sealed class RelativeConversionResult
     }
 }
 
+public sealed class ReloadHotkeysResult
+{
+    public bool BindingsChanged { get; init; }
+    public string BindingsPath { get; init; } = "";
+    public bool HotkeysReloaded { get; init; }
+    public int? OldPid { get; init; }
+    public int? NewPid { get; init; }
+    public string Warning { get; init; } = "";
+    public string Message { get; init; } = "";
+
+    public static ReloadHotkeysResult Parse(JsonElement element)
+    {
+        return new ReloadHotkeysResult
+        {
+            BindingsChanged = JsonText.Bool(element, "bindingsChanged"),
+            BindingsPath = JsonText.String(element, "bindingsPath"),
+            HotkeysReloaded = JsonText.Bool(element, "hotkeysReloaded"),
+            OldPid = JsonText.NullableInt(element, "oldPid"),
+            NewPid = JsonText.NullableInt(element, "newPid"),
+            Warning = JsonText.String(element, "warning"),
+            Message = JsonText.String(element, "message")
+        };
+    }
+}
+
 public sealed class ProfileAdminResult
 {
     public bool Saved { get; init; }

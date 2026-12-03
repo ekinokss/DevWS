@@ -14,7 +14,7 @@ $script:MaxRequestBytes = 4194304
 $script:MaxResponseBytes = 16777216
 $script:MaxJsonDepth = 32
 $script:MaxConfigBytes = 4194304
-$script:SupportedOps = @('hello', 'inspect', 'read-config', 'project', 'validate', 'preview', 'convert', 'save', 'set-admin', 'item-admin', 'app-settings', 'profile-admin', 'shortcuts', 'shutdown')
+$script:SupportedOps = @('hello', 'inspect', 'read-config', 'project', 'validate', 'preview', 'convert', 'save', 'set-admin', 'item-admin', 'app-settings', 'profile-admin', 'shortcuts', 'reload-hotkeys', 'shutdown')
 $script:UnsupportedOps = @()
 
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false, $true)
@@ -252,7 +252,7 @@ function Test-EditorParams {
 
     $names = @($Params.PSObject.Properties | ForEach-Object { [string]$_.Name })
 
-    if ($Op -in @('hello', 'inspect', 'shutdown')) {
+    if ($Op -in @('hello', 'inspect', 'shutdown', 'reload-hotkeys')) {
         if ($names.Count -gt 0) {
             return New-EditorError -Code 'request-invalid' -Message "Operation '$Op' does not accept parameters."
         }
@@ -648,7 +648,8 @@ function Write-EditorBindingsState {
         [Parameter(Mandatory)]
         $Config,
         [Parameter(Mandatory)]
-        $Location
+        $Location,
+        [switch]$ForceReload
     )
 
     $result = [ordered]@{
@@ -657,6 +658,8 @@ function Write-EditorBindingsState {
         Path     = $null
         Reloaded = $false
         Warning  = $null
+        OldPid   = $null
+        NewPid   = $null
     }
 
     if (-not [bool]$Location.IsWritable) {
@@ -715,9 +718,11 @@ function Write-EditorBindingsState {
             $result.Written = $true
         }
 
-        if ($result.Written) {
+        if ($result.Written -or $ForceReload) {
             $reload = Restart-EditorTerminalShortcut
             $result.Reloaded = [bool]$reload.Reloaded
+            $result.OldPid = $reload.OldPid
+            $result.NewPid = $reload.NewPid
 
             if (-not [string]::IsNullOrWhiteSpace([string]$reload.Warning)) {
                 $result.Warning = [string]$reload.Warning
@@ -735,6 +740,8 @@ function Restart-EditorTerminalShortcut {
     $result = [ordered]@{
         Reloaded = $false
         Warning  = $null
+        OldPid   = $null
+        NewPid   = $null
     }
 
     try {
@@ -742,16 +749,17 @@ function Restart-EditorTerminalShortcut {
             Where-Object { $_.CommandLine -match 'TerminalShortcut\.ahk' })
 
         if ($candidates.Count -eq 0) {
-            $result.Warning = "Hotkeys were saved; no running TerminalShortcut.ahk process was found to reload."
+            $result.Warning = "No running TerminalShortcut.ahk process was found; the disabled Startup script was not started."
             return [pscustomobject]$result
         }
 
         if ($candidates.Count -gt 1) {
-            $result.Warning = "Hotkeys were saved; multiple TerminalShortcut.ahk processes are running, so no automatic reload was attempted."
+            $result.Warning = "Multiple TerminalShortcut.ahk processes are running, so no automatic reload was attempted."
             return [pscustomobject]$result
         }
 
         $process = $candidates[0]
+        $result.OldPid = [int]$process.ProcessId
         $scriptPath = $null
 
         if ([string]$process.CommandLine -match '"([^"]+\.ahk)"') {
@@ -765,13 +773,13 @@ function Restart-EditorTerminalShortcut {
         }
 
         if ([string]::IsNullOrWhiteSpace($scriptPath) -or -not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
-            $result.Warning = "Hotkeys were saved, but the running TerminalShortcut.ahk script path could not be determined."
+            $result.Warning = "The running TerminalShortcut.ahk script path could not be determined."
             return [pscustomobject]$result
         }
 
         $exePath = [string]$process.ExecutablePath
         if ([string]::IsNullOrWhiteSpace($exePath) -or -not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-            $result.Warning = "Hotkeys were saved, but the AutoHotkey executable path could not be determined."
+            $result.Warning = "The AutoHotkey executable path could not be determined."
             return [pscustomobject]$result
         }
 
@@ -782,11 +790,24 @@ function Restart-EditorTerminalShortcut {
         $startInfo.UseShellExecute = $false
         $startInfo.CreateNoWindow = $true
         [void][System.Diagnostics.Process]::Start($startInfo)
-        Start-Sleep -Milliseconds 600
-        $result.Reloaded = $true
+
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while ([DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 300
+            $after = @(Get-CimInstance Win32_Process -Filter "Name='AutoHotkey64.exe' OR Name='AutoHotkey32.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -match 'TerminalShortcut\.ahk' })
+
+            if ($after.Count -eq 1 -and [int]$after[0].ProcessId -ne [int]$result.OldPid) {
+                $result.NewPid = [int]$after[0].ProcessId
+                $result.Reloaded = $true
+                return [pscustomobject]$result
+            }
+        }
+
+        $result.Warning = "AutoHotkey was started, but a replacement TerminalShortcut.ahk process was not confirmed."
     }
     catch {
-        $result.Warning = "Hotkeys were saved, but TerminalShortcut.ahk could not be reloaded: $($_.Exception.Message)"
+        $result.Warning = "TerminalShortcut.ahk could not be reloaded: $($_.Exception.Message)"
     }
 
     return [pscustomobject]$result
@@ -2135,6 +2156,36 @@ function Invoke-EditorOperation {
                     hotkeysReloaded = [bool]$bindingsState.Reloaded
                     warning         = [string]$bindingsState.Warning
                     message         = "Shortcuts saved."
+                }
+                Warnings    = @()
+                ErrorObject = $null
+            }
+        }
+
+        'reload-hotkeys' {
+            $snapshot = Read-EditorConfigSnapshot -StartPath $editorRoot -MaxBytes $script:MaxConfigBytes
+
+            if (-not $snapshot.Ok) {
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code $snapshot.Code -Message $snapshot.Message }
+            }
+
+            if (-not $snapshot.Valid) {
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code 'config-invalid' -Message $snapshot.ValidationError }
+            }
+
+            $state = Write-EditorBindingsState -Config $snapshot.Config -Location $snapshot.Location -ForceReload
+
+            return [pscustomobject]@{
+                Ok          = $true
+                Result      = [pscustomobject][ordered]@{
+                    saved           = $false
+                    bindingsChanged = [bool]$state.Written
+                    bindingsPath    = [string]$state.Path
+                    hotkeysReloaded = [bool]$state.Reloaded
+                    oldPid          = $state.OldPid
+                    newPid          = $state.NewPid
+                    warning         = [string]$state.Warning
+                    message         = if ($state.Reloaded) { "Shortcuts reloaded and the replacement AutoHotkey process was confirmed." } else { "Shortcut reload was not confirmed." }
                 }
                 Warnings    = @()
                 ErrorObject = $null

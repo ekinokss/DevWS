@@ -252,6 +252,15 @@ public sealed class EditorSession : IDisposable
         return result;
     }
 
+    public async Task<ReloadHotkeysResult> ReloadHotkeysAsync(CancellationToken cancellationToken = default)
+    {
+        var response = await _client
+            .SendAsync("reload-hotkeys", EmptyParameters, cancellationToken)
+            .ConfigureAwait(false);
+
+        return ReloadHotkeysResult.Parse(response.Result);
+    }
+
     public async Task<ProfileListResult> GetProfilesAsync(
         string setId,
         string baseSha256,

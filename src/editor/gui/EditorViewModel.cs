@@ -827,6 +827,38 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         }
     }
 
+    public async Task<ReloadHotkeysResult?> ReloadHotkeysAsync()
+    {
+        if (IsDevelopmentConfig)
+        {
+            SetEditError("Shortcut reload requires the canonical installed configuration.");
+            return null;
+        }
+
+        ReloadHotkeysResult? result = null;
+        SetBusy(true);
+        ClearError();
+
+        try
+        {
+            result = await _session.ReloadHotkeysAsync(_lifetime.Token);
+            _statusMessage = string.IsNullOrWhiteSpace(result.Warning)
+                ? result.Message
+                : $"{result.Message} {result.Warning}";
+            OnPropertyChanged(nameof(StatusMessage));
+        }
+        catch (Exception ex)
+        {
+            SetError(ex);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+
+        return result;
+    }
+
     public async Task<ProfileListResult?> LoadProfilesAsync()
     {
         if (_draft is null || SelectedSet is null)
