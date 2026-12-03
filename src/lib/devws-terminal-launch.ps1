@@ -157,7 +157,8 @@ function Get-DevWSConfiguredTabRuntimeMapping {
         [Parameter(Mandatory)][string]$WindowId,
         [Parameter(Mandatory)][int]$ConfiguredTabCount,
         [AllowEmptyCollection()][string[]]$StoredRuntimeIds = @(),
-        [AllowEmptyCollection()][object[]]$Entries = @()
+        [AllowEmptyCollection()][object[]]$Entries = @(),
+        [bool]$RuntimeReadComplete = $true
     )
 
     $entryList = @($Entries)
@@ -169,6 +170,31 @@ function Get-DevWSConfiguredTabRuntimeMapping {
 
     $stored = @($StoredRuntimeIds | ForEach-Object { [string]$_ })
     $useStored = (@($stored).Count -gt 0)
+
+    if ($useStored -and -not $RuntimeReadComplete) {
+        # An incomplete tab read must not look like removal. Preserve every
+        # stored configured-slot id exactly; the caller can decide whether the
+        # operation (for example destructive reset finalization) can continue.
+        $preserved = [string[]]::new([Math]::Max(0, $ConfiguredTabCount))
+
+        for ($i = 0; $i -lt $ConfiguredTabCount; $i++) {
+            if ($i -lt $stored.Count) {
+                $preserved[$i] = [string]$stored[$i]
+            }
+        }
+
+        return [pscustomobject]@{
+            Ok                         = $true
+            Complete                   = $false
+            Mapping                    = @($preserved)
+            MatchedConfiguredCount     = @($preserved | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
+            MissingConfiguredIndexes   = @()
+            DuplicateConfiguredIndexes = @()
+            UnverifiedConfiguredIndexes = @()
+            ExtraRuntimeIds            = @()
+            Source                     = "stored-preserved"
+        }
+    }
 
     if ($useStored) {
         $storedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
@@ -218,6 +244,7 @@ function Get-DevWSConfiguredTabRuntimeMapping {
 
         return [pscustomobject]@{
             Ok                         = ($duplicates.Count -eq 0)
+            Complete                   = $RuntimeReadComplete
             Mapping                    = @($mapping)
             MatchedConfiguredCount     = @($mapping | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
             MissingConfiguredIndexes   = @($missing.ToArray())
@@ -281,6 +308,7 @@ function Get-DevWSConfiguredTabRuntimeMapping {
 
     return [pscustomobject]@{
         Ok                         = ($managedCount -gt 0 -and $duplicates.Count -eq 0 -and $unverified.Count -eq 0)
+        Complete                   = $true
         Mapping                    = @($mapping)
         MatchedConfiguredCount     = @($mapping | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
         MissingConfiguredIndexes   = @($missing.ToArray())
@@ -708,7 +736,8 @@ function Get-DevWSTerminalPresenceSnapshot {
                                 -WindowId $windowId `
                                 -ConfiguredTabCount (@($terminal.tabs).Count) `
                                 -StoredRuntimeIds $storedTabRuntimeIds `
-                                -Entries $runtimeEntries.ToArray()
+                                -Entries $runtimeEntries.ToArray() `
+                                -RuntimeReadComplete ([int]$runtime.RuntimeIdFailures -eq 0)
 
                             $classify[$index] = [pscustomobject]@{
                                 State                 = "present"

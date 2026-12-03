@@ -314,29 +314,48 @@ function Reset-DevWSTerminal {
     }
 
     # Preserve the creation-time configured order even if the user reordered
-    # tabs before this finalization read. A changed set is not persisted.
+    # tabs before this finalization read. Lifetime identity and configured-tab
+    # mapping are mandatory here: a failed re-read must stop before movement or
+    # StatePublisher rather than persisting an unverified identity.
     if (-not [string]::IsNullOrWhiteSpace($createdRuntimeId)) {
         $currentRuntime = Get-DevWSTerminalRuntimeIdentity -Hwnd $hwnd
 
-        if ($null -ne $currentRuntime -and [bool]$currentRuntime.Ok -and
-            [string]$currentRuntime.WindowRuntimeId -ceq $createdRuntimeId -and
-            [int]$currentRuntime.RuntimeIdFailures -eq 0) {
-            $currentEntries = [System.Collections.Generic.List[object]]::new()
-
-            foreach ($currentId in @($currentRuntime.TabRuntimeIds)) {
-                $currentEntries.Add([pscustomobject]@{ RuntimeId = [string]$currentId; Name = "" }) | Out-Null
-            }
-
-            $currentMapping = Get-DevWSConfiguredTabRuntimeMapping `
-                -WindowId $windowId `
-                -ConfiguredTabCount $configuredCount `
-                -StoredRuntimeIds $createdTabRuntimeIds `
-                -Entries $currentEntries.ToArray()
-
-            if ([bool]$currentMapping.Ok -and [int]$currentMapping.MatchedConfiguredCount -eq $configuredCount) {
-                $createdTabRuntimeIds = @($currentMapping.Mapping)
-            }
+        if ($null -eq $currentRuntime -or -not [bool]$currentRuntime.Ok) {
+            $kind = if ($null -ne $currentRuntime.PSObject.Properties["ErrorKind"]) { [string]$currentRuntime.ErrorKind } else { "unreadable" }
+            throw "Terminal '$terminalId' ($windowId) was recreated but its window lifetime identity could not be re-read ($kind); refusing to move or publish runtime state."
         }
+
+        if ([string]$currentRuntime.WindowRuntimeId -cne $createdRuntimeId) {
+            throw "Terminal '$terminalId' ($windowId) was recreated but its window lifetime identity changed before finalization; refusing to move or publish runtime state."
+        }
+
+        if ([int]$currentRuntime.RuntimeIdFailures -gt 0) {
+            throw "Terminal '$terminalId' ($windowId) was recreated but $($currentRuntime.RuntimeIdFailures) tab lifetime id(s) were unreadable; refusing to move or publish runtime state."
+        }
+
+        if ([int]$currentRuntime.TabCount -ne $configuredCount) {
+            throw "Terminal '$terminalId' ($windowId) was recreated but reports $($currentRuntime.TabCount) tabs for $configuredCount configured tabs; refusing to move or publish runtime state."
+        }
+
+        $currentEntries = [System.Collections.Generic.List[object]]::new()
+
+        foreach ($currentId in @($currentRuntime.TabRuntimeIds)) {
+            $currentEntries.Add([pscustomobject]@{ RuntimeId = [string]$currentId; Name = "" }) | Out-Null
+        }
+
+        $currentMapping = Get-DevWSConfiguredTabRuntimeMapping `
+            -WindowId $windowId `
+            -ConfiguredTabCount $configuredCount `
+            -StoredRuntimeIds $createdTabRuntimeIds `
+            -Entries $currentEntries.ToArray()
+
+        if (-not [bool]$currentMapping.Ok -or
+            -not [bool]$currentMapping.Complete -or
+            [int]$currentMapping.MatchedConfiguredCount -ne $configuredCount) {
+            throw "Terminal '$terminalId' ($windowId) was recreated but its configured-tab lifetime mapping could not be verified; refusing to move or publish runtime state."
+        }
+
+        $createdTabRuntimeIds = @($currentMapping.Mapping)
     }
 
     # Movement uses the FROZEN normal-side placement; an unreachable fallback

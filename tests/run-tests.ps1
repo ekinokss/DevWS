@@ -5808,6 +5808,15 @@ try {
         Assert-Equal $false ([bool]$duplicate.Ok) "duplicate runtime ids are not persisted"
         Assert-Equal "0" (@($duplicate.DuplicateConfiguredIndexes) -join ",") "duplicate configured index is reported"
 
+        $incomplete = Get-DevWSConfiguredTabRuntimeMapping -WindowId "W" -ConfiguredTabCount 3 -StoredRuntimeIds $stored -RuntimeReadComplete $false -Entries @(
+            [pscustomobject]@{ RuntimeId = "R2"; Name = "" },
+            [pscustomobject]@{ RuntimeId = "R0"; Name = "" }
+        )
+        Assert-Equal $true ([bool]$incomplete.Ok) "incomplete read is preserved, not treated as removal"
+        Assert-Equal $false ([bool]$incomplete.Complete) "incomplete read is explicitly marked incomplete"
+        Assert-Equal "R0,R1,R2" (@($incomplete.Mapping) -join ",") "stored configured ids survive an incomplete read"
+        Assert-Equal 0 (@($incomplete.MissingConfiguredIndexes).Count) "unreadable tabs are not reported as removed"
+
         $titleMapped = Get-DevWSConfiguredTabRuntimeMapping -WindowId "W" -ConfiguredTabCount 3 -Entries @(
             [pscustomobject]@{ RuntimeId = "T2"; Name = "W#DevWS:2" },
             [pscustomobject]@{ RuntimeId = "T0"; Name = "W" }
@@ -7253,6 +7262,15 @@ try {
         Assert-True ($updateIndex -gt $recoveryIndex) "runtime state is published only after identity recovery"
         Assert-Equal 1 ([regex]::Matches($source, 'Close-DevWSWindowHwnd').Count) "there is exactly one destructive close primitive"
         Assert-Equal 1 ([regex]::Matches($source, '& \$CloseProvider').Count) "there is exactly one destructive close call site"
+
+        $finalRuntimeIndex = $source.IndexOf('$currentRuntime = Get-DevWSTerminalRuntimeIdentity')
+        $finalMoveIndex    = $source.IndexOf('Move-DevWSWindowHwnd', $finalRuntimeIndex)
+        $finalPublishIndex = $source.IndexOf('& $StatePublisher', $finalRuntimeIndex)
+
+        Assert-True ($finalRuntimeIndex -gt $recoveryIndex) "final window lifetime verification follows recreation"
+        Assert-True ($finalMoveIndex -gt $finalRuntimeIndex) "movement follows final lifetime verification"
+        Assert-True ($finalPublishIndex -gt $finalRuntimeIndex) "runtime publication follows final lifetime verification"
+        Assert-True ([regex]::Matches($source.Substring($finalRuntimeIndex, $finalMoveIndex - $finalRuntimeIndex), 'refusing to move or publish runtime state').Count -ge 4) "failed final lifetime or tab mapping verification throws before side effects"
     }
 
     Test-Case "reset preflight accepts only verified present or genuine missing" {
