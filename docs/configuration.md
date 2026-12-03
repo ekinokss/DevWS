@@ -179,6 +179,8 @@ configured tab:
 - each configured tab's UI Automation tab runtime id is stored in configured order. Tab
   attribution, `activeTab` selection and capture prefer these ids; visible titles are only a
   legacy fallback for older windows that still expose the canonical managed title family.
+  Reordering preserves the stored index associations; closing a configured tab leaves its
+  slot empty, and an added tab is treated as unmanaged rather than renumbering the rest.
 - a newly created or recreated window is adopted only after a GUID-titled locator tab proves
   that the requested `wt -w` window received the launch and that the window is new. A plain
   HWND-set difference is never accepted as launch identity.

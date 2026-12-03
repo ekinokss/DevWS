@@ -143,6 +143,154 @@ function Get-DevWSTerminalWindowSnapshot {
     return $entries.ToArray()
 }
 
+function Get-DevWSConfiguredTabRuntimeMapping {
+    # Map live tab runtime ids back onto the configured tab index space.
+    #
+    # StoredRuntimeIds (when present) is authoritative and already in
+    # configured order. The helper preserves those associations across visual
+    # reordering and returns empty slots for removed tabs; it never renumbers
+    # by current position. Without stored ids, the legacy canonical managed
+    # titles provide the configured index for each tab. Ambiguous/unreadable
+    # title attribution is reported as not verified so callers preserve the
+    # previous state instead of persisting a guessed mapping.
+    param(
+        [Parameter(Mandatory)][string]$WindowId,
+        [Parameter(Mandatory)][int]$ConfiguredTabCount,
+        [AllowEmptyCollection()][string[]]$StoredRuntimeIds = @(),
+        [AllowEmptyCollection()][object[]]$Entries = @()
+    )
+
+    $entryList = @($Entries)
+    $mapping = [string[]]::new([Math]::Max(0, $ConfiguredTabCount))
+    $missing = [System.Collections.Generic.List[int]]::new()
+    $duplicates = [System.Collections.Generic.List[int]]::new()
+    $unverified = [System.Collections.Generic.List[int]]::new()
+    $extra = [System.Collections.Generic.List[string]]::new()
+
+    $stored = @($StoredRuntimeIds | ForEach-Object { [string]$_ })
+    $useStored = (@($stored).Count -gt 0)
+
+    if ($useStored) {
+        $storedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        $currentCounts = @{}
+
+        foreach ($id in $stored) {
+            if (-not [string]::IsNullOrWhiteSpace($id)) {
+                [void]$storedSet.Add($id)
+            }
+        }
+
+        foreach ($entry in $entryList) {
+            $id = if ($null -ne $entry -and $null -ne $entry.PSObject.Properties["RuntimeId"]) { [string]$entry.RuntimeId } else { "" }
+
+            if (-not [string]::IsNullOrWhiteSpace($id)) {
+                if (-not $currentCounts.ContainsKey($id)) { $currentCounts[$id] = 0 }
+                $currentCounts[$id]++
+            }
+        }
+
+        for ($i = 0; $i -lt $ConfiguredTabCount; $i++) {
+            $id = if ($i -lt $stored.Count) { [string]$stored[$i] } else { "" }
+
+            if ([string]::IsNullOrWhiteSpace($id)) {
+                $missing.Add($i) | Out-Null
+                continue
+            }
+
+            $count = if ($currentCounts.ContainsKey($id)) { [int]$currentCounts[$id] } else { 0 }
+
+            if ($count -eq 1) {
+                $mapping[$i] = $id
+            }
+            elseif ($count -eq 0) {
+                $missing.Add($i) | Out-Null
+            }
+            else {
+                $duplicates.Add($i) | Out-Null
+            }
+        }
+
+        foreach ($id in @($currentCounts.Keys)) {
+            if (-not $storedSet.Contains([string]$id)) {
+                $extra.Add([string]$id) | Out-Null
+            }
+        }
+
+        return [pscustomobject]@{
+            Ok                         = ($duplicates.Count -eq 0)
+            Mapping                    = @($mapping)
+            MatchedConfiguredCount     = @($mapping | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
+            MissingConfiguredIndexes   = @($missing.ToArray())
+            DuplicateConfiguredIndexes = @($duplicates.ToArray())
+            UnverifiedConfiguredIndexes = @($unverified.ToArray())
+            ExtraRuntimeIds            = @($extra.ToArray())
+            Source                     = "stored"
+        }
+    }
+
+    $byIndex = @{}
+    $managedCount = 0
+
+    foreach ($entry in $entryList) {
+        if ($null -eq $entry) {
+            continue
+        }
+
+        $name = if ($null -ne $entry.PSObject.Properties["Name"]) { [string]$entry.Name } else { "" }
+        $id   = if ($null -ne $entry.PSObject.Properties["RuntimeId"]) { [string]$entry.RuntimeId } else { "" }
+
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            continue
+        }
+
+        $resolved = Resolve-DevWSTerminalTabTitle -WindowId $WindowId -Title $name
+
+        if (-not [bool]$resolved.IsManaged) {
+            continue
+        }
+
+        $managedCount++
+        $configured = [int]$resolved.TabIndex
+
+        if ($configured -lt 0 -or $configured -ge $ConfiguredTabCount) {
+            $extra.Add($id) | Out-Null
+            continue
+        }
+
+        if ([string]::IsNullOrWhiteSpace($id)) {
+            $unverified.Add($configured) | Out-Null
+            continue
+        }
+
+        if ($byIndex.ContainsKey($configured)) {
+            $duplicates.Add($configured) | Out-Null
+            continue
+        }
+
+        $byIndex[$configured] = $id
+    }
+
+    for ($i = 0; $i -lt $ConfiguredTabCount; $i++) {
+        if ($byIndex.ContainsKey($i)) {
+            $mapping[$i] = [string]$byIndex[$i]
+        }
+        else {
+            $missing.Add($i) | Out-Null
+        }
+    }
+
+    return [pscustomobject]@{
+        Ok                         = ($managedCount -gt 0 -and $duplicates.Count -eq 0 -and $unverified.Count -eq 0)
+        Mapping                    = @($mapping)
+        MatchedConfiguredCount     = @($mapping | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
+        MissingConfiguredIndexes   = @($missing.ToArray())
+        DuplicateConfiguredIndexes = @($duplicates.ToArray())
+        UnverifiedConfiguredIndexes = @($unverified.ToArray())
+        ExtraRuntimeIds            = @($extra.ToArray())
+        Source                     = "title"
+    }
+}
+
 function New-DevWSTerminalPlanRecord {
     # One terminal plan record, built once with final values. ApplyGeometry
     # and Layout are the FROZEN placement decision for this record: production
@@ -544,6 +692,24 @@ function Get-DevWSTerminalPresenceSnapshot {
                     if ($exists -and $classOk -and (Test-DevWSProcessNameIsWindowsTerminal -ProcessName $procName) -and
                         $null -ne $runtime -and [bool]$runtime.Ok -and $processMatches) {
                         if ([string]$runtime.WindowRuntimeId -ceq $entryRuntimeId) {
+                            $storedTabRuntimeIds = if ($null -ne $entry.PSObject.Properties["tabRuntimeIds"]) { @($entry.tabRuntimeIds) } else { @() }
+                            $runtimeTabIds = if ($null -ne $runtime.PSObject.Properties["TabRuntimeIds"]) { @($runtime.TabRuntimeIds) } else { @() }
+                            $runtimeTabNames = if ($null -ne $runtime.PSObject.Properties["TabNames"]) { @($runtime.TabNames) } else { @() }
+                            $runtimeEntries = [System.Collections.Generic.List[object]]::new()
+
+                            for ($tabIndex = 0; $tabIndex -lt @($runtimeTabIds).Count; $tabIndex++) {
+                                $runtimeEntries.Add([pscustomobject]@{
+                                    RuntimeId = [string]$runtimeTabIds[$tabIndex]
+                                    Name      = if ($tabIndex -lt @($runtimeTabNames).Count) { [string]$runtimeTabNames[$tabIndex] } else { "" }
+                                }) | Out-Null
+                            }
+
+                            $mapping = Get-DevWSConfiguredTabRuntimeMapping `
+                                -WindowId $windowId `
+                                -ConfiguredTabCount (@($terminal.tabs).Count) `
+                                -StoredRuntimeIds $storedTabRuntimeIds `
+                                -Entries $runtimeEntries.ToArray()
+
                             $classify[$index] = [pscustomobject]@{
                                 State                 = "present"
                                 Source                = "state"
@@ -552,7 +718,7 @@ function Get-DevWSTerminalPresenceSnapshot {
                                 ProcessId             = if ($null -ne $identity) { [int]$identity.ProcessId } else { 0 }
                                 ProcessStartTimeUtc   = if ($null -ne $identity) { [string]$identity.ProcessStartTimeUtc } else { "" }
                                 WindowRuntimeId       = [string]$runtime.WindowRuntimeId
-                                TabRuntimeIds         = @($runtime.TabRuntimeIds)
+                                TabRuntimeIds         = if ([bool]$mapping.Ok) { @($mapping.Mapping) } else { @() }
                                 WindowRuntimeVerified = $true
                                 TitleFamilyVerified   = $false
                             }
@@ -683,13 +849,40 @@ function Get-DevWSTerminalPresenceSnapshot {
                         $selected = Select-DevWSTerminalHwndCandidate -Candidates @($candidate) -WindowId $windowId -RequireProcess
 
                         if ($null -ne $selected) {
+                            $runtimeForTitle = & $RuntimeIdentityProvider $hwnd
+                            $titleRuntimeId = ""
+                            $titleTabRuntimeIds = @()
+
+                            if ($null -ne $runtimeForTitle -and [bool]$runtimeForTitle.Ok -and [int]$runtimeForTitle.NameReadFailures -eq 0) {
+                                $titleEntries = [System.Collections.Generic.List[object]]::new()
+                                $titleTabIds = @($runtimeForTitle.TabRuntimeIds)
+                                $titleNames = @($runtimeForTitle.TabNames)
+
+                                for ($tabIndex = 0; $tabIndex -lt @($titleTabIds).Count; $tabIndex++) {
+                                    $titleEntries.Add([pscustomobject]@{
+                                        RuntimeId = [string]$titleTabIds[$tabIndex]
+                                        Name      = if ($tabIndex -lt @($titleNames).Count) { [string]$titleNames[$tabIndex] } else { "" }
+                                    }) | Out-Null
+                                }
+
+                                $titleMapping = Get-DevWSConfiguredTabRuntimeMapping `
+                                    -WindowId $windowId `
+                                    -ConfiguredTabCount (@($terminal.tabs).Count) `
+                                    -Entries $titleEntries.ToArray()
+
+                                if ([bool]$titleMapping.Ok) {
+                                    $titleRuntimeId = [string]$runtimeForTitle.WindowRuntimeId
+                                    $titleTabRuntimeIds = @($titleMapping.Mapping)
+                                }
+                            }
+
                             $classification = [pscustomobject]@{
                                 State                 = "present"
                                 Source                = "state"
                                 Hwnd                  = $hwnd
                                 Diagnostic            = $null
-                                WindowRuntimeId       = ""
-                                TabRuntimeIds         = @()
+                                WindowRuntimeId       = $titleRuntimeId
+                                TabRuntimeIds         = $titleTabRuntimeIds
                                 WindowRuntimeVerified = $false
                                 TitleFamilyVerified   = $true
                             }
@@ -818,13 +1011,41 @@ function Get-DevWSTerminalPresenceSnapshot {
                 })
 
                 if ($eligible.Count -eq 1) {
+                    $snapshotHwnd = [long]$eligible[0].Hwnd
+                    $snapshotRuntime = & $RuntimeIdentityProvider $snapshotHwnd
+                    $snapshotRuntimeId = ""
+                    $snapshotTabRuntimeIds = @()
+
+                    if ($null -ne $snapshotRuntime -and [bool]$snapshotRuntime.Ok -and [int]$snapshotRuntime.NameReadFailures -eq 0) {
+                        $snapshotEntries = [System.Collections.Generic.List[object]]::new()
+                        $snapshotTabIds = @($snapshotRuntime.TabRuntimeIds)
+                        $snapshotNames = @($snapshotRuntime.TabNames)
+
+                        for ($tabIndex = 0; $tabIndex -lt @($snapshotTabIds).Count; $tabIndex++) {
+                            $snapshotEntries.Add([pscustomobject]@{
+                                RuntimeId = [string]$snapshotTabIds[$tabIndex]
+                                Name      = if ($tabIndex -lt @($snapshotNames).Count) { [string]$snapshotNames[$tabIndex] } else { "" }
+                            }) | Out-Null
+                        }
+
+                        $snapshotMapping = Get-DevWSConfiguredTabRuntimeMapping `
+                            -WindowId $windowId `
+                            -ConfiguredTabCount (@($terminal.tabs).Count) `
+                            -Entries $snapshotEntries.ToArray()
+
+                        if ([bool]$snapshotMapping.Ok) {
+                            $snapshotRuntimeId = [string]$snapshotRuntime.WindowRuntimeId
+                            $snapshotTabRuntimeIds = @($snapshotMapping.Mapping)
+                        }
+                    }
+
                     $classify[$index] = [pscustomobject]@{
                         State                 = "present"
                         Source                = "snapshot"
-                        Hwnd                  = [long]$eligible[0].Hwnd
+                        Hwnd                  = $snapshotHwnd
                         Diagnostic            = $null
-                        WindowRuntimeId       = ""
-                        TabRuntimeIds         = @()
+                        WindowRuntimeId       = $snapshotRuntimeId
+                        TabRuntimeIds         = $snapshotTabRuntimeIds
                         WindowRuntimeVerified = $false
                         TitleFamilyVerified   = $true
                     }
@@ -1697,11 +1918,28 @@ function Complete-DevWSTerminalLaunchPlan {
 
             if ([string]::IsNullOrWhiteSpace($updateRuntimeId) -and [bool]$record.TitleFamilyVerified) {
                 $runtime = Get-DevWSTerminalRuntimeIdentity -Hwnd ([long]$record.Hwnd)
-                $configuredCount = @($record.Terminal.tabs).Count
 
-                if ($null -ne $runtime -and [bool]$runtime.Ok -and [int]$runtime.TabCount -eq $configuredCount -and [int]$runtime.RuntimeIdFailures -eq 0) {
-                    $updateRuntimeId = [string]$runtime.WindowRuntimeId
-                    $updateTabRuntimeIds = @($runtime.TabRuntimeIds)
+                if ($null -ne $runtime -and [bool]$runtime.Ok -and [int]$runtime.NameReadFailures -eq 0) {
+                    $enrichEntries = [System.Collections.Generic.List[object]]::new()
+                    $enrichIds = @($runtime.TabRuntimeIds)
+                    $enrichNames = @($runtime.TabNames)
+
+                    for ($tabIndex = 0; $tabIndex -lt @($enrichIds).Count; $tabIndex++) {
+                        $enrichEntries.Add([pscustomobject]@{
+                            RuntimeId = [string]$enrichIds[$tabIndex]
+                            Name      = if ($tabIndex -lt @($enrichNames).Count) { [string]$enrichNames[$tabIndex] } else { "" }
+                        }) | Out-Null
+                    }
+
+                    $mapping = Get-DevWSConfiguredTabRuntimeMapping `
+                        -WindowId ([string]$record.WindowId) `
+                        -ConfiguredTabCount (@($record.Terminal.tabs).Count) `
+                        -Entries $enrichEntries.ToArray()
+
+                    if ([bool]$mapping.Ok) {
+                        $updateRuntimeId = [string]$runtime.WindowRuntimeId
+                        $updateTabRuntimeIds = @($mapping.Mapping)
+                    }
                 }
             }
 
@@ -1786,7 +2024,26 @@ function Complete-DevWSTerminalLaunchPlan {
                         continue
                     }
 
-                    $kickTabRuntimeIds = @($runtime.TabRuntimeIds)
+                    $currentEntries = [System.Collections.Generic.List[object]]::new()
+
+                    foreach ($currentId in @($runtime.TabRuntimeIds)) {
+                        $currentEntries.Add([pscustomobject]@{ RuntimeId = [string]$currentId; Name = "" }) | Out-Null
+                    }
+
+                    $creationMapping = Get-DevWSConfiguredTabRuntimeMapping `
+                        -WindowId $windowId `
+                        -ConfiguredTabCount $configuredCount `
+                        -StoredRuntimeIds $kickTabRuntimeIds `
+                        -Entries $currentEntries.ToArray()
+
+                    if (-not [bool]$creationMapping.Ok -or [int]$creationMapping.MatchedConfiguredCount -ne $configuredCount) {
+                        $failures.Add([pscustomobject]@{ Order = [int]$record.Order; TerminalId = [string]$record.TerminalId; Ref = $ref; Message = "the created window no longer contains every configured tab lifetime id; refusing to persist a partial or reordered mapping." }) | Out-Null
+                        continue
+                    }
+
+                    # Keep the creation-time configured-order mapping. A later
+                    # visual reorder must not renumber configured tabs.
+                    $kickTabRuntimeIds = @($creationMapping.Mapping)
                 }
                 else {
                     $read = Read-DevWSTerminalHwndTabs -Hwnd $hwnd

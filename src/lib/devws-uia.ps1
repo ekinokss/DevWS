@@ -255,8 +255,10 @@ function Get-DevWSTerminalRuntimeIdentity {
         Hwnd              = [long]$Hwnd
         WindowRuntimeId   = ""
         TabRuntimeIds     = @()
+        TabNames          = @()
         TabCount          = 0
         RuntimeIdFailures = 0
+        NameReadFailures  = 0
         Complete          = $false
         ErrorKind         = "none"
         Error             = $null
@@ -357,8 +359,11 @@ function Get-DevWSTerminalRuntimeIdentity {
     }
 
     $tabRuntimeIds = [System.Collections.Generic.List[string]]::new()
+    $tabNames = [System.Collections.Generic.List[string]]::new()
     $failures = 0
+    $nameFailures = 0
     $firstError = $null
+    $firstNameError = $null
 
     for ($i = 0; $i -lt $tabCount; $i++) {
         $tab = $null
@@ -368,14 +373,18 @@ function Get-DevWSTerminalRuntimeIdentity {
         }
         catch {
             $failures++
+            $nameFailures++
             if ($null -eq $firstError) { $firstError = $_ }
             $tabRuntimeIds.Add("") | Out-Null
+            $tabNames.Add("") | Out-Null
             continue
         }
 
         if ($null -eq $tab) {
             $failures++
+            $nameFailures++
             $tabRuntimeIds.Add("") | Out-Null
+            $tabNames.Add("") | Out-Null
             continue
         }
 
@@ -388,13 +397,26 @@ function Get-DevWSTerminalRuntimeIdentity {
         else {
             $tabRuntimeIds.Add([string]$runtimeId) | Out-Null
         }
+
+        $nameInfo = Get-DevWSTabElementName -Element $tab
+
+        if ($nameInfo.Ok -and -not [string]::IsNullOrWhiteSpace([string]$nameInfo.Name)) {
+            $tabNames.Add([string]$nameInfo.Name) | Out-Null
+        }
+        else {
+            $nameFailures++
+            if ($null -eq $firstNameError) { $firstNameError = $nameInfo.Error }
+            $tabNames.Add("") | Out-Null
+        }
     }
 
     $result.Ok                = $true
     $result.WindowRuntimeId   = [string]$windowRuntimeId
     $result.TabRuntimeIds     = @($tabRuntimeIds.ToArray())
+    $result.TabNames          = @($tabNames.ToArray())
     $result.TabCount          = $tabCount
     $result.RuntimeIdFailures = $failures
+    $result.NameReadFailures  = $nameFailures
     $result.Complete          = ($failures -eq 0)
     $result.ErrorKind         = if ($failures -eq 0) { "none" } else { "tab-runtime-id-read-failed" }
     $result.Error              = Get-DevWSUiaErrorText -Error $firstError

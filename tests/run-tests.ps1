@@ -5769,6 +5769,93 @@ try {
         Assert-Equal $false ([bool]$legacyProcessOnly.Terminals[0].TitleFamilyVerified) "process-only presence is not title-verified"
     }
 
+    Test-Case "configured tab mapping preserves configured order across reorder, removal and insertion" {
+        $stored = @("R0", "R1", "R2")
+
+        $reordered = Get-DevWSConfiguredTabRuntimeMapping -WindowId "W" -ConfiguredTabCount 3 -StoredRuntimeIds $stored -Entries @(
+            [pscustomobject]@{ RuntimeId = "R2"; Name = "app title" },
+            [pscustomobject]@{ RuntimeId = "R0"; Name = "custom title" },
+            [pscustomobject]@{ RuntimeId = "R1"; Name = "workspace title" }
+        )
+        Assert-Equal $true ([bool]$reordered.Ok) "reordered tabs still map"
+        Assert-Equal "R0,R1,R2" (@($reordered.Mapping) -join ",") "configured order is preserved, not visual order"
+        Assert-Equal 0 (@($reordered.MissingConfiguredIndexes).Count) "no missing configured tabs"
+        Assert-Equal 0 (@($reordered.ExtraRuntimeIds).Count) "no extra tabs"
+
+        $removed = Get-DevWSConfiguredTabRuntimeMapping -WindowId "W" -ConfiguredTabCount 3 -StoredRuntimeIds $stored -Entries @(
+            [pscustomobject]@{ RuntimeId = "R2"; Name = "" },
+            [pscustomobject]@{ RuntimeId = "R0"; Name = "" }
+        )
+        Assert-Equal $true ([bool]$removed.Ok) "a removed tab leaves a verified partial mapping"
+        Assert-Equal "R0,,R2" (@($removed.Mapping) -join ",") "missing configured index keeps its slot and never renumbers"
+        Assert-Equal "1" (@($removed.MissingConfiguredIndexes) -join ",") "missing configured index is reported"
+
+        $inserted = Get-DevWSConfiguredTabRuntimeMapping -WindowId "W" -ConfiguredTabCount 3 -StoredRuntimeIds $stored -Entries @(
+            [pscustomobject]@{ RuntimeId = "R9"; Name = "new user tab" },
+            [pscustomobject]@{ RuntimeId = "R1"; Name = "" },
+            [pscustomobject]@{ RuntimeId = "R2"; Name = "" },
+            [pscustomobject]@{ RuntimeId = "R0"; Name = "" }
+        )
+        Assert-Equal "R0,R1,R2" (@($inserted.Mapping) -join ",") "an inserted tab never shifts configured indices"
+        Assert-Equal "R9" (@($inserted.ExtraRuntimeIds) -join ",") "extra tab is identified as unmanaged"
+
+        $duplicate = Get-DevWSConfiguredTabRuntimeMapping -WindowId "W" -ConfiguredTabCount 3 -StoredRuntimeIds $stored -Entries @(
+            [pscustomobject]@{ RuntimeId = "R0"; Name = "" },
+            [pscustomobject]@{ RuntimeId = "R0"; Name = "" },
+            [pscustomobject]@{ RuntimeId = "R1"; Name = "" },
+            [pscustomobject]@{ RuntimeId = "R2"; Name = "" }
+        )
+        Assert-Equal $false ([bool]$duplicate.Ok) "duplicate runtime ids are not persisted"
+        Assert-Equal "0" (@($duplicate.DuplicateConfiguredIndexes) -join ",") "duplicate configured index is reported"
+
+        $titleMapped = Get-DevWSConfiguredTabRuntimeMapping -WindowId "W" -ConfiguredTabCount 3 -Entries @(
+            [pscustomobject]@{ RuntimeId = "T2"; Name = "W#DevWS:2" },
+            [pscustomobject]@{ RuntimeId = "T0"; Name = "W" }
+        )
+        Assert-Equal $true ([bool]$titleMapped.Ok) "legacy canonical titles map without visual order"
+        Assert-Equal "T0,,T2" (@($titleMapped.Mapping) -join ",") "title-derived configured indices fill their own slots"
+        Assert-Equal "1" (@($titleMapped.MissingConfiguredIndexes) -join ",") "missing title index is reported"
+
+        $ambiguousTitle = Get-DevWSConfiguredTabRuntimeMapping -WindowId "W" -ConfiguredTabCount 3 -Entries @(
+            [pscustomobject]@{ RuntimeId = "T1a"; Name = "W#DevWS:1" },
+            [pscustomobject]@{ RuntimeId = "T1b"; Name = "W#DevWS:1" }
+        )
+        Assert-Equal $false ([bool]$ambiguousTitle.Ok) "duplicate canonical titles are not persisted"
+        Assert-Equal "1" (@($ambiguousTitle.DuplicateConfiguredIndexes) -join ",") "duplicate title index is reported"
+    }
+
+    Test-Case "presence carries configured-order tab ids for a reordered or partially closed window" {
+        $terminal = New-TerminalDefinition -Id "obs-order" -WindowId "OBS-ORDER" -Path $TestRoot
+        $terminal.tabs = @(
+            [ordered]@{ command = $null; args = @() },
+            [ordered]@{ command = $null; args = @() },
+            [ordered]@{ command = $null; args = @() }
+        )
+        $config = ConvertTo-TestConfig -Windows @($terminal)
+        $state = New-DevWSRuntimeState
+        Set-DevWSRuntimeTerminal -State $state -SetId "main" -Id "obs-order" -WindowId "OBS-ORDER" -Hwnd 5025 -WindowRuntimeId "42.5025.4.9" -TabRuntimeIds @("R0", "R1", "R2")
+
+        $reordered = Get-DevWSTerminalPresenceSnapshot -Config $config -SetId "main" -State $state -Terminals @($terminal) -WtHwnds @(5025) `
+            -CandidateReader { throw "runtime state identity must not read titles" } `
+            -ProcessNameProvider { param($h) "WindowsTerminal" } `
+            -HwndExistsProvider { param($h) $true } `
+            -HwndValidator { param($h) $true } `
+            -RuntimeIdentityProvider { param($h) [pscustomobject]@{ Ok = $true; WindowRuntimeId = "42.5025.4.9"; TabRuntimeIds = @("R2", "R0", "R1"); TabNames = @("", "", ""); TabCount = 3; RuntimeIdFailures = 0; NameReadFailures = 0 } }
+
+        Assert-Equal "present" $reordered.Terminals[0].State "reordered window is present"
+        Assert-Equal "R0,R1,R2" (@($reordered.Terminals[0].TabRuntimeIds) -join ",") "plan keeps configured order after visual reorder"
+
+        $partiallyClosed = Get-DevWSTerminalPresenceSnapshot -Config $config -SetId "main" -State $state -Terminals @($terminal) -WtHwnds @(5025) `
+            -CandidateReader { throw "runtime state identity must not read titles" } `
+            -ProcessNameProvider { param($h) "WindowsTerminal" } `
+            -HwndExistsProvider { param($h) $true } `
+            -HwndValidator { param($h) $true } `
+            -RuntimeIdentityProvider { param($h) [pscustomobject]@{ Ok = $true; WindowRuntimeId = "42.5025.4.9"; TabRuntimeIds = @("R2", "R0"); TabNames = @("", ""); TabCount = 2; RuntimeIdFailures = 0; NameReadFailures = 0 } }
+
+        Assert-Equal "present" $partiallyClosed.Terminals[0].State "partial window is present"
+        Assert-Equal "R0,,R2" (@($partiallyClosed.Terminals[0].TabRuntimeIds) -join ",") "removed tab keeps its empty configured slot"
+    }
+
     Test-Case "launch correlation requires a new window and a stable TabView lifetime" {
         $locator = [pscustomobject]@{ Hwnd = [long]900; Title = "DevWS-LOCATOR-W-1"; OwnsWindow = $false }
         $script:launchLocatorRemoved = 0

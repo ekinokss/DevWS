@@ -313,6 +313,32 @@ function Reset-DevWSTerminal {
         throw "Terminal '$terminalId' ($windowId): the recreated window reports $actualCount tabs for $configuredCount configured tabs."
     }
 
+    # Preserve the creation-time configured order even if the user reordered
+    # tabs before this finalization read. A changed set is not persisted.
+    if (-not [string]::IsNullOrWhiteSpace($createdRuntimeId)) {
+        $currentRuntime = Get-DevWSTerminalRuntimeIdentity -Hwnd $hwnd
+
+        if ($null -ne $currentRuntime -and [bool]$currentRuntime.Ok -and
+            [string]$currentRuntime.WindowRuntimeId -ceq $createdRuntimeId -and
+            [int]$currentRuntime.RuntimeIdFailures -eq 0) {
+            $currentEntries = [System.Collections.Generic.List[object]]::new()
+
+            foreach ($currentId in @($currentRuntime.TabRuntimeIds)) {
+                $currentEntries.Add([pscustomobject]@{ RuntimeId = [string]$currentId; Name = "" }) | Out-Null
+            }
+
+            $currentMapping = Get-DevWSConfiguredTabRuntimeMapping `
+                -WindowId $windowId `
+                -ConfiguredTabCount $configuredCount `
+                -StoredRuntimeIds $createdTabRuntimeIds `
+                -Entries $currentEntries.ToArray()
+
+            if ([bool]$currentMapping.Ok -and [int]$currentMapping.MatchedConfiguredCount -eq $configuredCount) {
+                $createdTabRuntimeIds = @($currentMapping.Mapping)
+            }
+        }
+    }
+
     # Movement uses the FROZEN normal-side placement; an unreachable fallback
     # rectangle arrives as ApplyGeometry=false and skips movement while the
     # recreation, tab count, activeTab and runtime-state work stays unchanged.
