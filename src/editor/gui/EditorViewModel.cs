@@ -81,6 +81,7 @@ public sealed class ItemOption
     public bool IsApplication => string.Equals(Item.Type, "app", StringComparison.OrdinalIgnoreCase);
     public bool IsTerminal => string.Equals(Item.Type, "terminal", StringComparison.OrdinalIgnoreCase);
     public bool IsApplicationManaged => Item.GeometryControlledByApp;
+    public bool IsDisabled => !Item.Enabled;
 
     public string FriendlyName
     {
@@ -823,6 +824,68 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         {
             SetBusy(false);
         }
+    }
+
+    public async Task<ItemAdminResult?> ManageItemAsync(
+        string action,
+        string setId,
+        string? itemId,
+        string? newId,
+        object? terminal = null,
+        object? app = null,
+        bool? enabled = null)
+    {
+        if (!CanManageWorkspace || _draft is null)
+        {
+            SetEditError("Save or discard the current draft before changing workspace items.");
+            return null;
+        }
+
+        ItemAdminResult? result = null;
+        SetBusy(true);
+        ClearError();
+
+        try
+        {
+            result = await _session.ManageItemAsync(
+                action,
+                setId,
+                itemId,
+                newId,
+                terminal,
+                app,
+                enabled,
+                _draft.BaseSha256,
+                _lifetime.Token);
+            _statusMessage = result.Message;
+            OnPropertyChanged(nameof(StatusMessage));
+        }
+        catch (Exception ex)
+        {
+            SetError(ex);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+
+        if (result is not null)
+        {
+            await LoadAsync(setId);
+
+            var item = Items.FirstOrDefault(candidate =>
+                string.Equals(candidate.Item.ItemId, result.ItemId, StringComparison.OrdinalIgnoreCase));
+
+            if (item is not null)
+            {
+                SelectItem(item);
+            }
+
+            _statusMessage = result.Message;
+            OnPropertyChanged(nameof(StatusMessage));
+        }
+
+        return result;
     }
 
     public async Task<WorkspaceAdminResult?> ManageWorkspaceAsync(

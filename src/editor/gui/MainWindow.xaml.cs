@@ -402,6 +402,266 @@ public partial class MainWindow : Window
         await RunWorkspaceAdminAsync("delete", current, null);
     }
 
+    private void AddItemButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { ContextMenu: not null } button)
+        {
+            button.ContextMenu.PlacementTarget = button;
+            button.ContextMenu.IsOpen = true;
+        }
+    }
+
+    private async void AddTerminalItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_viewModel.CanManageWorkspace || _viewModel.SelectedSet is null)
+        {
+            EditorDialog.ShowInfo(this, "Add item unavailable", "Save or discard the current draft first.");
+            return;
+        }
+
+        var dialog = new TerminalItemDialog(SuggestItemId("new-terminal"))
+        {
+            Owner = this
+        };
+
+        if (dialog.ShowDialog() != true || dialog.Result is null)
+        {
+            return;
+        }
+
+        var draft = dialog.Result;
+        var terminal = new
+        {
+            path = draft.Path,
+            activeTab = draft.ActiveTab,
+            tabs = draft.Tabs.Select(tab => new
+            {
+                command = string.IsNullOrWhiteSpace(tab.Command) ? null : tab.Command,
+                args = tab.Args,
+                path = string.IsNullOrWhiteSpace(tab.PathOverride) ? null : tab.PathOverride
+            }).ToArray()
+        };
+
+        await RunItemAdminAsync("add-terminal", null, draft.Id, terminal, null, null);
+    }
+
+    private async void AddApplicationItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_viewModel.CanManageWorkspace || _viewModel.SelectedSet is null)
+        {
+            EditorDialog.ShowInfo(this, "Add item unavailable", "Save or discard the current draft first.");
+            return;
+        }
+
+        var dialog = new ApplicationItemDialog(
+            SuggestItemId("new-application"),
+            DiscoverRunningApplicationsAsync)
+        {
+            Owner = this
+        };
+
+        if (dialog.ShowDialog() != true || dialog.Result is null)
+        {
+            return;
+        }
+
+        var draft = dialog.Result;
+        var app = new
+        {
+            launchKind = draft.LaunchKind,
+            launchValue = draft.LaunchValue,
+            matchKind = draft.MatchKind,
+            matchValue = draft.MatchValue,
+            instanceMode = draft.InstanceMode,
+            windowHandling = draft.WindowHandling,
+            args = draft.Args
+        };
+
+        await RunItemAdminAsync("add-app", null, draft.Id, null, app, null);
+    }
+
+    private async void ItemRename_Click(object sender, RoutedEventArgs e)
+    {
+        var item = GetContextItem(sender);
+
+        if (item is null)
+        {
+            return;
+        }
+
+        SelectItemForAction(item);
+        var id = EditorTextInputDialog.Show(
+            this,
+            "Rename item",
+            $"Rename '{item.Item.ItemId}'. Terminal window identities are preserved and live windows are not changed.",
+            item.Item.ItemId,
+            "Rename",
+            "Item name",
+            ValidateItemId);
+
+        if (id is null)
+        {
+            return;
+        }
+
+        await RunItemAdminAsync("rename", item.Item.ItemId, id, null, null, null);
+    }
+
+    private async void ItemDuplicate_Click(object sender, RoutedEventArgs e)
+    {
+        var item = GetContextItem(sender);
+
+        if (item is null)
+        {
+            return;
+        }
+
+        SelectItemForAction(item);
+        var suggested = SuggestItemId($"{item.Item.ItemId}-copy");
+        var id = EditorTextInputDialog.Show(
+            this,
+            "Duplicate item",
+            $"Duplicate '{item.Item.ItemId}'. Cloned terminals receive new window identities; cloned applications start disabled.",
+            suggested,
+            "Duplicate",
+            "New item name",
+            ValidateItemId);
+
+        if (id is null)
+        {
+            return;
+        }
+
+        await RunItemAdminAsync("duplicate", item.Item.ItemId, id, null, null, null);
+    }
+
+    private async void ItemToggleEnabled_Click(object sender, RoutedEventArgs e)
+    {
+        var item = GetContextItem(sender);
+
+        if (item is null)
+        {
+            return;
+        }
+
+        SelectItemForAction(item);
+        await RunItemAdminAsync(
+            "set-enabled",
+            item.Item.ItemId,
+            null,
+            null,
+            null,
+            !item.Item.Enabled);
+    }
+
+    private async void ItemRemove_Click(object sender, RoutedEventArgs e)
+    {
+        var item = GetContextItem(sender);
+
+        if (item is null)
+        {
+            return;
+        }
+
+        SelectItemForAction(item);
+        var confirmed = EditorDialog.ShowConfirm(
+            this,
+            "Remove item",
+            $"Remove '{item.Item.ItemId}' from the workspace configuration?\n\nRunning windows are not closed and no files are deleted.",
+            "Remove",
+            "Cancel");
+
+        if (!confirmed)
+        {
+            return;
+        }
+
+        await RunItemAdminAsync("remove", item.Item.ItemId, null, null, null, null);
+    }
+
+    private async Task RunItemAdminAsync(
+        string action,
+        string? itemId,
+        string? newId,
+        object? terminal,
+        object? app,
+        bool? enabled)
+    {
+        if (_viewModel.SelectedSet is null)
+        {
+            return;
+        }
+
+        var result = await _viewModel.ManageItemAsync(
+            action,
+            _viewModel.SelectedSet.Info.Id,
+            itemId,
+            newId,
+            terminal,
+            app,
+            enabled);
+
+        if (result is null)
+        {
+            EditorDialog.ShowError(this, "Item action failed", _viewModel.ErrorText);
+            return;
+        }
+
+        RefreshAfterAdminChange();
+    }
+
+    private async Task<IReadOnlyList<CaptureApplicationRow>> DiscoverRunningApplicationsAsync()
+    {
+        var runner = new CaptureRunner(
+            PwshLocator.Resolve(),
+            WorkspaceScriptLocator.Resolve(),
+            _viewModel.IsDevelopmentConfig ? _viewModel.ConfigEffectivePath : null);
+        var preview = await runner.PreviewBasicAsync();
+        return preview.Applications
+            .Where(app => !string.IsNullOrWhiteSpace(app.ProcessPath) ||
+                          !string.IsNullOrWhiteSpace(app.ProcessName))
+            .OrderBy(app => app.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    private static ItemOption? GetContextItem(object sender)
+    {
+        return (sender as FrameworkElement)?.DataContext as ItemOption;
+    }
+
+    private void SelectItemForAction(ItemOption item)
+    {
+        _viewModel.SelectItem(item);
+        SyncSelectionFromViewModel();
+        SyncScopeSelection();
+        _viewModel.RefreshEditFields();
+        UpdateStatus();
+    }
+
+    private string SuggestItemId(string baseId)
+    {
+        var id = baseId;
+        var suffix = 2;
+
+        while (_viewModel.Items.Any(item =>
+                   string.Equals(item.Item.ItemId, id, StringComparison.OrdinalIgnoreCase)))
+        {
+            id = $"{baseId}-{suffix++}";
+        }
+
+        return id;
+    }
+
+    private static string? ValidateItemId(string value)
+    {
+        if (!Regex.IsMatch(value, "^[A-Za-z0-9._-]+$"))
+        {
+            return "Use only letters, digits, '.', '_' and '-'.";
+        }
+
+        return null;
+    }
+
     private async Task RunWorkspaceAdminAsync(string action, string? setId, string? newId)
     {
         var result = await _viewModel.ManageWorkspaceAsync(action, setId, newId);

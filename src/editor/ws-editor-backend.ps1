@@ -14,7 +14,7 @@ $script:MaxRequestBytes = 4194304
 $script:MaxResponseBytes = 16777216
 $script:MaxJsonDepth = 32
 $script:MaxConfigBytes = 4194304
-$script:SupportedOps = @('hello', 'inspect', 'read-config', 'project', 'validate', 'preview', 'convert', 'save', 'set-admin', 'shortcuts', 'shutdown')
+$script:SupportedOps = @('hello', 'inspect', 'read-config', 'project', 'validate', 'preview', 'convert', 'save', 'set-admin', 'item-admin', 'shortcuts', 'shutdown')
 $script:UnsupportedOps = @()
 
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false, $true)
@@ -404,6 +404,40 @@ function Test-EditorParams {
             return New-EditorError -Code 'request-invalid' -Message "convert 'topologyFingerprint' must be 64 hexadecimal characters."
         }
 
+        return $null
+    }
+
+    if ($Op -eq 'item-admin') {
+        $unknown = @($names | Where-Object { $_ -notin @('action', 'setId', 'itemId', 'newId', 'terminal', 'app', 'enabled', 'expectedSha256') })
+        if ($unknown.Count -gt 0) {
+            return New-EditorError -Code 'request-invalid' -Message "Unknown item-admin parameter(s): $($unknown -join ', ')."
+        }
+        if ($names -notcontains 'action' -or $Params.action -isnot [string] -or $Params.action -notin @('add-terminal', 'add-app', 'rename', 'duplicate', 'set-enabled', 'remove')) {
+            return New-EditorError -Code 'request-invalid' -Message "item-admin 'action' must be add-terminal, add-app, rename, duplicate, set-enabled or remove."
+        }
+        if ($names -notcontains 'setId' -or $Params.setId -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.setId)) {
+            return New-EditorError -Code 'request-invalid' -Message "item-admin requires a non-empty 'setId'."
+        }
+        if ($names -notcontains 'expectedSha256' -or $Params.expectedSha256 -isnot [string] -or $Params.expectedSha256 -notmatch '^[0-9a-f]{64}$') {
+            return New-EditorError -Code 'request-invalid' -Message "item-admin 'expectedSha256' must be 64 lowercase hexadecimal characters."
+        }
+        if ($Params.action -ne 'add-terminal' -and $Params.action -ne 'add-app' -and
+            ($names -notcontains 'itemId' -or $Params.itemId -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.itemId))) {
+            return New-EditorError -Code 'request-invalid' -Message "item-admin '$($Params.action)' requires a non-empty 'itemId'."
+        }
+        if ($Params.action -in @('add-terminal', 'add-app', 'rename', 'duplicate') -and
+            ($names -notcontains 'newId' -or $Params.newId -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.newId))) {
+            return New-EditorError -Code 'request-invalid' -Message "item-admin '$($Params.action)' requires a non-empty 'newId'."
+        }
+        if ($Params.action -eq 'add-terminal' -and ($names -notcontains 'terminal' -or $Params.terminal -isnot [System.Management.Automation.PSCustomObject])) {
+            return New-EditorError -Code 'request-invalid' -Message "item-admin 'add-terminal' requires a 'terminal' object."
+        }
+        if ($Params.action -eq 'add-app' -and ($names -notcontains 'app' -or $Params.app -isnot [System.Management.Automation.PSCustomObject])) {
+            return New-EditorError -Code 'request-invalid' -Message "item-admin 'add-app' requires an 'app' object."
+        }
+        if ($Params.action -eq 'set-enabled' -and ($names -notcontains 'enabled' -or $Params.enabled -isnot [bool])) {
+            return New-EditorError -Code 'request-invalid' -Message "item-admin 'set-enabled' requires a boolean 'enabled'."
+        }
         return $null
     }
 
@@ -1171,6 +1205,241 @@ function Invoke-EditorOperation {
                 Ok          = $true
                 Result      = $confirmation.Result
                 Warnings    = @($preview.Warnings)
+                ErrorObject = $null
+            }
+        }
+
+        'item-admin' {
+            $snapshot = Read-EditorConfigSnapshot -StartPath $editorRoot -MaxBytes $script:MaxConfigBytes
+
+            if (-not $snapshot.Ok) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code $snapshot.Code -Message $snapshot.Message
+                }
+            }
+
+            if (-not $snapshot.Valid) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code 'config-invalid' -Message $snapshot.ValidationError
+                }
+            }
+
+            if (-not [bool]$snapshot.Location.IsWritable) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code 'config-not-writable' -Message "The effective configuration '$($snapshot.Location.Path)' is not writable."
+                }
+            }
+
+            if ([string]$Params.expectedSha256 -cne [string]$snapshot.Sha256) {
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code 'external-change' -Message 'The canonical configuration changed before the item action could be applied.' -Details ([ordered]@{
+                        expectedSha256 = [string]$Params.expectedSha256
+                        actualSha256   = [string]$snapshot.Sha256
+                    })
+                }
+            }
+
+            $action = [string]$Params.action
+            $setId = [string]$Params.setId
+            $itemId = if ($null -ne $Params.PSObject.Properties['itemId']) { [string]$Params.itemId } else { $null }
+            $newId = if ($null -ne $Params.PSObject.Properties['newId']) { [string]$Params.newId } else { $null }
+            $changed = $true
+            $resultItemId = $newId
+            $message = ""
+
+            try {
+                $target = Resolve-DevWSTargetSet -Config $snapshot.Config -Set $setId
+
+                switch ($action) {
+                    'add-terminal' {
+                        $path = [string]$Params.terminal.path
+
+                        if ([string]::IsNullOrWhiteSpace($path)) {
+                            throw "A terminal working directory is required."
+                        }
+
+                        if ($null -eq $Params.terminal.PSObject.Properties['tabs'] -or $Params.terminal.tabs -isnot [System.Array] -or @($Params.terminal.tabs).Count -eq 0) {
+                            throw "A terminal requires at least one tab."
+                        }
+
+                        $item = Add-DevWSTerminal -Config $snapshot.Config -Id $newId -Path $path -Command "" -Arguments @() -Set $target
+                        $tabList = [System.Collections.Generic.List[object]]::new()
+
+                        foreach ($tab in @($Params.terminal.tabs)) {
+                            if ($null -eq $tab -or $tab -isnot [System.Management.Automation.PSCustomObject]) {
+                                throw "Each terminal tab must be an object."
+                            }
+
+                            $command = $null
+                            if ($null -ne $tab.PSObject.Properties['command'] -and $tab.command -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$tab.command)) {
+                                $command = [string]$tab.command
+                            }
+
+                            $arguments = @()
+                            if ($null -ne $tab.PSObject.Properties['args'] -and $null -ne $tab.args) {
+                                if ($tab.args -isnot [System.Array]) {
+                                    throw "Terminal tab arguments must be an array."
+                                }
+
+                                $arguments = @($tab.args | ForEach-Object {
+                                    if ($_ -is [string]) { [string]$_ }
+                                    elseif (Test-DevWSInteger $_) { [string]$_ }
+                                    else { throw "Terminal tab arguments must be strings or numbers." }
+                                })
+                            }
+
+                            $definition = [ordered]@{
+                                command = $command
+                                args    = @($arguments)
+                            }
+
+                            if ($null -ne $tab.PSObject.Properties['path'] -and $tab.path -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$tab.path)) {
+                                $definition['path'] = [string]$tab.path
+                            }
+
+                            $tabList.Add([pscustomobject]$definition) | Out-Null
+                        }
+
+                        if ($tabList.Count -eq 0) {
+                            throw "A terminal requires at least one tab."
+                        }
+
+                        $activeTab = 0
+                        if ($null -ne $Params.terminal.PSObject.Properties['activeTab'] -and (Test-DevWSInteger $Params.terminal.activeTab)) {
+                            $activeTab = [int]$Params.terminal.activeTab
+                        }
+
+                        if ($activeTab -lt 0 -or $activeTab -ge $tabList.Count) {
+                            throw "Terminal activeTab $activeTab does not address an existing tab."
+                        }
+
+                        $item.tabs = @($tabList.ToArray())
+                        $item.activeTab = $activeTab
+                        Assert-DevWSConfig -Config $snapshot.Config -Source "item mutation"
+                        $resultItemId = [string]$item.id
+                        $message = "Added terminal '$resultItemId'."
+                    }
+                    'add-app' {
+                        $app = $Params.app
+                        $args = @()
+
+                        if ($null -ne $app.PSObject.Properties['args'] -and $null -ne $app.args) {
+                            if ($app.args -isnot [System.Array]) {
+                                throw "Application startup arguments must be an array."
+                            }
+
+                            $args = @($app.args | ForEach-Object {
+                                if ($_ -is [string]) { [string]$_ }
+                                elseif (Test-DevWSInteger $_) { [string]$_ }
+                                else { throw "Application startup arguments must be strings or numbers." }
+                            })
+                        }
+
+                        $handling = "single"
+                        if ($null -ne $app.PSObject.Properties['windowHandling'] -and $app.windowHandling -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$app.windowHandling)) {
+                            $handling = [string]$app.windowHandling
+                        }
+
+                        $item = Add-DevWSApp `
+                            -Config $snapshot.Config `
+                            -Id $newId `
+                            -LaunchKind ([string]$app.launchKind) `
+                            -LaunchValue ([string]$app.launchValue) `
+                            -MatchKind ([string]$app.matchKind) `
+                            -MatchValue ([string]$app.matchValue) `
+                            -InstanceMode ([string]$app.instanceMode) `
+                            -WindowHandling $handling `
+                            -Set $target
+
+                        if ($args.Count -gt 0) {
+                            [void](Set-DevWSAppArguments -Config $snapshot.Config -App $item -Arguments $args)
+                        }
+
+                        $resultItemId = [string]$item.id
+                        $message = "Added application '$resultItemId'."
+                    }
+                    'rename' {
+                        $rename = Rename-DevWSItem -Config $snapshot.Config -Reference $itemId -NewId $newId -CommandName "editor rename" -Set $target
+                        $resultItemId = [string]$rename.NewId
+                        $message = "Renamed item '$($rename.OldId)' to '$($rename.NewId)'."
+                    }
+                    'duplicate' {
+                        $source = Resolve-DevWSItemById -Config $snapshot.Config -Reference $itemId -CommandName "editor duplicate" -Set $target
+
+                        if ([string]$source.type -eq "terminal") {
+                            $clone = Clone-DevWSTerminal -Config $snapshot.Config -SourceId $itemId -NewId $newId -CommandName "editor duplicate" -Set $target
+                        }
+                        else {
+                            $clone = Clone-DevWSApp -Config $snapshot.Config -SourceId $itemId -NewId $newId -CommandName "editor duplicate" -Set $target
+                        }
+
+                        $resultItemId = [string]$clone.Clone.id
+                        $message = "Duplicated item '$itemId' as '$resultItemId'."
+                    }
+                    'set-enabled' {
+                        $enabled = [bool]$Params.enabled
+                        $toggle = Set-DevWSItemEnabled -Config $snapshot.Config -Reference $itemId -Enabled $enabled -CommandName "editor enable/disable" -Set $target
+                        $changed = [bool]$toggle.Changed
+                        $resultItemId = [string]$toggle.Item.id
+                        $message = if ($enabled) { "Enabled item '$resultItemId'." } else { "Disabled item '$resultItemId'." }
+                    }
+                    'remove' {
+                        $removed = Remove-DevWSItem -Config $snapshot.Config -Reference $itemId -CommandName "editor remove" -Set $target
+                        $resultItemId = [string]$removed.id
+                        $message = "Removed item '$resultItemId'. Running windows were not closed."
+                    }
+                }
+
+                $newSha256 = [string]$snapshot.Sha256
+
+                if ($changed) {
+                    Save-DevWSConfig `
+                        -Config $snapshot.Config `
+                        -Location $snapshot.Location `
+                        -ExpectedSha256 ([string]$Params.expectedSha256) `
+                        -WrittenSha256 ([ref]$newSha256)
+                }
+            }
+            catch {
+                $code = if ($null -ne $_.Exception.Data -and $_.Exception.Data.Contains('DevWSCode')) {
+                    [string]$_.Exception.Data['DevWSCode']
+                }
+                else {
+                    'item-admin-failed'
+                }
+
+                return [pscustomobject]@{
+                    Ok          = $false
+                    Result      = $null
+                    Warnings    = @()
+                    ErrorObject = New-EditorError -Code $code -Message ([string]$_.Exception.Message)
+                }
+            }
+
+            return [pscustomobject]@{
+                Ok          = $true
+                Result      = [pscustomobject][ordered]@{
+                    saved     = $true
+                    changed   = $changed
+                    action    = $action
+                    setId     = $setId
+                    itemId    = $resultItemId
+                    newSha256 = $newSha256
+                    message   = $message
+                }
+                Warnings    = @()
                 ErrorObject = $null
             }
         }

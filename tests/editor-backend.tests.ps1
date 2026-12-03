@@ -397,7 +397,7 @@ function Invoke-IsolatedBundledDefaultTest {
 
         Assert-True $hello.ok 'hello succeeds'
         Assert-Equal 'devws-editor/1' $hello.protocol 'hello protocol'
-        Assert-Equal 11 @($hello.result.supportedOps).Count 'hello advertises eleven operations'
+        Assert-Equal 12 @($hello.result.supportedOps).Count 'hello advertises twelve operations'
         Assert-True ($hello.result.supportedOps -contains 'save') 'hello advertises save'
         Assert-Equal $true $hello.result.capabilities.saveSupported 'hello reports save supported'
         Assert-Equal $false $hello.result.capabilities.readOnly 'hello reports writable capabilities'
@@ -564,7 +564,7 @@ try {
     $hello = Invoke-One -ConfigPath $configPath -Id 'hello' -Op 'hello'
     Assert-True $hello.ok 'hello succeeds'
     Assert-Equal 'devws-editor/1' $hello.protocol 'hello protocol'
-    Assert-Equal 11 @($hello.result.supportedOps).Count 'hello advertises exactly eleven operations'
+    Assert-Equal 12 @($hello.result.supportedOps).Count 'hello advertises exactly twelve operations'
     Assert-True ($hello.result.supportedOps -contains 'read-config') 'hello advertises read-config'
     Assert-True ($hello.result.supportedOps -contains 'save') 'hello advertises save'
     Assert-Equal $true $hello.result.capabilities.saveSupported 'hello says save is supported'

@@ -28,7 +28,25 @@
             </DataTemplate>
 
             <DataTemplate x:Key="ItemCardTemplate" DataType="{x:Type local:ItemOption}">
-                <Border Style="{StaticResource CardBorder}" Padding="8" Margin="0,0,0,6">
+                <Border Padding="8" Margin="0,0,0,6">
+                    <Border.Style>
+                        <Style TargetType="Border" BasedOn="{StaticResource CardBorder}">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsDisabled}" Value="True">
+                                    <Setter Property="Opacity" Value="0.58" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
+                    <Border.ContextMenu>
+                        <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
+                            <MenuItem Header="Rename..." Click="ItemRename_Click" />
+                            <MenuItem Header="Duplicate..." Click="ItemDuplicate_Click" />
+                            <MenuItem Header="Enable / disable" Click="ItemToggleEnabled_Click" />
+                            <Separator />
+                            <MenuItem Header="Remove..." Click="ItemRemove_Click" />
+                        </ContextMenu>
+                    </Border.ContextMenu>
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
@@ -74,10 +92,17 @@
                                        TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
                         </StackPanel>
 
-                        <Border Grid.Column="2" Style="{StaticResource Pill}" Margin="4,0,0,0">
-                            <TextBlock Text="{Binding TypeLabel}" FontSize="10"
-                                       Foreground="{StaticResource MutedTextBrush}" />
-                        </Border>
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Top">
+                            <Border Style="{StaticResource Pill}" Margin="4,0,0,0">
+                                <TextBlock Text="{Binding TypeLabel}" FontSize="10"
+                                           Foreground="{StaticResource MutedTextBrush}" />
+                            </Border>
+                            <Border Style="{StaticResource Pill}" Margin="4,0,0,0"
+                                    Visibility="{Binding IsDisabled, Converter={StaticResource BoolToVisibility}}">
+                                <TextBlock Text="Disabled" FontSize="10"
+                                           Foreground="{StaticResource WarningBrush}" />
+                            </Border>
+                        </StackPanel>
                     </Grid>
                 </Border>
             </DataTemplate>
@@ -253,8 +278,23 @@
                             <TextBlock Text="Select an item to inspect it."
                                        Style="{StaticResource MutedText}" Margin="0,2,0,0" />
                         </StackPanel>
-                        <TextBlock Grid.Column="1" Text="{Binding Items.Count, StringFormat={}{0} items}"
-                                   Style="{StaticResource MutedText}" VerticalAlignment="Bottom" />
+                        <StackPanel Grid.Column="1" VerticalAlignment="Bottom" HorizontalAlignment="Right">
+                            <TextBlock Text="{Binding Items.Count, StringFormat={}{0} items}"
+                                       Style="{StaticResource MutedText}" HorizontalAlignment="Right" />
+                            <Button Content="+ Add item" Style="{StaticResource CompactButton}"
+                                    HorizontalAlignment="Right" Margin="0,3,0,0"
+                                    Click="AddItemButton_Click"
+                                    IsEnabled="{Binding CanManageWorkspace}"
+                                    ToolTip="Add a terminal or application to this workspace."
+                                    AutomationProperties.Name="Add workspace item">
+                                <Button.ContextMenu>
+                                    <ContextMenu>
+                                        <MenuItem Header="Terminal..." Click="AddTerminalItem_Click" />
+                                        <MenuItem Header="Application..." Click="AddApplicationItem_Click" />
+                                    </ContextMenu>
+                                </Button.ContextMenu>
+                            </Button>
+                        </StackPanel>
                     </Grid>
                     <WrapPanel Grid.Row="1" Margin="10,0,10,8">
                         <Button Content="New empty" Style="{StaticResource CompactButton}"

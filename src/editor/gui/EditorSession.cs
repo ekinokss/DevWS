@@ -252,6 +252,61 @@ public sealed class EditorSession : IDisposable
         return result;
     }
 
+    public async Task<ItemAdminResult> ManageItemAsync(
+        string action,
+        string setId,
+        string? itemId,
+        string? newId,
+        object? terminal,
+        object? app,
+        bool? enabled,
+        string baseSha256,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed)
+        {
+            throw new ObjectDisposedException(nameof(EditorSession));
+        }
+
+        var parameters = new Dictionary<string, object?>
+        {
+            ["action"] = action,
+            ["setId"] = setId,
+            ["expectedSha256"] = baseSha256
+        };
+
+        if (!string.IsNullOrWhiteSpace(itemId))
+        {
+            parameters["itemId"] = itemId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(newId))
+        {
+            parameters["newId"] = newId;
+        }
+
+        if (terminal is not null)
+        {
+            parameters["terminal"] = terminal;
+        }
+
+        if (app is not null)
+        {
+            parameters["app"] = app;
+        }
+
+        if (enabled is not null)
+        {
+            parameters["enabled"] = enabled.Value;
+        }
+
+        var response = await _client
+            .SendMutationAsync("item-admin", parameters, cancellationToken)
+            .ConfigureAwait(false);
+
+        return ItemAdminResult.Parse(response.Result);
+    }
+
     public async Task<WorkspaceAdminResult> ManageSetAsync(
         string action,
         string? setId,

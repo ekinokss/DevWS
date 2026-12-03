@@ -581,6 +581,31 @@ public sealed class RelativeConversionResult
     }
 }
 
+public sealed class ItemAdminResult
+{
+    public bool Saved { get; init; }
+    public bool Changed { get; init; }
+    public string Action { get; init; } = "";
+    public string SetId { get; init; } = "";
+    public string ItemId { get; init; } = "";
+    public string NewSha256 { get; init; } = "";
+    public string Message { get; init; } = "";
+
+    public static ItemAdminResult Parse(JsonElement element)
+    {
+        return new ItemAdminResult
+        {
+            Saved = JsonText.Bool(element, "saved"),
+            Changed = JsonText.Bool(element, "changed"),
+            Action = JsonText.String(element, "action"),
+            SetId = JsonText.String(element, "setId"),
+            ItemId = JsonText.String(element, "itemId"),
+            NewSha256 = JsonText.String(element, "newSha256"),
+            Message = JsonText.String(element, "message")
+        };
+    }
+}
+
 public sealed record ShortcutBindingInfo(string Hotkey, string SetId);
 
 public sealed class WorkspaceAdminResult
