@@ -44,6 +44,8 @@
                             <MenuItem Header="Duplicate..." Click="ItemDuplicate_Click" />
                             <MenuItem Header="Enable / disable" Click="ItemToggleEnabled_Click" />
                             <Separator />
+                            <MenuItem Header="Recreate terminal..." Click="ItemRecreateTerminal_Click"
+                                      IsEnabled="{Binding IsTerminal}" />
                             <MenuItem Header="Remove..." Click="ItemRemove_Click" />
                         </ContextMenu>
                     </Border.ContextMenu>
@@ -196,6 +198,27 @@
                             IsEnabled="{Binding CanManageWorkspace}"
                             ToolTip="Manage exact-topology display profiles, monitor associations and per-profile geometry."
                             AutomationProperties.Name="Manage display profiles" />
+                    <Button Content="Workspace actions" Click="WorkspaceActionsButton_Click"
+                            IsEnabled="{Binding CanExecuteWorkspace}"
+                            ToolTip="Restore, focus, capture or recreate this workspace. Save or discard draft changes first."
+                            AutomationProperties.Name="Workspace actions">
+                        <Button.ContextMenu>
+                            <ContextMenu>
+                                <MenuItem Header="Restore selected workspace (creates or moves windows)"
+                                          Click="RestoreWorkspaceMenuItem_Click" />
+                                <MenuItem Header="Focus existing workspace windows"
+                                          Click="FocusWorkspaceMenuItem_Click" />
+                                <Separator />
+                                <MenuItem Header="Save current live layout"
+                                          Click="SaveLiveLayoutMenuItem_Click" />
+                                <MenuItem Header="Save live layout and terminal state"
+                                          Click="SaveLiveWorkspaceMenuItem_Click" />
+                                <Separator />
+                                <MenuItem Header="Recreate all enabled terminals..."
+                                          Click="RecreateAllTerminalsMenuItem_Click" />
+                            </ContextMenu>
+                        </Button.ContextMenu>
+                    </Button>
                     <Button Content="Save changes" Click="SaveButton_Click"
                             IsEnabled="{Binding CanPreview}"
                             ToolTip="{Binding SaveAvailabilityText}"
@@ -569,6 +592,10 @@
                                 </StackPanel>
                                 <TextBlock Text="At least one tab is required. Changes are kept in the unsaved draft."
                                            Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                                <Button Content="Recreate this terminal..." Style="{StaticResource CompactButton}"
+                                        HorizontalAlignment="Left" Margin="0,7,0,0"
+                                        Click="RecreateSelectedTerminal_Click"
+                                        AutomationProperties.Name="Recreate selected terminal" />
                             </StackPanel>
 
                             <StackPanel Visibility="{Binding SelectedItem.IsApplication, Converter={StaticResource BoolToVisibility}}"

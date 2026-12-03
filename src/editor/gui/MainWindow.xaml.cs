@@ -216,6 +216,260 @@ public partial class MainWindow : Window
         await OpenCaptureAsync(GetRecentCapturePreview());
     }
 
+    private void WorkspaceActionsButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { ContextMenu: not null } button)
+        {
+            button.ContextMenu.PlacementTarget = button;
+            button.ContextMenu.IsOpen = true;
+        }
+    }
+
+    private async void RestoreWorkspaceMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (!EnsureWorkspaceActionAllowed())
+        {
+            return;
+        }
+
+        await RunWorkspaceCliActionAsync(
+            "Restore workspace",
+            "Restoring the selected workspace",
+            "DevWS will ensure applications are running and move or create the configured windows. Existing unrelated windows are not closed.",
+            new[] { "launch", CurrentSetId() },
+            TimeSpan.FromSeconds(480),
+            reloadAfter: false,
+            successMessage: "Workspace restore completed.");
+    }
+
+    private async void FocusWorkspaceMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (!EnsureWorkspaceActionAllowed())
+        {
+            return;
+        }
+
+        await RunWorkspaceCliActionAsync(
+            "Focus workspace",
+            "Focusing existing workspace windows",
+            "This brings existing windows forward and selects configured terminal tabs. It does not create, move or resize windows.",
+            new[] { "focus", CurrentSetId() },
+            TimeSpan.FromSeconds(180),
+            reloadAfter: false,
+            successMessage: "Workspace focus completed.");
+    }
+
+    private async void SaveLiveLayoutMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (!EnsureWorkspaceActionAllowed())
+        {
+            return;
+        }
+
+        var confirmed = EditorDialog.ShowConfirm(
+            this,
+            "Save current live layout",
+            "Capture the current live geometry into the canonical workspace configuration?\n\nAll enabled managed windows must resolve; unresolved windows or topology changes abort the save.",
+            "Save layout",
+            "Cancel");
+
+        if (!confirmed)
+        {
+            return;
+        }
+
+        await RunWorkspaceCliActionAsync(
+            "Save live layout",
+            "Saving the current live layout",
+            "Reading enabled terminal and application geometry. No live window is moved.",
+            new[] { "save-layout", CurrentSetId() },
+            TimeSpan.FromSeconds(180),
+            reloadAfter: true,
+            successMessage: "Live layout saved.");
+    }
+
+    private async void SaveLiveWorkspaceMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (!EnsureWorkspaceActionAllowed())
+        {
+            return;
+        }
+
+        var confirmed = EditorDialog.ShowConfirm(
+            this,
+            "Save live layout and terminal state",
+            "Capture live geometry plus reliably tracked terminal working directories and active tabs?\n\nAll enabled managed windows must resolve; unavailable optional terminal state preserves the existing value.",
+            "Save workspace",
+            "Cancel");
+
+        if (!confirmed)
+        {
+            return;
+        }
+
+        await RunWorkspaceCliActionAsync(
+            "Save live workspace",
+            "Saving live layout and terminal state",
+            "Reading window geometry and tracked terminal state. No live window is moved.",
+            new[] { "save", CurrentSetId() },
+            TimeSpan.FromSeconds(180),
+            reloadAfter: true,
+            successMessage: "Live workspace state saved.");
+    }
+
+    private async void RecreateAllTerminalsMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (!EnsureWorkspaceActionAllowed())
+        {
+            return;
+        }
+
+        var confirmed = EditorDialog.ShowConfirm(
+            this,
+            "Recreate all enabled terminals",
+            "This closes every enabled managed Windows Terminal window for this workspace and starts fresh terminals from configuration.\n\nAll running processes and tabs in those terminals are terminated. This cannot be undone. Save live terminal state first if needed.",
+            "Recreate terminals",
+            "Cancel");
+
+        if (!confirmed)
+        {
+            return;
+        }
+
+        await RunWorkspaceCliActionAsync(
+            "Recreate terminals",
+            "Recreating all enabled terminals",
+            "Closing and recreating managed terminal windows through the existing privileged reset route.",
+            new[] { "reset-terminals", CurrentSetId(), "-Force" },
+            TimeSpan.FromSeconds(240),
+            reloadAfter: false,
+            successMessage: "Terminal recreation completed.");
+    }
+
+    private async void ItemRecreateTerminal_Click(object sender, RoutedEventArgs e)
+    {
+        var item = GetContextItem(sender);
+
+        if (item is null)
+        {
+            return;
+        }
+
+        SelectItemForAction(item);
+        await RecreateTerminalAsync(item);
+    }
+
+    private async void RecreateSelectedTerminal_Click(object sender, RoutedEventArgs e)
+    {
+        if (_viewModel.SelectedItem is { IsTerminal: true } item)
+        {
+            await RecreateTerminalAsync(item);
+        }
+    }
+
+    private async Task RecreateTerminalAsync(ItemOption item)
+    {
+        if (!EnsureWorkspaceActionAllowed())
+        {
+            return;
+        }
+
+        var confirmed = EditorDialog.ShowConfirm(
+            this,
+            "Recreate terminal",
+            $"Close and recreate terminal '{item.Item.ItemId}'?\n\nAll running tabs and processes in this terminal are terminated and a fresh terminal starts from configuration. This cannot be undone.",
+            "Recreate terminal",
+            "Cancel");
+
+        if (!confirmed)
+        {
+            return;
+        }
+
+        await RunWorkspaceCliActionAsync(
+            "Recreate terminal",
+            $"Recreating terminal '{item.Item.ItemId}'",
+            "Closing the exact managed terminal identity and starting a fresh terminal through the existing privileged reset route.",
+            new[] { "reset", $"{CurrentSetId()}/{item.Item.ItemId}" },
+            TimeSpan.FromSeconds(240),
+            reloadAfter: false,
+            successMessage: $"Terminal '{item.Item.ItemId}' recreated.");
+    }
+
+    private bool EnsureWorkspaceActionAllowed()
+    {
+        if (_viewModel.CanExecuteWorkspace)
+        {
+            return true;
+        }
+
+        EditorDialog.ShowInfo(
+            this,
+            "Workspace action unavailable",
+            _viewModel.IsDevelopmentConfig
+                ? "Live workspace actions require the canonical installed configuration. Temporary editor configurations are read-only for lifecycle operations."
+                : "Save or discard the current draft before running a live workspace action.");
+        return false;
+    }
+
+    private string CurrentSetId()
+    {
+        return _viewModel.SelectedSet?.Info.Id ?? "";
+    }
+
+    private Task RunWorkspaceCliActionAsync(
+        string title,
+        string heading,
+        string description,
+        IReadOnlyList<string> arguments,
+        TimeSpan timeout,
+        bool reloadAfter,
+        string successMessage)
+    {
+        var setId = CurrentSetId();
+        var runner = new WorkspaceCommandRunner(
+            PwshLocator.Resolve(),
+            WorkspaceScriptLocator.Resolve(),
+            null);
+
+        OperationDialog.Run(
+            this,
+            title,
+            heading,
+            description,
+            async (progress, cancellationToken) =>
+            {
+                progress.Report($"Running: ws {string.Join(" ", arguments)}");
+                var result = await runner.RunAsync(arguments, timeout, cancellationToken);
+
+                if (!string.IsNullOrWhiteSpace(result.Combined))
+                {
+                    progress.Report(result.Combined);
+                }
+
+                if (!result.Success)
+                {
+                    return new OperationDialogResult(false, $"Command failed with exit code {result.ExitCode}.");
+                }
+
+                if (string.Equals(result.Output.Trim(), "Cancelled.", StringComparison.OrdinalIgnoreCase))
+                {
+                    return new OperationDialogResult(false, "Cancelled.");
+                }
+
+                if (reloadAfter && !string.IsNullOrWhiteSpace(setId))
+                {
+                    progress.Report("Reloading the saved configuration...");
+                    await _viewModel.LoadAsync(setId);
+                    RefreshAfterAdminChange();
+                }
+
+                return new OperationDialogResult(true, successMessage);
+            });
+
+        return Task.CompletedTask;
+    }
+
     private void ShortcutsButton_Click(object sender, RoutedEventArgs e)
     {
         if (_viewModel.Draft is null || _viewModel.SelectedSet is null)
@@ -2234,4 +2488,5 @@ public partial class MainWindow : Window
         File.WriteAllText(path, json);
     }
 }
+
 

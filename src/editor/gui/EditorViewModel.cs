@@ -441,6 +441,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         (_selectedScope?.Kind != GeometryScopeKind.ProfileEntry || !_relativeCommitBlocked);
     public bool CanPreview => HasDraft && !HasDraftConflict && !_isBusy;
     public bool CanCaptureCurrentDesktop => !_isBusy && !IsDraftDirty && !HasDraftConflict && Writable;
+    public bool CanExecuteWorkspace => !_isBusy && !IsDraftDirty && !HasDraftConflict && Writable && !IsDevelopmentConfig;
     public bool CanManageWorkspace => HasDraft && !IsDraftDirty && !HasDraftConflict && !_isBusy && _writable && !_saveOutcomeUncertain;
     public bool CanManageShortcuts => CanManageWorkspace;
     public bool HasPreview => _preview is not null;
@@ -2724,6 +2725,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(CanDiscardDraft));
         OnPropertyChanged(nameof(CanPreview));
         OnPropertyChanged(nameof(CanSave));
+        OnPropertyChanged(nameof(CanExecuteWorkspace));
         OnPropertyChanged(nameof(CanManageWorkspace));
         OnPropertyChanged(nameof(CanManageShortcuts));
         OnPropertyChanged(nameof(SaveStatusText));
@@ -2751,6 +2753,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(DraftBadgeText));
         OnPropertyChanged(nameof(CanDiscardDraft));
         OnPropertyChanged(nameof(CanCaptureCurrentDesktop));
+        OnPropertyChanged(nameof(CanExecuteWorkspace));
         OnPropertyChanged(nameof(CanManageWorkspace));
         OnPropertyChanged(nameof(CanManageShortcuts));
         OnPropertyChanged(nameof(CanEditGeometry));
@@ -2787,6 +2790,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(CanConvertToAbsolute));
             OnPropertyChanged(nameof(CanPreview));
             OnPropertyChanged(nameof(CanCaptureCurrentDesktop));
+            OnPropertyChanged(nameof(CanExecuteWorkspace));
             OnPropertyChanged(nameof(CanManageWorkspace));
             OnPropertyChanged(nameof(CanManageShortcuts));
             OnPropertyChanged(nameof(CanAcknowledgePreview));
