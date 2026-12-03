@@ -5543,6 +5543,98 @@ try {
         Assert-True (Test-DevWSHwndAssociation -WindowId "DevWS-a" -TabNames $tabs) "association-only mode is available"
     }
 
+    Test-Case "process-instance identity associates independently of visible titles" {
+        $titles = New-DevWSPresentTabNameSet -Names @("OC | arbitrary application title")
+        $empty  = New-DevWSPresentTabNameSet -Names @()
+        $start  = "2026-12-03T07:00:00.0000000Z"
+
+        Assert-True (Test-DevWSHwndAssociation `
+            -WindowId "TITLE-W" `
+            -ProcessName "WindowsTerminal.exe" `
+            -TabNames $titles `
+            -ExpectedProcessId 4242 `
+            -ExpectedProcessStartTimeUtc $start `
+            -ProcessId 4242 `
+            -ProcessStartTimeUtc $start) "matching process instance is title-independent"
+
+        Assert-True (Test-DevWSHwndAssociation `
+            -WindowId "TITLE-W" `
+            -ProcessName "WindowsTerminal.exe" `
+            -TabNames $empty `
+            -ExpectedProcessId 4242 `
+            -ExpectedProcessStartTimeUtc $start `
+            -ProcessId 4242 `
+            -ProcessStartTimeUtc $start) "unreadable/automatic tabs do not block a matching process instance"
+
+        Assert-True (-not (Test-DevWSHwndAssociation `
+            -WindowId "TITLE-W" `
+            -ProcessName "WindowsTerminal.exe" `
+            -TabNames $titles `
+            -ExpectedProcessId 4242 `
+            -ExpectedProcessStartTimeUtc $start `
+            -ProcessId 9999 `
+            -ProcessStartTimeUtc $start)) "different PID never validates"
+
+        Assert-True (-not (Test-DevWSHwndAssociation `
+            -WindowId "TITLE-W" `
+            -ProcessName "WindowsTerminal.exe" `
+            -TabNames $titles `
+            -ExpectedProcessId 4242 `
+            -ExpectedProcessStartTimeUtc $start `
+            -ProcessId 4242 `
+            -ProcessStartTimeUtc "2026-12-03T07:00:01.0000000Z")) "different process start time never validates"
+
+        Assert-True (-not (Test-DevWSHwndAssociation `
+            -WindowId "TITLE-W" `
+            -ProcessName "WindowsTerminal.exe" `
+            -TabNames $titles `
+            -ExpectedProcessId 4242 `
+            -ExpectedProcessStartTimeUtc $start `
+            -ProcessId 0 `
+            -ProcessStartTimeUtc "")) "missing live process identity fails closed"
+
+        # Legacy state without process identity still relies on the canonical
+        # title family; arbitrary application titles must not validate.
+        Assert-True (-not (Test-DevWSHwndAssociation `
+            -WindowId "TITLE-W" `
+            -ProcessName "WindowsTerminal.exe" `
+            -TabNames $titles)) "legacy state rejects an unrelated visible title"
+        Assert-True (Test-DevWSHwndAssociation `
+            -WindowId "TITLE-W" `
+            -ProcessName "WindowsTerminal.exe" `
+            -TabNames (New-DevWSPresentTabNameSet -Names @("TITLE-W#DevWS:1"))) "legacy canonical family still validates"
+    }
+
+    Test-Case "runtime state round-trips optional process identity" {
+        $state = New-DevWSRuntimeState
+        $start = "2026-12-03T07:00:00.0000000Z"
+        Set-DevWSRuntimeTerminal -State $state -SetId "main" -Id "titled" -WindowId "TITLE-W" -Hwnd 7777 -ProcessId 4242 -ProcessStartTimeUtc $start
+
+        $path = Join-Path $TestRoot "state\process-identity.json"
+        Save-DevWSRuntimeState -State $state -Path $path
+
+        $loaded = Read-DevWSRuntimeState -Path $path
+        $entry  = Get-DevWSRuntimeTerminal -State $loaded -SetId "main" -Id "titled"
+        Assert-Equal 4242 ([int]$entry.processId) "process id persisted"
+        Assert-Equal $start ([string]$entry.processStartTimeUtc) "process start time persisted"
+
+        # A legacy record without these optional fields normalizes to empty.
+        $legacyPath = Join-Path $TestRoot "state\legacy-identity.json"
+        @'
+{
+  "version": 2,
+  "terminals": {
+    "main/legacy": { "windowId": "TITLE-LEGACY", "hwnd": 7778 }
+  }
+}
+'@ | Set-Content -LiteralPath $legacyPath -Encoding utf8
+
+        $legacyState = Read-DevWSRuntimeState -Path $legacyPath
+        $legacy      = Get-DevWSRuntimeTerminal -State $legacyState -SetId "main" -Id "legacy"
+        Assert-Equal 0 ([int]$legacy.processId) "missing process id normalizes to zero"
+        Assert-Equal "" ([string]$legacy.processStartTimeUtc) "missing start time normalizes to empty"
+    }
+
     Test-Case "UIA-recovered HWNDs must belong to Windows Terminal" {
         $tabs = New-DevWSPresentTabNameSet -Names @("DevWS-a")
 

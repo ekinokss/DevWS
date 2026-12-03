@@ -58,6 +58,31 @@ function New-DevWSRuntimeState {
     }
 }
 
+function ConvertTo-DevWSRuntimeProcessStartTime {
+    # ConvertFrom-Json materializes ISO-8601 strings as [DateTime], so a
+    # literal persistence round-trip must normalize dates back to a canonical
+    # UTC round-trip string. Anything that is not a date or string is empty.
+    param($Value)
+
+    if ($null -eq $Value) {
+        return ""
+    }
+
+    if ($Value -is [DateTime]) {
+        return ([DateTime]$Value).ToUniversalTime().ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+
+    if ($Value -is [DateTimeOffset]) {
+        return ([DateTimeOffset]$Value).UtcDateTime.ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+
+    if ($Value -is [string]) {
+        return [string]$Value
+    }
+
+    return ""
+}
+
 function Read-DevWSRuntimeState {
     param([string]$Path)
 
@@ -103,7 +128,7 @@ function Read-DevWSRuntimeState {
             windowId            = [string]$record.windowId
             hwnd                = [long]$record.hwnd
             processId           = if ($null -ne $record.PSObject.Properties["processId"] -and (Test-DevWSInteger $record.processId)) { [int]$record.processId } else { 0 }
-            processStartTimeUtc = if ($null -ne $record.PSObject.Properties["processStartTimeUtc"] -and $record.processStartTimeUtc -is [string]) { [string]$record.processStartTimeUtc } else { "" }
+            processStartTimeUtc = ConvertTo-DevWSRuntimeProcessStartTime -Value $(if ($null -ne $record.PSObject.Properties["processStartTimeUtc"]) { $record.processStartTimeUtc } else { $null })
         }
     }
 
