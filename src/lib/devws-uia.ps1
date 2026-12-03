@@ -198,6 +198,210 @@ function Get-DevWSUiaErrorText {
     return "${typeName}: $message"
 }
 
+function Get-DevWSRuntimeIdText {
+    # UI Automation runtime ids are only valid for the lifetime of the element
+    # that produced them. That is exactly what window/tab lifetime identity
+    # needs: a recreated window or tab gets a new runtime id, while title
+    # changes and tab reordering do not recreate the element.
+    param([AllowNull()]$Element)
+
+    if ($null -eq $Element) {
+        return $null
+    }
+
+    try {
+        $runtimeId = $Element.GetRuntimeId()
+
+        if ($null -eq $runtimeId) {
+            return $null
+        }
+
+        $parts = @($runtimeId | ForEach-Object { [string]$_ })
+
+        if ($parts.Count -eq 0) {
+            return $null
+        }
+
+        return ($parts -join ".")
+    }
+    catch {
+        return $null
+    }
+}
+
+function Get-DevWSTerminalRuntimeIdentity {
+    # Read the window-lifetime identity of an exact Windows Terminal HWND.
+    # The top-level window runtime id is derived from the HWND itself and is
+    # therefore useless for detecting HWND reuse. The TabView element's runtime
+    # id (and its per-tab descendants' runtime ids) is tied to the live XAML
+    # object graph and changes when the window is recreated, even inside the
+    # same Windows Terminal process.
+    #
+    # Read-only. Every failure is returned as structured data.
+    param(
+        [Parameter(Mandatory)][long]$Hwnd,
+        [scriptblock]$RootProvider = $null,
+        [scriptblock]$TabProvider = $null,
+        [scriptblock]$TabViewProvider = $null,
+        [scriptblock]$HwndExistsProvider = $null
+    )
+
+    if ($null -eq $HwndExistsProvider) {
+        $HwndExistsProvider = { param([long]$ProbeHwnd) Test-DevWSWindowHwnd -Hwnd $ProbeHwnd }
+    }
+
+    $result = [ordered]@{
+        Ok                = $false
+        Hwnd              = [long]$Hwnd
+        WindowRuntimeId   = ""
+        TabRuntimeIds     = @()
+        TabCount          = 0
+        RuntimeIdFailures = 0
+        Complete          = $false
+        ErrorKind         = "none"
+        Error             = $null
+    }
+
+    if (-not [bool](& $HwndExistsProvider $Hwnd)) {
+        $result.ErrorKind = "hwnd-gone"
+        return [pscustomobject]$result
+    }
+
+    try {
+        Add-Type -AssemblyName UIAutomationClient
+    }
+    catch {
+        $result.ErrorKind = "uia-assembly-unavailable"
+        $result.Error = Get-DevWSUiaErrorText -Error $_
+        return [pscustomobject]$result
+    }
+
+    try {
+        if ($null -ne $RootProvider) {
+            $root = & $RootProvider $Hwnd
+        }
+        else {
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+        }
+    }
+    catch {
+        $result.ErrorKind = "uia-from-handle-failed"
+        $result.Error = Get-DevWSUiaErrorText -Error $_
+        return [pscustomobject]$result
+    }
+
+    if ($null -eq $root) {
+        $result.ErrorKind = "uia-null-element"
+        return [pscustomobject]$result
+    }
+
+    try {
+        if ($null -ne $TabViewProvider) {
+            $tabView = & $TabViewProvider $root
+        }
+        else {
+            $condition = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+                "TabView"
+            )
+            $tabView = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+        }
+    }
+    catch {
+        $result.ErrorKind = "uia-tabview-read-failed"
+        $result.Error = Get-DevWSUiaErrorText -Error $_
+        return [pscustomobject]$result
+    }
+
+    if ($null -eq $tabView) {
+        $result.ErrorKind = "tabview-missing"
+        return [pscustomobject]$result
+    }
+
+    $windowRuntimeId = Get-DevWSRuntimeIdText -Element $tabView
+
+    if ([string]::IsNullOrWhiteSpace([string]$windowRuntimeId)) {
+        $result.ErrorKind = "tabview-runtime-id-unavailable"
+        return [pscustomobject]$result
+    }
+
+    try {
+        if ($null -ne $TabProvider) {
+            $tabs = & $TabProvider $root
+        }
+        else {
+            $tabs = $root.FindAll(
+                [System.Windows.Automation.TreeScope]::Descendants,
+                (New-DevWSTabItemCondition)
+            )
+        }
+    }
+    catch {
+        $result.ErrorKind = "uia-findall-failed"
+        $result.Error = Get-DevWSUiaErrorText -Error $_
+        return [pscustomobject]$result
+    }
+
+    if ($null -eq $tabs) {
+        $result.ErrorKind = "uia-findall-null"
+        return [pscustomobject]$result
+    }
+
+    try {
+        $tabCount = [int]$tabs.Count
+    }
+    catch {
+        $result.ErrorKind = "uia-collection-failed"
+        $result.Error = Get-DevWSUiaErrorText -Error $_
+        return [pscustomobject]$result
+    }
+
+    $tabRuntimeIds = [System.Collections.Generic.List[string]]::new()
+    $failures = 0
+    $firstError = $null
+
+    for ($i = 0; $i -lt $tabCount; $i++) {
+        $tab = $null
+
+        try {
+            $tab = $tabs.Item($i)
+        }
+        catch {
+            $failures++
+            if ($null -eq $firstError) { $firstError = $_ }
+            $tabRuntimeIds.Add("") | Out-Null
+            continue
+        }
+
+        if ($null -eq $tab) {
+            $failures++
+            $tabRuntimeIds.Add("") | Out-Null
+            continue
+        }
+
+        $runtimeId = Get-DevWSRuntimeIdText -Element $tab
+
+        if ([string]::IsNullOrWhiteSpace([string]$runtimeId)) {
+            $failures++
+            $tabRuntimeIds.Add("") | Out-Null
+        }
+        else {
+            $tabRuntimeIds.Add([string]$runtimeId) | Out-Null
+        }
+    }
+
+    $result.Ok                = $true
+    $result.WindowRuntimeId   = [string]$windowRuntimeId
+    $result.TabRuntimeIds     = @($tabRuntimeIds.ToArray())
+    $result.TabCount          = $tabCount
+    $result.RuntimeIdFailures = $failures
+    $result.Complete          = ($failures -eq 0)
+    $result.ErrorKind         = if ($failures -eq 0) { "none" } else { "tab-runtime-id-read-failed" }
+    $result.Error              = Get-DevWSUiaErrorText -Error $firstError
+
+    return [pscustomobject]$result
+}
+
 function New-DevWSTabReadResult {
     # Structured per-HWND observation. HwndPresent is a separate fact from Ok:
     # a live HWND can have an unsuccessful tab read, and a successful empty
@@ -660,6 +864,188 @@ function Select-DevWSTabByIndexFromHwnd {
     return $true
 }
 
+function Select-DevWSTabByRuntimeIdFromHwnd {
+    # Select a configured tab by its UI Automation lifetime id, never by a
+    # positional guess. The runtime id survives title changes and reordering
+    # but is unique to the live tab element.
+    param(
+        [Parameter(Mandatory)][long]$Hwnd,
+        [Parameter(Mandatory)][string]$RuntimeId,
+        [string]$Context = "terminal"
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RuntimeId)) {
+        throw "No verified tab runtime id is available for $Context (HWND $Hwnd); refusing to select by position."
+    }
+
+    Add-Type -AssemblyName UIAutomationClient
+
+    try {
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+    }
+    catch {
+        throw "Window for $Context (HWND $Hwnd) is no longer available."
+    }
+
+    if ($null -eq $root) {
+        throw "Window for $Context (HWND $Hwnd) is no longer available."
+    }
+
+    $tabs = $root.FindAll(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        (New-DevWSTabItemCondition)
+    )
+
+    $target = $null
+
+    foreach ($tab in $tabs) {
+        if ((Get-DevWSRuntimeIdText -Element $tab) -eq $RuntimeId) {
+            $target = $tab
+            break
+        }
+    }
+
+    if ($null -eq $target) {
+        throw "The verified tab runtime id '$RuntimeId' no longer exists for $Context (HWND $Hwnd); refusing to select by position."
+    }
+
+    try {
+        $target.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    }
+    catch {
+        throw "Could not select the verified tab for $Context (HWND $Hwnd): $($_.Exception.Message)"
+    }
+
+    $deadline  = (Get-Date).AddSeconds(3)
+    $confirmed = $false
+
+    while ((Get-Date) -lt $deadline -and -not $confirmed) {
+        foreach ($tab in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-DevWSTabItemCondition))) {
+            if ((Get-DevWSRuntimeIdText -Element $tab) -ne $RuntimeId) {
+                continue
+            }
+
+            try {
+                $confirmed = [bool]$tab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
+            }
+            catch {
+                $confirmed = $false
+            }
+
+            break
+        }
+
+        if (-not $confirmed) {
+            Start-Sleep -Milliseconds 100
+        }
+    }
+
+    if (-not $confirmed) {
+        throw "Verified tab runtime id '$RuntimeId' did not report selected for $Context (HWND $Hwnd)."
+    }
+
+    return $true
+}
+
+function Select-DevWSTabByManagedIndexFromHwnd {
+    # Legacy canonical-title windows only: resolve the configured index from
+    # the tab's managed title, then select that exact element. Never infer an
+    # index from visual order.
+    param(
+        [Parameter(Mandatory)][long]$Hwnd,
+        [Parameter(Mandatory)][string]$WindowId,
+        [Parameter(Mandatory)][int]$ConfiguredIndex,
+        [string]$Context = "terminal"
+    )
+
+    Add-Type -AssemblyName UIAutomationClient
+
+    try {
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+    }
+    catch {
+        throw "Window for $Context (HWND $Hwnd) is no longer available."
+    }
+
+    if ($null -eq $root) {
+        throw "Window for $Context (HWND $Hwnd) is no longer available."
+    }
+
+    $tabs = $root.FindAll(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        (New-DevWSTabItemCondition)
+    )
+
+    $matches = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($tab in $tabs) {
+        try {
+            $name = [string]$tab.Current.Name
+        }
+        catch {
+            continue
+        }
+
+        $resolved = Resolve-DevWSTerminalTabTitle -WindowId $WindowId -Title $name
+
+        if ([bool]$resolved.IsManaged -and [int]$resolved.TabIndex -eq $ConfiguredIndex) {
+            $matches.Add($tab) | Out-Null
+        }
+    }
+
+    if ($matches.Count -ne 1) {
+        throw "Configured tab $ConfiguredIndex for $Context (HWND $Hwnd) is not uniquely identified by its managed title; refusing to select by position."
+    }
+
+    $target = $matches[0]
+
+    try {
+        $target.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    }
+    catch {
+        throw "Could not select configured tab $ConfiguredIndex for $Context (HWND $Hwnd): $($_.Exception.Message)"
+    }
+
+    $deadline  = (Get-Date).AddSeconds(3)
+    $confirmed = $false
+
+    while ((Get-Date) -lt $deadline -and -not $confirmed) {
+        foreach ($tab in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-DevWSTabItemCondition))) {
+            try {
+                $name = [string]$tab.Current.Name
+            }
+            catch {
+                continue
+            }
+
+            $resolved = Resolve-DevWSTerminalTabTitle -WindowId $WindowId -Title $name
+
+            if (-not ([bool]$resolved.IsManaged -and [int]$resolved.TabIndex -eq $ConfiguredIndex)) {
+                continue
+            }
+
+            try {
+                $confirmed = [bool]$tab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
+            }
+            catch {
+                $confirmed = $false
+            }
+
+            break
+        }
+
+        if (-not $confirmed) {
+            Start-Sleep -Milliseconds 100
+        }
+    }
+
+    if (-not $confirmed) {
+        throw "Configured tab $ConfiguredIndex for $Context (HWND $Hwnd) did not report selected after UI Automation selection."
+    }
+
+    return $true
+}
+
 function New-DevWSTerminalTabSnapshotUnavailable {
     param(
         [long]$Hwnd = 0,
@@ -704,13 +1090,32 @@ function Resolve-DevWSTerminalTabSnapshot {
         [int]$ConfiguredTabCount = -1,
         [long]$Hwnd = 0,
         [AllowEmptyCollection()]
-        [object[]]$Entries = @()
+        [object[]]$Entries = @(),
+        [AllowEmptyCollection()]
+        [string[]]$ConfiguredRuntimeIds = @()
     )
 
     $entryList = @($Entries)
 
     if ($entryList.Count -eq 0) {
         return (New-DevWSTerminalTabSnapshotUnavailable -Hwnd $Hwnd -Status "malformed-structure" -Reason "no-tabs")
+    }
+
+    # Runtime-id mapping is authoritative whenever the caller persists the
+    # per-tab lifetime ids observed at creation. Titles are only a legacy
+    # fallback; a supplied runtime-id list is never mixed with positional or
+    # title guessing.
+    $runtimeMap = @{}
+    $useRuntimeIds = (@($ConfiguredRuntimeIds).Count -gt 0)
+
+    if ($useRuntimeIds) {
+        for ($i = 0; $i -lt @($ConfiguredRuntimeIds).Count; $i++) {
+            $id = [string]$ConfiguredRuntimeIds[$i]
+
+            if (-not [string]::IsNullOrWhiteSpace($id) -and -not $runtimeMap.ContainsKey($id)) {
+                $runtimeMap[$id] = $i
+            }
+        }
     }
 
     $enriched     = [System.Collections.Generic.List[object]]::new()
@@ -722,23 +1127,36 @@ function Resolve-DevWSTerminalTabSnapshot {
     for ($i = 0; $i -lt $entryList.Count; $i++) {
         $entry      = $entryList[$i]
         $name       = if ($null -eq $entry) { $null } else { [string]$entry.Name }
+        $runtimeId  = if ($null -ne $entry -and $null -ne $entry.PSObject.Properties["RuntimeId"]) { [string]$entry.RuntimeId } else { "" }
         $isSelected = if ($null -eq $entry) { $false } else { [bool]$entry.IsSelected }
 
         if ($isSelected) {
             $selected.Add($i) | Out-Null
         }
 
-        $resolved   = Resolve-DevWSTerminalTabTitle -WindowId $WindowId -Title $name
-        $managed    = [bool]$resolved.IsManaged
+        $managed    = $false
         $configured = $null
 
-        if ($managed) {
-            $configured = [int]$resolved.TabIndex
-
-            if ($name -ieq $WindowId) {
-                $baseMatches++
+        if ($useRuntimeIds) {
+            if (-not [string]::IsNullOrWhiteSpace($runtimeId) -and $runtimeMap.ContainsKey($runtimeId)) {
+                $managed    = $true
+                $configured = [int]$runtimeMap[$runtimeId]
             }
+        }
+        else {
+            $resolved = Resolve-DevWSTerminalTabTitle -WindowId $WindowId -Title $name
 
+            if ([bool]$resolved.IsManaged) {
+                $managed    = $true
+                $configured = [int]$resolved.TabIndex
+
+                if ($name -ieq $WindowId) {
+                    $baseMatches++
+                }
+            }
+        }
+
+        if ($managed) {
             if (-not $indexCounts.ContainsKey($configured)) {
                 $indexCounts[$configured] = 0
             }
@@ -752,6 +1170,7 @@ function Resolve-DevWSTerminalTabSnapshot {
         $enriched.Add([pscustomobject]@{
             VisualIndex        = $i
             Name               = $name
+            RuntimeId          = $runtimeId
             IsManaged          = $managed
             ConfiguredTabIndex = $configured
             IsSelected         = $isSelected
@@ -857,7 +1276,9 @@ function Get-DevWSTerminalTabSnapshotFromHwnd {
         [long]$Hwnd,
         [Parameter(Mandatory)]
         [string]$WindowId,
-        [int]$ConfiguredTabCount = -1
+        [int]$ConfiguredTabCount = -1,
+        [AllowEmptyCollection()]
+        [string[]]$ConfiguredRuntimeIds = @()
     )
 
     Add-Type -AssemblyName UIAutomationClient
@@ -904,8 +1325,12 @@ function Get-DevWSTerminalTabSnapshotFromHwnd {
             $isSelected = $false
         }
 
-        $entries.Add([pscustomobject]@{ Name = $name; IsSelected = $isSelected }) | Out-Null
+        $entries.Add([pscustomobject]@{
+            Name       = $name
+            RuntimeId  = (Get-DevWSRuntimeIdText -Element $tab)
+            IsSelected = $isSelected
+        }) | Out-Null
     }
 
-    return (Resolve-DevWSTerminalTabSnapshot -Hwnd $Hwnd -WindowId $WindowId -ConfiguredTabCount $ConfiguredTabCount -Entries $entries.ToArray())
+    return (Resolve-DevWSTerminalTabSnapshot -Hwnd $Hwnd -WindowId $WindowId -ConfiguredTabCount $ConfiguredTabCount -Entries $entries.ToArray() -ConfiguredRuntimeIds $ConfiguredRuntimeIds)
 }

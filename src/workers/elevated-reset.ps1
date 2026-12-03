@@ -77,8 +77,8 @@ function Reset-DevWSTerminal {
 
     if ($null -eq $IdentityProvider) {
         $IdentityProvider = {
-            param([long]$TargetHwnd, [string]$TargetWindowId, [int]$TargetProcessId = 0, [string]$TargetProcessStartTimeUtc = "")
-            Test-DevWSResetTargetIdentity -Hwnd $TargetHwnd -WindowId $TargetWindowId -ExpectedProcessId $TargetProcessId -ExpectedProcessStartTimeUtc $TargetProcessStartTimeUtc
+            param([long]$TargetHwnd, [string]$TargetWindowId, [int]$TargetProcessId = 0, [string]$TargetProcessStartTimeUtc = "", [string]$TargetWindowRuntimeId = "")
+            Test-DevWSResetTargetIdentity -Hwnd $TargetHwnd -WindowId $TargetWindowId -ExpectedProcessId $TargetProcessId -ExpectedProcessStartTimeUtc $TargetProcessStartTimeUtc -ExpectedWindowRuntimeId $TargetWindowRuntimeId
         }
     }
 
@@ -126,8 +126,21 @@ function Reset-DevWSTerminal {
 
     if ($null -eq $StatePublisher) {
         $StatePublisher = {
-            param([string]$TargetSetId, [string]$TargetTerminalId, [string]$TargetWindowId, [long]$TargetHwnd)
-            Update-DevWSRuntimeTerminal -SetId $TargetSetId -Id $TargetTerminalId -WindowId $TargetWindowId -Hwnd $TargetHwnd
+            param(
+                [string]$TargetSetId,
+                [string]$TargetTerminalId,
+                [string]$TargetWindowId,
+                [long]$TargetHwnd,
+                [AllowEmptyString()][string]$TargetWindowRuntimeId = "",
+                [AllowEmptyCollection()][string[]]$TargetTabRuntimeIds = @()
+            )
+            Update-DevWSRuntimeTerminal `
+                -SetId $TargetSetId `
+                -Id $TargetTerminalId `
+                -WindowId $TargetWindowId `
+                -Hwnd $TargetHwnd `
+                -WindowRuntimeId $TargetWindowRuntimeId `
+                -TabRuntimeIds $TargetTabRuntimeIds
         }
     }
 
@@ -207,7 +220,12 @@ function Reset-DevWSTerminal {
         # before the destructive call; a gone, foreign, unreadable, or
         # title-family-mismatched target refuses instead of guessing identity.
         try {
-            $revalidation = & $IdentityProvider ([long]$decision.Hwnd) $windowId $decision.ProcessId $decision.ProcessStartTimeUtc
+            $revalidation = if ([string]::IsNullOrWhiteSpace([string]$decision.WindowRuntimeId)) {
+                & $IdentityProvider ([long]$decision.Hwnd) $windowId $decision.ProcessId $decision.ProcessStartTimeUtc
+            }
+            else {
+                & $IdentityProvider ([long]$decision.Hwnd) $windowId $decision.ProcessId $decision.ProcessStartTimeUtc $decision.WindowRuntimeId
+            }
         }
         catch {
             throw "Refusing to reset terminal '$terminalId' ($windowId): target identity revalidation failed immediately before the destructive close: $($_.Exception.Message)"
@@ -241,35 +259,29 @@ function Reset-DevWSTerminal {
     & $CreateProvider ([string[]]$createArguments)
 
     $createdHwnd = [long]0
+    $createdRuntimeId = ""
+    $createdTabRuntimeIds = @()
 
     if ($usingDefaultCreateProvider) {
-        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(15)
+        # Positive correlation: a locator tab proves which named window
+        # received the kick, and the window must be new relative to the
+        # pre-create population. Enumeration differences alone are never
+        # trusted as identity.
+        $correlated = Get-DevWSLaunchWindowIdentity `
+            -WindowId $windowId `
+            -ConfiguredTabCount (@($Terminal.tabs).Count) `
+            -BaselineHwnds $beforeCreateHwnds `
+            -TimeoutSeconds 15
 
-        while ([DateTimeOffset]::UtcNow -lt $deadline) {
-            $afterCreate = @(Get-DevWSTerminalTopLevelHwnds)
-            $new = @($afterCreate | Where-Object { -not ($beforeCreateHwnds -contains [long]$_) })
-
-            if ($new.Count -eq 1) {
-                $createdHwnd = [long]$new[0]
-                break
-            }
-
-            if ($new.Count -gt 1) {
-                throw "Terminal '$terminalId' ($windowId) was recreated but $($new.Count) new Windows Terminal windows appeared; refusing to choose an identity."
-            }
-
-            Start-Sleep -Milliseconds 150
-        }
-
-        if ($createdHwnd -le 0) {
-            throw "Terminal '$terminalId' ($windowId) was recreated but a new Windows Terminal window identity did not appear."
-        }
+        $createdHwnd = [long]$correlated.Hwnd
+        $createdRuntimeId = [string]$correlated.WindowRuntimeId
+        $createdTabRuntimeIds = @($correlated.TabRuntimeIds)
 
         $recovery = [pscustomobject]@{
             Ok         = $true
             Hwnd       = $createdHwnd
             State      = "present"
-            Source     = "window-diff"
+            Source     = "locator-correlated"
             Diagnostic = $null
             Attempts   = 1
         }
@@ -309,9 +321,25 @@ function Reset-DevWSTerminal {
         Move-DevWSWindowHwnd -Hwnd $hwnd -Layout $layoutValue -Context "terminal '$terminalId' ($windowId)"
     }
 
-    # New-DevWSTerminalCreateArguments already selected activeTab via the
-    # creation argument list; no post-create `wt` selection is needed.
-    & $StatePublisher $SetId $terminalId $windowId $hwnd
+    # The creation argument list selected activeTab before the temporary
+    # locator tab existed. Re-select the configured tab by its verified
+    # lifetime id; never infer from visual position.
+    $activeTabIndex = [int]$Terminal.activeTab
+    $activeRuntimeId = if (@($createdTabRuntimeIds).Count -gt $activeTabIndex) { [string]$createdTabRuntimeIds[$activeTabIndex] } else { "" }
+
+    if (-not [string]::IsNullOrWhiteSpace($activeRuntimeId)) {
+        [void](Select-DevWSTabByRuntimeIdFromHwnd `
+            -Hwnd $hwnd `
+            -RuntimeId $activeRuntimeId `
+            -Context "terminal '$terminalId' ($windowId)")
+    }
+
+    if ($usingDefaultCreateProvider) {
+        & $StatePublisher $SetId $terminalId $windowId $hwnd $createdRuntimeId $createdTabRuntimeIds
+    }
+    else {
+        & $StatePublisher $SetId $terminalId $windowId $hwnd
+    }
 }
 
 # One-shot authenticated pipe transport (Public Security Phase 2-D): exactly

@@ -38,6 +38,7 @@ function Invoke-DevWSTerminalFocusOperation {
 
     $errors  = [System.Collections.Generic.List[string]]::new()
     $skipped = [System.Collections.Generic.List[string]]::new()
+    $limitations = [System.Collections.Generic.List[string]]::new()
 
     # Reverse order intentionally: the first configured terminal becomes the
     # final active window. Strictly non-creating: this validates existing
@@ -63,10 +64,35 @@ function Invoke-DevWSTerminalFocusOperation {
             Focus-DevWSWindowHwnd -Hwnd $identity.Hwnd -Context "terminal '$terminalId' ($windowId)"
 
             # HWND-scoped UI Automation selection: no `wt`, no creation risk.
-            [void](Select-DevWSTabByIndexFromHwnd `
-                -Hwnd $identity.Hwnd `
-                -Index ([int]$terminal.activeTab) `
-                -Context "terminal '$terminalId' ($windowId)")
+            # Select only by a verified lifetime tab identity, never by visual
+            # position.
+            $entry = if ($null -ne $State -and -not [string]::IsNullOrWhiteSpace($terminalId)) {
+                Get-DevWSRuntimeTerminal -State $State -SetId $SetId -Id $terminalId
+            }
+            else {
+                $null
+            }
+
+            $configuredTabIds = if ($null -ne $entry -and $null -ne $entry.PSObject.Properties["tabRuntimeIds"]) { @($entry.tabRuntimeIds) } else { @() }
+            $activeIndex = [int]$terminal.activeTab
+            $activeRuntimeId = if (@($configuredTabIds).Count -gt $activeIndex) { [string]$configuredTabIds[$activeIndex] } else { "" }
+
+            if (-not [string]::IsNullOrWhiteSpace($activeRuntimeId)) {
+                [void](Select-DevWSTabByRuntimeIdFromHwnd `
+                    -Hwnd $identity.Hwnd `
+                    -RuntimeId $activeRuntimeId `
+                    -Context "terminal '$terminalId' ($windowId)")
+            }
+            elseif ($identity.IdentityEvidence -eq "title") {
+                [void](Select-DevWSTabByManagedIndexFromHwnd `
+                    -Hwnd $identity.Hwnd `
+                    -WindowId $windowId `
+                    -ConfiguredIndex $activeIndex `
+                    -Context "terminal '$terminalId' ($windowId)")
+            }
+            else {
+                $limitations.Add("terminal '$terminalId' ($windowId) was focused but activeTab $activeIndex was not applied: no verified tab lifetime identity is recorded") | Out-Null
+            }
 
             if ($identity.Source -eq "uia") {
                 Update-DevWSRuntimeTerminal -SetId $SetId -Id $terminalId -WindowId $windowId -Hwnd $identity.Hwnd
@@ -82,7 +108,17 @@ function Invoke-DevWSTerminalFocusOperation {
     }
 
     if ($skipped.Count -gt 0) {
-        return "OK; skipped missing: $($skipped -join ', ')"
+        $message = "OK; skipped missing: $($skipped -join ', ')"
+
+        if ($limitations.Count -gt 0) {
+            $message += "; limitations: $($limitations -join ' | ')"
+        }
+
+        return $message
+    }
+
+    if ($limitations.Count -gt 0) {
+        return "OK; limitations: $($limitations -join ' | ')"
     }
 
     return "OK"
@@ -148,6 +184,13 @@ function Invoke-DevWSTerminalCaptureOperation {
 
         $identity = Resolve-DevWSTerminalHwnd -WindowId $windowId -SetId $SetId -State $State -TerminalId $terminalId
         $locator  = $null
+        $entry = if ($null -ne $State -and -not [string]::IsNullOrWhiteSpace($terminalId)) {
+            Get-DevWSRuntimeTerminal -State $State -SetId $SetId -Id $terminalId
+        }
+        else {
+            $null
+        }
+        $configuredTabIds = if ($null -ne $entry -and $null -ne $entry.PSObject.Properties["tabRuntimeIds"]) { @($entry.tabRuntimeIds) } else { @() }
 
         # Pass 6D: read-only active-tab snapshot for an already-resolved exact
         # identity. This observation happens BEFORE any locator-assisted
@@ -167,7 +210,8 @@ function Invoke-DevWSTerminalCaptureOperation {
                 $snapshot = Get-DevWSTerminalTabSnapshotFromHwnd `
                     -Hwnd $identity.Hwnd `
                     -WindowId $windowId `
-                    -ConfiguredTabCount (@($terminal.tabs).Count)
+                    -ConfiguredTabCount (@($terminal.tabs).Count) `
+                    -ConfiguredRuntimeIds $configuredTabIds
 
                 $snapshotEntry.status = [string]$snapshot.Status
 
@@ -246,12 +290,25 @@ function Invoke-DevWSTerminalCaptureOperation {
                     }
 
                     # Creating the locator changed the active tab. Restore the
-                    # configured activeTab without invoking `wt`; if the window
-                    # disappeared, this fails instead of creating anything.
-                    [void](Select-DevWSTabByIndexFromHwnd `
-                        -Hwnd $locator.Hwnd `
-                        -Index $activeTab `
-                        -Context "terminal '$terminalId' ($windowId)")
+                    # configured activeTab without invoking `wt`; use a
+                    # verified tab runtime id when present, otherwise fall back
+                    # to the canonical managed title family that authorized the
+                    # locator in the first place.
+                    $activeRuntimeId = if ($identity.Source -eq "state" -and @($configuredTabIds).Count -gt $activeTab) { [string]$configuredTabIds[$activeTab] } else { "" }
+
+                    if (-not [string]::IsNullOrWhiteSpace($activeRuntimeId)) {
+                        [void](Select-DevWSTabByRuntimeIdFromHwnd `
+                            -Hwnd $locator.Hwnd `
+                            -RuntimeId $activeRuntimeId `
+                            -Context "terminal '$terminalId' ($windowId)")
+                    }
+                    else {
+                        [void](Select-DevWSTabByManagedIndexFromHwnd `
+                            -Hwnd $locator.Hwnd `
+                            -WindowId $windowId `
+                            -ConfiguredIndex $activeTab `
+                            -Context "terminal '$terminalId' ($windowId)")
+                    }
                 }
             }
         }

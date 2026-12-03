@@ -129,6 +129,14 @@ function Read-DevWSRuntimeState {
             hwnd                = [long]$record.hwnd
             processId           = if ($null -ne $record.PSObject.Properties["processId"] -and (Test-DevWSInteger $record.processId)) { [int]$record.processId } else { 0 }
             processStartTimeUtc = ConvertTo-DevWSRuntimeProcessStartTime -Value $(if ($null -ne $record.PSObject.Properties["processStartTimeUtc"]) { $record.processStartTimeUtc } else { $null })
+            windowRuntimeId     = if ($null -ne $record.PSObject.Properties["windowRuntimeId"] -and $record.windowRuntimeId -is [string]) { [string]$record.windowRuntimeId } else { "" }
+            tabRuntimeIds       = @(
+                if ($null -ne $record.PSObject.Properties["tabRuntimeIds"] -and $null -ne $record.tabRuntimeIds) {
+                    foreach ($item in @($record.tabRuntimeIds)) {
+                        if ($item -is [string]) { [string]$item } else { "" }
+                    }
+                }
+            )
         }
     }
 
@@ -174,7 +182,11 @@ function Set-DevWSRuntimeTerminal {
         $Hwnd,
         [int]$ProcessId = 0,
         [AllowEmptyString()]
-        [string]$ProcessStartTimeUtc = ""
+        [string]$ProcessStartTimeUtc = "",
+        [AllowEmptyString()]
+        [string]$WindowRuntimeId = "",
+        [AllowEmptyCollection()]
+        [string[]]$TabRuntimeIds = @()
     )
 
     $key = Get-DevWSRuntimeTerminalKey -SetId $SetId -Id $Id
@@ -190,6 +202,8 @@ function Set-DevWSRuntimeTerminal {
         hwnd                = [long]$Hwnd
         processId           = [int]$ProcessId
         processStartTimeUtc = [string]$ProcessStartTimeUtc
+        windowRuntimeId     = [string]$WindowRuntimeId
+        tabRuntimeIds       = @($TabRuntimeIds | ForEach-Object { [string]$_ })
     }
 }
 
@@ -270,10 +284,16 @@ function Update-DevWSRuntimeTerminal {
         [int]$ProcessId = 0,
         [AllowEmptyString()]
         [string]$ProcessStartTimeUtc = "",
+        [AllowEmptyString()]
+        [string]$WindowRuntimeId = "",
+        [AllowEmptyCollection()]
+        [string[]]$TabRuntimeIds = @(),
         [string]$Path
     )
 
     $state = Read-DevWSRuntimeState -Path $Path
+    $existing = Get-DevWSRuntimeTerminal -State $state -SetId $SetId -Id $Id
+    $sameWindow = ($null -ne $existing -and [long]$existing.hwnd -eq [long]$Hwnd)
 
     if ($ProcessId -le 0 -or [string]::IsNullOrWhiteSpace($ProcessStartTimeUtc)) {
         $identityCommand = Get-Command Get-DevWSWindowProcessIdentity -ErrorAction SilentlyContinue
@@ -288,6 +308,20 @@ function Update-DevWSRuntimeTerminal {
         }
     }
 
-    Set-DevWSRuntimeTerminal -State $state -SetId $SetId -Id $Id -WindowId $WindowId -Hwnd $Hwnd -ProcessId $ProcessId -ProcessStartTimeUtc $ProcessStartTimeUtc
+    # A non-destructive refresh (focus/capture) must never erase a stronger
+    # lifetime identity that was recorded for the same exact HWND.
+    if ($sameWindow) {
+        if ([string]::IsNullOrWhiteSpace($WindowRuntimeId) -and $null -ne $existing.PSObject.Properties["windowRuntimeId"]) {
+            $WindowRuntimeId = [string]$existing.windowRuntimeId
+        }
+
+        if (@($TabRuntimeIds).Count -eq 0 -and
+            $WindowRuntimeId -eq [string]$existing.windowRuntimeId -and
+            $null -ne $existing.PSObject.Properties["tabRuntimeIds"]) {
+            $TabRuntimeIds = @($existing.tabRuntimeIds | ForEach-Object { [string]$_ })
+        }
+    }
+
+    Set-DevWSRuntimeTerminal -State $state -SetId $SetId -Id $Id -WindowId $WindowId -Hwnd $Hwnd -ProcessId $ProcessId -ProcessStartTimeUtc $ProcessStartTimeUtc -WindowRuntimeId $WindowRuntimeId -TabRuntimeIds $TabRuntimeIds
     Save-DevWSRuntimeState -State $state -Path $Path
 }

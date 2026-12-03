@@ -5605,10 +5605,254 @@ try {
             -TabNames (New-DevWSPresentTabNameSet -Names @("TITLE-W#DevWS:1"))) "legacy canonical family still validates"
     }
 
+    Test-Case "window-lifetime runtime ids are read and matched independently of titles" {
+        $view = [pscustomobject]@{ Kind = "TabView" }
+        $view | Add-Member -MemberType ScriptMethod -Name GetRuntimeId -Value { @(42, 101, 4, 9) }
+
+        $tab1 = [pscustomobject]@{ Kind = "tab1" }
+        $tab1 | Add-Member -MemberType ScriptMethod -Name GetRuntimeId -Value { @(42, 101, 4, 1) }
+        $tab2 = [pscustomobject]@{ Kind = "tab2" }
+        $tab2 | Add-Member -MemberType ScriptMethod -Name GetRuntimeId -Value { @(42, 101, 4, 2) }
+
+        $tabs = [System.Collections.ObjectModel.Collection[object]]::new()
+        $tabs.Add($tab1)
+        $tabs.Add($tab2)
+
+        $runtime = Get-DevWSTerminalRuntimeIdentity `
+            -Hwnd 900 `
+            -HwndExistsProvider { param([long]$H) $true } `
+            -RootProvider { param([long]$H) [pscustomobject]@{ Kind = "root" } } `
+            -TabViewProvider { param($Root) $view } `
+            -TabProvider { param($Root) $tabs }
+
+        Assert-Equal $true $runtime.Ok "runtime identity is readable"
+        Assert-Equal true $runtime.Complete "all tab runtime ids are readable"
+        Assert-Equal "42.101.4.9" $runtime.WindowRuntimeId "TabView lifetime id"
+        Assert-Equal "42.101.4.1,42.101.4.2" ($runtime.TabRuntimeIds -join ",") "tab lifetime ids preserve order"
+        Assert-Equal 2 $runtime.TabCount "tab count"
+
+        $missing = Get-DevWSTerminalRuntimeIdentity `
+            -Hwnd 900 `
+            -HwndExistsProvider { param([long]$H) $true } `
+            -RootProvider { param([long]$H) [pscustomobject]@{ Kind = "root" } } `
+            -TabViewProvider { param($Root) $null } `
+            -TabProvider { param($Root) $tabs }
+
+        Assert-Equal $false $missing.Ok "missing TabView refuses a lifetime identity"
+        Assert-Equal "tabview-missing" $missing.ErrorKind "missing TabView reason"
+
+        $titles = New-DevWSPresentTabNameSet -Names @("OC | arbitrary application title")
+
+        Assert-True (Test-DevWSHwndAssociation `
+            -WindowId "W" `
+            -ProcessName "WindowsTerminal.exe" `
+            -TabNames $titles `
+            -ExpectedWindowRuntimeId "42.101.4.9" `
+            -WindowRuntimeId "42.101.4.9") "window runtime id validates without any title"
+
+        Assert-True (-not (Test-DevWSHwndAssociation `
+            -WindowId "W" `
+            -ProcessName "WindowsTerminal.exe" `
+            -TabNames $titles `
+            -ExpectedWindowRuntimeId "42.101.4.9" `
+            -WindowRuntimeId "42.101.4.8")) "a different window lifetime never validates"
+
+        Assert-True (-not (Test-DevWSHwndAssociation `
+            -WindowId "W" `
+            -ProcessName "WindowsTerminal.exe" `
+            -TabNames $titles `
+            -ExpectedWindowRuntimeId "42.101.4.9" `
+            -WindowRuntimeId "")) "an unreadable lifetime never validates expected state"
+    }
+
+    Test-Case "runtime-state tab identity maps by lifetime id, not title or position" {
+        $entries = @(
+            [pscustomobject]@{ Name = "Build shell"; RuntimeId = "R0"; IsSelected = $false },
+            [pscustomobject]@{ Name = "OC | arbitrary"; RuntimeId = "R1"; IsSelected = $true },
+            [pscustomobject]@{ Name = "workspace title"; RuntimeId = "R2"; IsSelected = $false }
+        )
+
+        $snapshot = Resolve-DevWSTerminalTabSnapshot `
+            -WindowId "RUNTIME-W" `
+            -ConfiguredTabCount 3 `
+            -ConfiguredRuntimeIds @("R0", "R1", "R2") `
+            -Entries $entries
+
+        Assert-Equal "available" ([string]$snapshot.Status) "runtime-id mapping is available with arbitrary titles"
+        Assert-Equal 1 ([int]$snapshot.SelectedConfiguredTabIndex) "selected tab maps by lifetime id"
+
+        $reordered = @(
+            [pscustomobject]@{ Name = "Build shell"; RuntimeId = "R2"; IsSelected = $true },
+            [pscustomobject]@{ Name = "OC | arbitrary"; RuntimeId = "R0"; IsSelected = $false },
+            [pscustomobject]@{ Name = "workspace title"; RuntimeId = "R1"; IsSelected = $false }
+        )
+
+        $snapshotReorder = Resolve-DevWSTerminalTabSnapshot `
+            -WindowId "RUNTIME-W" `
+            -ConfiguredTabCount 3 `
+            -ConfiguredRuntimeIds @("R0", "R1", "R2") `
+            -Entries $reordered
+
+        Assert-Equal "available" ([string]$snapshotReorder.Status) "reordered tabs still map by lifetime id"
+        Assert-Equal 2 ([int]$snapshotReorder.SelectedConfiguredTabIndex) "visual index is never used as configured identity"
+
+        $unknownSelected = @(
+            [pscustomobject]@{ Name = "Build shell"; RuntimeId = "R0"; IsSelected = $false },
+            [pscustomobject]@{ Name = "new tab"; RuntimeId = "R9"; IsSelected = $true }
+        )
+
+        $snapshotUnknown = Resolve-DevWSTerminalTabSnapshot `
+            -WindowId "RUNTIME-W" `
+            -ConfiguredTabCount 2 `
+            -ConfiguredRuntimeIds @("R0", "R1") `
+            -Entries $unknownSelected
+
+        Assert-Equal "selected-unmanaged" ([string]$snapshotUnknown.Status) "an unrecorded selected tab never falls back to position"
+        Assert-True ($null -eq $snapshotUnknown.SelectedConfiguredTabIndex) "no guessed configured index"
+
+        $withUnknownTitle = @(
+            [pscustomobject]@{ Name = "RUNTIME-W#DevWS:1"; RuntimeId = "R0"; IsSelected = $true }
+        )
+
+        $snapshotNoTitleFallback = Resolve-DevWSTerminalTabSnapshot `
+            -WindowId "RUNTIME-W" `
+            -ConfiguredTabCount 2 `
+            -ConfiguredRuntimeIds @("R0", "") `
+            -Entries $withUnknownTitle
+
+        Assert-Equal 0 ([int]$snapshotNoTitleFallback.SelectedConfiguredTabIndex) "runtime ids are authoritative even when a title looks managed"
+    }
+
+    Test-Case "presence validates window-lifetime identity without titles or process reuse" {
+        $terminal = New-TerminalDefinition -Id "obs-runtime" -WindowId "OBS-RUNTIME" -Path $TestRoot
+        $config   = ConvertTo-TestConfig -Windows @($terminal)
+        $state    = New-DevWSRuntimeState
+        Set-DevWSRuntimeTerminal -State $state -SetId "main" -Id "obs-runtime" -WindowId "OBS-RUNTIME" -Hwnd 5015 -WindowRuntimeId "42.5015.4.9" -TabRuntimeIds @("T0", "T1")
+
+        $match = Get-DevWSTerminalPresenceSnapshot -Config $config -SetId "main" -State $state -Terminals @($terminal) -WtHwnds @(5015) `
+            -CandidateReader { param($h) throw "title/UIA traversal must not run when the window lifetime id matches" } `
+            -ProcessNameProvider { param($h) "WindowsTerminal" } `
+            -HwndExistsProvider { param($h) $true } `
+            -HwndValidator { param($h) $true } `
+            -RuntimeIdentityProvider { param($h) [pscustomobject]@{ Ok = $true; WindowRuntimeId = "42.5015.4.9"; TabRuntimeIds = @("T0", "T1"); TabCount = 2; RuntimeIdFailures = 0 } }
+
+        Assert-Equal "present" $match.Terminals[0].State "window lifetime id establishes presence"        Assert-Equal "state" $match.Terminals[0].Source "state source"
+        Assert-Equal $true ([bool]$match.Terminals[0].WindowRuntimeVerified) "window lifetime identity is recorded as verified"
+        Assert-Equal "42.5015.4.9" ([string]$match.Terminals[0].WindowRuntimeId) "window lifetime id is carried"
+
+        $mismatchState = New-DevWSRuntimeState
+        Set-DevWSRuntimeTerminal -State $mismatchState -SetId "main" -Id "obs-runtime" -WindowId "OBS-RUNTIME" -Hwnd 5015 -WindowRuntimeId "42.5015.4.9"
+
+        $mismatch = Get-DevWSTerminalPresenceSnapshot -Config $config -SetId "main" -State $mismatchState -Terminals @($terminal) -WtHwnds @(5015) `
+            -CandidateReader { param($h) New-TerminalPresenceTestRead -Hwnd $h -Names @("OBS-RUNTIME") } `
+            -ProcessNameProvider { param($h) "WindowsTerminal" } `
+            -HwndExistsProvider { param($h) $true } `
+            -HwndValidator { param($h) $true } `
+            -RuntimeIdentityProvider { param($h) [pscustomobject]@{ Ok = $true; WindowRuntimeId = "42.5015.4.8"; TabRuntimeIds = @("T0"); TabCount = 1; RuntimeIdFailures = 0 } }
+
+        Assert-Equal "inaccessible" $mismatch.Terminals[0].State "a different window lifetime never validates state"
+        Assert-Equal 0 ([int]$mismatch.Counts.Present) "no positive association for a reused HWND"
+
+        $legacyProcessOnlyState = New-DevWSRuntimeState
+        Set-DevWSRuntimeTerminal -State $legacyProcessOnlyState -SetId "main" -Id "obs-runtime" -WindowId "OBS-RUNTIME" -Hwnd 5015 -ProcessId 4242 -ProcessStartTimeUtc "2026-12-03T07:00:00.0000000Z"
+
+        $legacyProcessOnly = Get-DevWSTerminalPresenceSnapshot -Config $config -SetId "main" -State $legacyProcessOnlyState -Terminals @($terminal) -WtHwnds @(5015) `
+            -CandidateReader { param($h) throw "process-identity presence must not read titles" } `
+            -ProcessNameProvider { param($h) "WindowsTerminal" } `
+            -HwndExistsProvider { param($h) $true } `
+            -HwndValidator { param($h) $true } `
+            -ProcessIdentityProvider { param($h) [pscustomobject]@{ ProcessId = 4242; ProcessStartTimeUtc = "2026-12-03T07:00:00.0000000Z" } } `
+            -RuntimeIdentityProvider { param($h) [pscustomobject]@{ Ok = $false; ErrorKind = "tabview-missing" } }
+
+        Assert-Equal "present" $legacyProcessOnly.Terminals[0].State "legacy process identity remains discoverable"
+        Assert-Equal $false ([bool]$legacyProcessOnly.Terminals[0].WindowRuntimeVerified) "legacy process identity is not a window lifetime"
+        Assert-Equal $false ([bool]$legacyProcessOnly.Terminals[0].TitleFamilyVerified) "process-only presence is not title-verified"
+    }
+
+    Test-Case "launch correlation requires a new window and a stable TabView lifetime" {
+        $locator = [pscustomobject]@{ Hwnd = [long]900; Title = "DevWS-LOCATOR-W-1"; OwnsWindow = $false }
+        $script:launchLocatorRemoved = 0
+        $script:launchRuntimeReads = 0
+
+        $runtimeProvider = {
+            param([long]$H)
+            $script:launchRuntimeReads++
+
+            if ($script:launchRuntimeReads -eq 1) {
+                return [pscustomobject]@{
+                    Ok = $true; TabCount = 3; RuntimeIdFailures = 0; WindowRuntimeId = "42.900.1.1"
+                    TabRuntimeIds = @("T0", "T1", "LOC")
+                }
+            }
+
+            return [pscustomobject]@{
+                Ok = $true; TabCount = 2; RuntimeIdFailures = 0; WindowRuntimeId = "42.900.1.1"
+                TabRuntimeIds = @("T0", "T1")
+            }
+        }
+
+        $correlated = Get-DevWSLaunchWindowIdentity `
+            -WindowId "W" `
+            -ConfiguredTabCount 2 `
+            -BaselineHwnds @(800) `
+            -TimeoutSeconds 1 `
+            -LocatorStarter { param([string]$Target) $locator } `
+            -LocatorRemover { param($Locator) $script:launchLocatorRemoved++; [pscustomobject]@{ Removed = $true; Message = "OK" } } `
+            -RuntimeIdentityProvider $runtimeProvider `
+            -TopLevelValidator { param([long]$H) $true } `
+            -ProcessNameProvider { param([long]$H) "WindowsTerminal" } `
+            -ProcessIdentityProvider { param([long]$H) [pscustomobject]@{ ProcessId = 42; ProcessStartTimeUtc = "2026-12-03T07:00:00.0000000Z" } }
+
+        Assert-Equal 900 ([long]$correlated.Hwnd) "locator HWND is the correlated window"
+        Assert-Equal "42.900.1.1" ([string]$correlated.WindowRuntimeId) "stable window lifetime"
+        Assert-Equal "T0,T1" (@($correlated.TabRuntimeIds) -join ",") "configured tab lifetime ids"
+        Assert-Equal 1 $script:launchLocatorRemoved "locator is removed before adoption"
+
+        $script:launchLocatorRemoved = 0
+
+        Assert-Throws {
+            Get-DevWSLaunchWindowIdentity `
+                -WindowId "W" `
+                -ConfiguredTabCount 2 `
+                -BaselineHwnds @(900) `
+                -TimeoutSeconds 1 `
+                -LocatorStarter { param([string]$Target) $locator } `
+                -LocatorRemover { param($Locator) $script:launchLocatorRemoved++; [pscustomobject]@{ Removed = $true; Message = "OK" } } `
+                -RuntimeIdentityProvider $runtimeProvider `
+                -TopLevelValidator { param([long]$H) $true } `
+                -ProcessNameProvider { param([long]$H) "WindowsTerminal" } `
+                -ProcessIdentityProvider { param([long]$H) $null }
+        } "already belonged" "a locator attachment to a pre-existing window is not a new DevWS window"
+
+        Assert-Equal 1 $script:launchLocatorRemoved "failed correlation still removes the locator"
+
+        $script:launchLocatorRemoved = 0
+        $locatorOnlyProvider = {
+            param([long]$H)
+            [pscustomobject]@{ Ok = $true; TabCount = 1; RuntimeIdFailures = 0; WindowRuntimeId = "42.900.1.2"; TabRuntimeIds = @("LOC") }
+        }
+
+        Assert-Throws {
+            Get-DevWSLaunchWindowIdentity `
+                -WindowId "W" `
+                -ConfiguredTabCount 2 `
+                -BaselineHwnds @(800) `
+                -TimeoutSeconds 1 `
+                -LocatorStarter { param([string]$Target) $locator } `
+                -LocatorRemover { param($Locator) $script:launchLocatorRemoved++; [pscustomobject]@{ Removed = $true; Message = "OK" } } `
+                -RuntimeIdentityProvider $locatorOnlyProvider `
+                -TopLevelValidator { param([long]$H) $true } `
+                -ProcessNameProvider { param([long]$H) "WindowsTerminal" } `
+                -ProcessIdentityProvider { param([long]$H) $null }
+        } "expected exactly" "a locator-only window is not adopted"
+
+        Assert-Equal 1 $script:launchLocatorRemoved "locator-only window is removed"
+    }
+
     Test-Case "runtime state round-trips optional process identity" {
         $state = New-DevWSRuntimeState
         $start = "2026-12-03T07:00:00.0000000Z"
-        Set-DevWSRuntimeTerminal -State $state -SetId "main" -Id "titled" -WindowId "TITLE-W" -Hwnd 7777 -ProcessId 4242 -ProcessStartTimeUtc $start
+        Set-DevWSRuntimeTerminal -State $state -SetId "main" -Id "titled" -WindowId "TITLE-W" -Hwnd 7777 -ProcessId 4242 -ProcessStartTimeUtc $start -WindowRuntimeId "42.7777.4.9" -TabRuntimeIds @("42.7777.4.1", "42.7777.4.2")
 
         $path = Join-Path $TestRoot "state\process-identity.json"
         Save-DevWSRuntimeState -State $state -Path $path
@@ -5617,6 +5861,8 @@ try {
         $entry  = Get-DevWSRuntimeTerminal -State $loaded -SetId "main" -Id "titled"
         Assert-Equal 4242 ([int]$entry.processId) "process id persisted"
         Assert-Equal $start ([string]$entry.processStartTimeUtc) "process start time persisted"
+        Assert-Equal "42.7777.4.9" ([string]$entry.windowRuntimeId) "window lifetime id persisted"
+        Assert-Equal "42.7777.4.1,42.7777.4.2" (@($entry.tabRuntimeIds) -join ",") "tab lifetime ids persisted"
 
         # A legacy record without these optional fields normalizes to empty.
         $legacyPath = Join-Path $TestRoot "state\legacy-identity.json"
@@ -5633,6 +5879,8 @@ try {
         $legacy      = Get-DevWSRuntimeTerminal -State $legacyState -SetId "main" -Id "legacy"
         Assert-Equal 0 ([int]$legacy.processId) "missing process id normalizes to zero"
         Assert-Equal "" ([string]$legacy.processStartTimeUtc) "missing start time normalizes to empty"
+        Assert-Equal "" ([string]$legacy.windowRuntimeId) "missing window lifetime id normalizes to empty"
+        Assert-Equal 0 (@($legacy.tabRuntimeIds).Count) "missing tab lifetime ids normalize to empty"
     }
 
     Test-Case "UIA-recovered HWNDs must belong to Windows Terminal" {
@@ -5722,7 +5970,7 @@ try {
         $stateIndex = $planLib.IndexOf("Step 1: state-first exact validation")
         $candidateIndex = $planLib.IndexOf("Step 2: unmatched candidates")
         Assert-True ($stateIndex -ge 0 -and $candidateIndex -gt $stateIndex) "state-first classification precedes candidate discovery"
-        Assert-Contains $planLib 'State = "present"; Source = "state"' "a validated state HWND becomes present/state"
+        Assert-True ($planLib -match '(?s)State\s*=\s*"present".{0,300}Source\s*=\s*"state"') "a validated state HWND becomes present/state"
 
         $worker = Get-SourceOf "src\workers\elevated.ps1"
         Assert-Contains $worker "Get-DevWSTerminalLaunchPlan" "launch worker delegates to the canonical plan"
@@ -6840,11 +7088,13 @@ try {
         $captureSource = $source.Substring($captureStart)
 
         $removeIndex  = $captureSource.IndexOf("Remove-DevWSLocator")
-        $restoreIndex = $captureSource.IndexOf("Select-DevWSTabByIndexFromHwnd")
+        $restoreIndex = $captureSource.IndexOf("Select-DevWSTabByRuntimeIdFromHwnd")
+        $titleIndex   = $captureSource.IndexOf("Select-DevWSTabByManagedIndexFromHwnd")
 
         Assert-True ($removeIndex -ge 0) "locator removal present"
-        Assert-True ($restoreIndex -gt $removeIndex) "activeTab is restored after locator cleanup"
-        Assert-Contains $source "-Index `$activeTab" "configured activeTab used for restoration"
+        Assert-True ($restoreIndex -gt $removeIndex) "activeTab is restored by verified runtime id after locator cleanup"
+        Assert-True ($titleIndex -gt $removeIndex) "legacy managed-title restoration remains available"
+        Assert-Contains $source "-ConfiguredIndex `$activeTab" "configured activeTab used for legacy restoration"
         Assert-NotContains $source "focus-tab" "restoration must not use wt"
     }
 
@@ -6863,7 +7113,9 @@ try {
 
         Assert-Contains $focusSource "Resolve-DevWSTerminalHwnd" "focus uses shared identity resolution"
         Assert-Contains $focusSource "Focus-DevWSWindowHwnd" "focus targets the HWND"
-        Assert-Contains $focusSource "Select-DevWSTabByIndexFromHwnd" "focus selects activeTab through HWND-scoped UIA"
+        Assert-Contains $focusSource "Select-DevWSTabByRuntimeIdFromHwnd" "focus selects activeTab by verified runtime id"
+        Assert-Contains $focusSource "Select-DevWSTabByManagedIndexFromHwnd" "focus supports legacy managed-title selection"
+        Assert-NotContains $focusSource "Select-DevWSTabByIndexFromHwnd" "focus never substitutes visual position for tab identity"
         Assert-Contains $focusSource "skipped missing" "missing terminals are skipped, not created"
         Assert-NotContains $focusSource "new-tab" "focus must never create tabs"
         Assert-NotContains $focusSource "New-DevWSTerminalCreateArguments" "focus must never create terminals"
@@ -6918,10 +7170,18 @@ try {
 
     Test-Case "reset preflight accepts only verified present or genuine missing" {
         $present = Get-DevWSResetPreflightDecision -Observation ([pscustomobject]@{
-            TerminalId = 't1'; WindowId = 'w1'; State = 'present'; Source = 'state'; Hwnd = 123; Diagnostic = $null
+            TerminalId = 't1'; WindowId = 'w1'; State = 'present'; Source = 'state'; Hwnd = 123; Diagnostic = $null; TitleFamilyVerified = $true
         }) -TerminalId 't1' -WindowId 'w1'
         Assert-Equal "close-recreate" $present.Action "verified present may close and recreate"
         Assert-Equal 123 $present.Hwnd "verified present keeps its exact HWND"
+
+        $processOnly = Get-DevWSResetPreflightDecision -Observation ([pscustomobject]@{
+            TerminalId = 't1'; WindowId = 'w1'; State = 'present'; Source = 'state'; Hwnd = 123;
+            ProcessId = 42; ProcessStartTimeUtc = '2026-12-03T07:00:00.0000000Z';
+            Diagnostic = $null; TitleFamilyVerified = $false; WindowRuntimeVerified = $false
+        }) -TerminalId 't1' -WindowId 'w1'
+        Assert-Equal "refuse" $processOnly.Action "PID and start time alone never authorize a destructive reset"
+        Assert-Equal "window-identity-unverified" $processOnly.Reason "process-only evidence reason"
 
         $missing = Get-DevWSResetPreflightDecision -Observation ([pscustomobject]@{
             TerminalId = 't1'; WindowId = 'w1'; State = 'missing'; Source = 'fast-missing'; Hwnd = 0; Diagnostic = $null
@@ -7233,6 +7493,7 @@ try {
                         Source = "snapshot"
                         Hwnd = [long]$script:resetHarnessScenarioHwnd
                         Diagnostic = $script:resetHarnessScenarioDiagnostic
+                        TitleFamilyVerified = $true
                     })
                     WtHwnds = @([long]700001, [long]700002)
                 }
@@ -8014,7 +8275,42 @@ public sealed class DevWSPhase61BFakeTabCollection
 
         $verified = Test-DevWSResetTargetIdentity -Hwnd 4242 -WindowId "RESET-W3" -HwndExistsProvider $exists -ProcessNameProvider $wtProcess -TabReadProvider $read
         Assert-Equal $true $verified.Ok "canonical family member revalidates the exact HWND"
-        Assert-Equal "verified" $verified.Reason "verified reason is returned"
+        Assert-Equal "verified-title-family" $verified.Reason "verified title-family reason is returned"
+
+        $runtimeVerified = Test-DevWSResetTargetIdentity `
+            -Hwnd 4242 `
+            -WindowId "RESET-W3" `
+            -ExpectedWindowRuntimeId "42.4242.4.9" `
+            -HwndExistsProvider $exists `
+            -ProcessNameProvider $wtProcess `
+            -RuntimeIdentityProvider { param([long]$Target) [pscustomobject]@{ Ok = $true; WindowRuntimeId = "42.4242.4.9"; ErrorKind = "none" } } `
+            -TabReadProvider { param([long]$Target) throw "title read must not run when a runtime identity is available" }
+        Assert-Equal $true $runtimeVerified.Ok "window runtime id revalidates the exact HWND"
+        Assert-Equal "verified-window-runtime" $runtimeVerified.Reason "window runtime reason is returned"
+
+        $runtimeMismatch = Test-DevWSResetTargetIdentity `
+            -Hwnd 4242 `
+            -WindowId "RESET-W3" `
+            -ExpectedWindowRuntimeId "42.4242.4.9" `
+            -HwndExistsProvider $exists `
+            -ProcessNameProvider $wtProcess `
+            -RuntimeIdentityProvider { param([long]$Target) [pscustomobject]@{ Ok = $true; WindowRuntimeId = "42.4242.4.8"; ErrorKind = "none" } } `
+            -TabReadProvider $read
+        Assert-Equal $false $runtimeMismatch.Ok "a different window lifetime refuses the close"
+        Assert-Equal "window-runtime-mismatch" $runtimeMismatch.Reason "window runtime mismatch reason"
+
+        $processOnly = Test-DevWSResetTargetIdentity `
+            -Hwnd 4242 `
+            -WindowId "RESET-W3" `
+            -ExpectedProcessId 42 `
+            -ExpectedProcessStartTimeUtc "2026-12-03T07:00:00.0000000Z" `
+            -HwndExistsProvider $exists `
+            -ProcessNameProvider $wtProcess `
+            -RuntimeIdentityProvider { param([long]$Target) [pscustomobject]@{ Ok = $false; ErrorKind = "tabview-missing" } } `
+            -ProcessIdentityProvider { param([long]$Target, [int]$ExpectedId, [string]$ExpectedStart) $true } `
+            -TabReadProvider { param([long]$Target) New-TerminalPresenceTestRead -Hwnd $Target -Names @("OC | arbitrary title") }
+        Assert-Equal $false $processOnly.Ok "matching PID/start time does not authorize a reset without lifetime identity"
+        Assert-Equal "title-family-mismatch" $processOnly.Reason "process-only evidence still requires a managed title family"
 
         $gone = Test-DevWSResetTargetIdentity -Hwnd 4242 -WindowId "RESET-W3" -HwndExistsProvider { param([long]$Target) $false } -ProcessNameProvider $wtProcess -TabReadProvider $read
         Assert-Equal $false $gone.Ok "a disappeared HWND refuses the close"

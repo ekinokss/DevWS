@@ -37,6 +37,8 @@ function Test-DevWSHwndAssociation {
         [AllowEmptyString()][string]$ExpectedProcessStartTimeUtc = "",
         [int]$ProcessId = 0,
         [AllowEmptyString()][string]$ProcessStartTimeUtc = "",
+        [AllowEmptyString()][string]$ExpectedWindowRuntimeId = "",
+        [AllowEmptyString()][string]$WindowRuntimeId = "",
         [switch]$RequireProcess
     )
 
@@ -54,9 +56,41 @@ function Test-DevWSHwndAssociation {
         return $false
     }
 
+    # Window-lifetime identity: the TabView runtime id is tied to the live
+    # window object. A reused HWND (even inside the same WT process) has a new
+    # runtime id. This is stronger than PID + start time and survives title
+    # changes.
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedWindowRuntimeId)) {
+        if ([string]::IsNullOrWhiteSpace($WindowRuntimeId) -or $WindowRuntimeId -cne $ExpectedWindowRuntimeId) {
+            return $false
+        }
+
+        if ($ExpectedProcessId -gt 0 -and -not [string]::IsNullOrWhiteSpace($ExpectedProcessStartTimeUtc)) {
+            if ($ProcessId -le 0 -or [int]$ProcessId -ne [int]$ExpectedProcessId) {
+                return $false
+            }
+
+            $expectedStart = [DateTimeOffset]::MinValue
+            $actualStart   = [DateTimeOffset]::MinValue
+
+            if (-not [DateTimeOffset]::TryParse($ExpectedProcessStartTimeUtc, [ref]$expectedStart) -or
+                -not [DateTimeOffset]::TryParse($ProcessStartTimeUtc, [ref]$actualStart)) {
+                return $false
+            }
+
+            if ([Math]::Abs(($expectedStart - $actualStart).TotalSeconds) -ge 1) {
+                return $false
+            }
+        }
+
+        return $true
+    }
+
     # Title-independent state identity: the recorded HWND's Windows Terminal
     # process instance (PID + start time) must still match. This remains valid
-    # while the user-visible tab titles are automatic or custom.
+    # while the user-visible tab titles are automatic or custom, but it is not
+    # sufficient for a destructive reset because an HWND can be reused within
+    # one WT process.
     if ($ExpectedProcessId -gt 0 -and -not [string]::IsNullOrWhiteSpace($ExpectedProcessStartTimeUtc)) {
         if ($ProcessId -le 0 -or [int]$ProcessId -ne [int]$ExpectedProcessId) {
             return $false
@@ -105,10 +139,13 @@ function Select-DevWSTerminalHwndCandidate {
             -ExpectedProcessStartTimeUtc $(if ($null -ne $candidate.PSObject.Properties['ExpectedProcessStartTimeUtc']) { [string]$candidate.ExpectedProcessStartTimeUtc } else { "" }) `
             -ProcessId $(if ($null -ne $candidate.PSObject.Properties['ProcessId']) { [int]$candidate.ProcessId } else { 0 }) `
             -ProcessStartTimeUtc $(if ($null -ne $candidate.PSObject.Properties['ProcessStartTimeUtc']) { [string]$candidate.ProcessStartTimeUtc } else { "" }) `
+            -ExpectedWindowRuntimeId $(if ($null -ne $candidate.PSObject.Properties['ExpectedWindowRuntimeId']) { [string]$candidate.ExpectedWindowRuntimeId } else { "" }) `
+            -WindowRuntimeId $(if ($null -ne $candidate.PSObject.Properties['WindowRuntimeId']) { [string]$candidate.WindowRuntimeId } else { "" }) `
             -RequireProcess:$RequireProcess) {
             return [pscustomobject]@{
-                Hwnd        = [long]$candidate.Hwnd
-                ProcessName = $candidate.ProcessName
+                Hwnd            = [long]$candidate.Hwnd
+                ProcessName     = $candidate.ProcessName
+                WindowRuntimeId = if ($null -ne $candidate.PSObject.Properties['WindowRuntimeId']) { [string]$candidate.WindowRuntimeId } else { "" }
             }
         }
     }
@@ -140,7 +177,8 @@ function Get-DevWSHwndCandidate {
     param(
         [Parameter(Mandatory)]
         [long]$Hwnd,
-        [string]$ExpectedWindowId
+        [string]$ExpectedWindowId,
+        [scriptblock]$RuntimeIdentityProvider = $null
     )
 
     if (-not (Test-DevWSWindowHwnd -Hwnd $Hwnd)) {
@@ -154,12 +192,23 @@ function Get-DevWSHwndCandidate {
         $null
     }
 
+    $runtimeIdentity = $null
+
+    if ($null -ne $RuntimeIdentityProvider) {
+        $runtimeIdentity = & $RuntimeIdentityProvider $Hwnd
+    }
+    elseif ($null -ne (Get-Command Get-DevWSTerminalRuntimeIdentity -ErrorAction SilentlyContinue)) {
+        $runtimeIdentity = Get-DevWSTerminalRuntimeIdentity -Hwnd $Hwnd
+    }
+
     return [pscustomobject]@{
         Hwnd                    = $Hwnd
         ExpectedWindowId        = $ExpectedWindowId
         ProcessName             = (Get-DevWSWindowHwndProcessName -Hwnd $Hwnd)
         ProcessId               = if ($null -ne $processIdentity) { [int]$processIdentity.ProcessId } else { 0 }
         ProcessStartTimeUtc     = if ($null -ne $processIdentity) { [string]$processIdentity.ProcessStartTimeUtc } else { "" }
+        WindowRuntimeId         = if ($null -ne $runtimeIdentity -and [bool]$runtimeIdentity.Ok) { [string]$runtimeIdentity.WindowRuntimeId } else { "" }
+        TabRuntimeIds           = if ($null -ne $runtimeIdentity -and [bool]$runtimeIdentity.Ok) { @($runtimeIdentity.TabRuntimeIds) } else { @() }
         TabNames                = (Get-DevWSPresentTabNamesFromHwnd -Hwnd $Hwnd)
     }
 }
@@ -257,6 +306,13 @@ function Get-DevWSResetIdentityConflict {
                 $conflicts.Add([long]$SelectedHwnd) | Out-Null
                 break
             }
+
+            if ($null -ne $entry -and
+                [string]$entry.windowId -ieq $WindowId -and
+                [long]$entry.hwnd -ne $SelectedHwnd -and
+                (Test-DevWSWindowHwnd -Hwnd ([long]$entry.hwnd))) {
+                $conflicts.Add([long]$entry.hwnd) | Out-Null
+            }
         }
     }
 
@@ -308,18 +364,21 @@ function Get-DevWSResetIdentityConflict {
 
 function Test-DevWSResetTargetIdentity {
     # Narrow TOCTOU revalidation run immediately before the destructive close.
-    # It re-observes the EXACT selected HWND and requires that it still exists,
-    # still belongs to WindowsTerminal, and either still exposes the canonical
-    # managed title family (legacy state) or still belongs to the recorded
-    # Windows Terminal process instance (title-independent state).
+    # It re-observes the EXACT selected HWND and requires a window-lifetime
+    # identity: the recorded UI Automation TabView runtime id, or (legacy) the
+    # canonical managed title family. PID + process start time alone is NOT
+    # sufficient because an HWND can be reused inside one WT process.
     param(
         [Parameter(Mandatory)][long]$Hwnd,
         [Parameter(Mandatory)][string]$WindowId,
         [int]$ExpectedProcessId = 0,
         [AllowEmptyString()][string]$ExpectedProcessStartTimeUtc = "",
+        [AllowEmptyString()][string]$ExpectedWindowRuntimeId = "",
         [scriptblock]$HwndExistsProvider = $null,
         [scriptblock]$ProcessNameProvider = $null,
-        [scriptblock]$TabReadProvider = $null
+        [scriptblock]$TabReadProvider = $null,
+        [scriptblock]$RuntimeIdentityProvider = $null,
+        [scriptblock]$ProcessIdentityProvider = $null
     )
 
     if ($null -eq $HwndExistsProvider) {
@@ -332,6 +391,14 @@ function Test-DevWSResetTargetIdentity {
 
     if ($null -eq $TabReadProvider) {
         $TabReadProvider = { param([long]$Target) Read-DevWSTerminalHwndTabs -Hwnd $Target }
+    }
+
+    if ($null -eq $RuntimeIdentityProvider) {
+        $RuntimeIdentityProvider = { param([long]$Target) Get-DevWSTerminalRuntimeIdentity -Hwnd $Target }
+    }
+
+    if ($null -eq $ProcessIdentityProvider) {
+        $ProcessIdentityProvider = { param([long]$Target, [int]$ExpectedId, [string]$ExpectedStart) Test-DevWSWindowProcessIdentity -Hwnd $Target -ProcessId $ExpectedId -ProcessStartTimeUtc $ExpectedStart }
     }
 
     if (-not (& $HwndExistsProvider $Hwnd)) {
@@ -353,17 +420,38 @@ function Test-DevWSResetTargetIdentity {
     }
 
     if ($ExpectedProcessId -gt 0 -and -not [string]::IsNullOrWhiteSpace($ExpectedProcessStartTimeUtc)) {
-        if (-not (Test-DevWSWindowProcessIdentity -Hwnd $Hwnd -ProcessId $ExpectedProcessId -ProcessStartTimeUtc $ExpectedProcessStartTimeUtc)) {
+        if (-not (& $ProcessIdentityProvider $Hwnd $ExpectedProcessId $ExpectedProcessStartTimeUtc)) {
             return [pscustomobject]@{
                 Ok         = $false
                 Reason     = "process-identity-mismatch"
                 Diagnostic = "HWND $Hwnd no longer belongs to the recorded Windows Terminal process instance"
             }
         }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedWindowRuntimeId)) {
+        $runtime = & $RuntimeIdentityProvider $Hwnd
+
+        if ($null -eq $runtime -or -not [bool]$runtime.Ok) {
+            $kind = if ($null -ne $runtime.PSObject.Properties["ErrorKind"]) { [string]$runtime.ErrorKind } else { "unreadable" }
+            return [pscustomobject]@{
+                Ok         = $false
+                Reason     = "window-runtime-unreadable"
+                Diagnostic = "HWND $Hwnd window-lifetime identity could not be read ($kind)"
+            }
+        }
+
+        if ([string]$runtime.WindowRuntimeId -cne $ExpectedWindowRuntimeId) {
+            return [pscustomobject]@{
+                Ok         = $false
+                Reason     = "window-runtime-mismatch"
+                Diagnostic = "HWND $Hwnd no longer belongs to the recorded window lifetime"
+            }
+        }
 
         return [pscustomobject]@{
             Ok         = $true
-            Reason     = "verified-process-identity"
+            Reason     = "verified-window-runtime"
             Diagnostic = $null
         }
     }
@@ -405,13 +493,13 @@ function Test-DevWSResetTargetIdentity {
         return [pscustomobject]@{
             Ok         = $false
             Reason     = "title-family-mismatch"
-            Diagnostic = "HWND $Hwnd no longer exposes the canonical managed title family for '$WindowId'"
+            Diagnostic = "HWND $Hwnd has neither a verified window-lifetime runtime id nor the canonical managed title family for '$WindowId'"
         }
     }
 
     return [pscustomobject]@{
         Ok         = $true
-        Reason     = "verified"
+        Reason     = "verified-title-family"
         Diagnostic = $null
     }
 }
@@ -496,6 +584,27 @@ function Get-DevWSResetPreflightDecision {
                 }
             }
 
+            $windowRuntimeVerified = if ($null -ne $Observation.PSObject.Properties["WindowRuntimeVerified"]) { [bool]$Observation.WindowRuntimeVerified } else { $false }
+            $titleFamilyVerified   = if ($null -ne $Observation.PSObject.Properties["TitleFamilyVerified"]) { [bool]$Observation.TitleFamilyVerified } else { $false }
+
+            # Compatibility for pure/test observations that predate the
+            # explicit evidence flags: a snapshot-sourced present observation
+            # was established by the canonical managed title family.
+            if (-not $windowRuntimeVerified -and -not $titleFamilyVerified -and [string]$Observation.Source -eq "snapshot") {
+                $titleFamilyVerified = $true
+            }
+
+            if (-not $windowRuntimeVerified -and -not $titleFamilyVerified) {
+                return [pscustomobject]@{
+                    Action     = "refuse"
+                    Hwnd       = [long]0
+                    State      = $state
+                    Reason     = "window-identity-unverified"
+                    Diagnostic = $diagnostic
+                    Message    = "Refusing to reset ${label}: the live window has no verified window-lifetime identity and its visible titles are not managed. PID and process start time alone cannot distinguish a reused HWND; existing runtime state was left unchanged."
+                }
+            }
+
             return [pscustomobject]@{
                 Action              = "close-recreate"
                 Hwnd                = $hwnd
@@ -504,6 +613,10 @@ function Get-DevWSResetPreflightDecision {
                 Diagnostic          = $diagnostic
                 ProcessId           = if ($null -ne $Observation.PSObject.Properties["ProcessId"]) { [int]$Observation.ProcessId } else { 0 }
                 ProcessStartTimeUtc = if ($null -ne $Observation.PSObject.Properties["ProcessStartTimeUtc"]) { [string]$Observation.ProcessStartTimeUtc } else { "" }
+                WindowRuntimeId     = if ($null -ne $Observation.PSObject.Properties["WindowRuntimeId"]) { [string]$Observation.WindowRuntimeId } else { "" }
+                TabRuntimeIds       = if ($null -ne $Observation.PSObject.Properties["TabRuntimeIds"]) { @($Observation.TabRuntimeIds) } else { @() }
+                WindowRuntimeVerified = $windowRuntimeVerified
+                TitleFamilyVerified   = $titleFamilyVerified
                 Message             = $null
             }
         }
@@ -582,6 +695,7 @@ function Resolve-DevWSTerminalHwnd {
             if ($null -ne $candidate) {
                 $candidate | Add-Member -NotePropertyName ExpectedProcessId -NotePropertyValue ([int]$entry.processId) -Force
                 $candidate | Add-Member -NotePropertyName ExpectedProcessStartTimeUtc -NotePropertyValue ([string]$entry.processStartTimeUtc) -Force
+                $candidate | Add-Member -NotePropertyName ExpectedWindowRuntimeId -NotePropertyValue ([string]$entry.windowRuntimeId) -Force
             }
 
             $selected  = Select-DevWSTerminalHwndCandidate `
@@ -590,10 +704,23 @@ function Resolve-DevWSTerminalHwnd {
                 -RequireProcess
 
             if ($null -ne $selected) {
+                $evidence = if (-not [string]::IsNullOrWhiteSpace([string]$entry.windowRuntimeId)) {
+                    "window-runtime"
+                }
+                elseif ([int]$entry.processId -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$entry.processStartTimeUtc)) {
+                    "process"
+                }
+                else {
+                    "title"
+                }
+
                 return [pscustomobject]@{
-                    Status = "present"
-                    Hwnd   = [long]$selected.Hwnd
-                    Source = "state"
+                    Status          = "present"
+                    Hwnd            = [long]$selected.Hwnd
+                    Source          = "state"
+                    IdentityEvidence = $evidence
+                    WindowRuntimeId = [string]$selected.WindowRuntimeId
+                    TabRuntimeIds   = @($candidate.TabRuntimeIds)
                 }
             }
         }
@@ -604,15 +731,21 @@ function Resolve-DevWSTerminalHwnd {
 
     if ($hwnd) {
         return [pscustomobject]@{
-            Status = "present"
-            Hwnd   = [long]$hwnd
-            Source = "uia"
+            Status           = "present"
+            Hwnd             = [long]$hwnd
+            Source           = "uia"
+            IdentityEvidence = "title"
+            WindowRuntimeId  = ""
+            TabRuntimeIds    = @()
         }
     }
 
     return [pscustomobject]@{
         Status = "missing"
-        Hwnd   = $null
-        Source = $null
+        Hwnd             = $null
+        Source           = $null
+        IdentityEvidence = $null
+        WindowRuntimeId  = ""
+        TabRuntimeIds    = @()
     }
 }

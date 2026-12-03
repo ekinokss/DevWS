@@ -155,6 +155,12 @@ function New-DevWSTerminalPlanRecord {
         [Parameter(Mandatory)][ValidateSet("present", "missing", "ambiguous", "failed")][string]$State,
         [string]$Source,
         [long]$Hwnd = 0,
+        [int]$ProcessId = 0,
+        [AllowEmptyString()][string]$ProcessStartTimeUtc = "",
+        [AllowEmptyString()][string]$WindowRuntimeId = "",
+        [AllowEmptyCollection()][string[]]$TabRuntimeIds = @(),
+        [bool]$WindowRuntimeVerified = $false,
+        [bool]$TitleFamilyVerified = $false,
         $TrackingContexts = $null,
         [AllowNull()][string[]]$CreateArguments = $null,
         [string]$Diagnostic = $null,
@@ -173,6 +179,12 @@ function New-DevWSTerminalPlanRecord {
         State           = $State
         Source          = $Source
         Hwnd            = [long]$Hwnd
+        ProcessId       = [int]$ProcessId
+        ProcessStartTimeUtc = [string]$ProcessStartTimeUtc
+        WindowRuntimeId = [string]$WindowRuntimeId
+        TabRuntimeIds   = @($TabRuntimeIds)
+        WindowRuntimeVerified = [bool]$WindowRuntimeVerified
+        TitleFamilyVerified   = [bool]$TitleFamilyVerified
         TrackingContexts = $TrackingContexts
         CreateArguments = $CreateArguments
         Diagnostic      = $Diagnostic
@@ -420,7 +432,9 @@ function Get-DevWSTerminalPresenceSnapshot {
         [scriptblock]$CandidateReader = $null,
         [scriptblock]$ProcessNameProvider = $null,
         [scriptblock]$HwndExistsProvider = $null,
-        [scriptblock]$HwndValidator = $null
+        [scriptblock]$HwndValidator = $null,
+        [scriptblock]$RuntimeIdentityProvider = $null,
+        [scriptblock]$ProcessIdentityProvider = $null
     )
 
     $target = Resolve-DevWSLifecycleTarget -Config $Config -SetId $SetId
@@ -467,6 +481,14 @@ function Get-DevWSTerminalPresenceSnapshot {
         $HwndValidator = { param([long]$Hwnd) Test-DevWSTerminalTopLevelHwnd -Hwnd $Hwnd }
     }
 
+    if ($null -eq $RuntimeIdentityProvider) {
+        $RuntimeIdentityProvider = { param([long]$Hwnd) Get-DevWSTerminalRuntimeIdentity -Hwnd $Hwnd }
+    }
+
+    if ($null -eq $ProcessIdentityProvider) {
+        $ProcessIdentityProvider = { param([long]$Hwnd) Get-DevWSWindowProcessIdentity -Hwnd $Hwnd }
+    }
+
     $readCache = @{}
     $readCount = 0
     $stateHits = 0
@@ -496,12 +518,91 @@ function Get-DevWSTerminalPresenceSnapshot {
                 $hwnd = [long]$entry.hwnd
                 $entryProcessId = if ($null -ne $entry.PSObject.Properties["processId"]) { [int]$entry.processId } else { 0 }
                 $entryProcessStart = if ($null -ne $entry.PSObject.Properties["processStartTimeUtc"]) { [string]$entry.processStartTimeUtc } else { "" }
+                $entryRuntimeId = if ($null -ne $entry.PSObject.Properties["windowRuntimeId"]) { [string]$entry.windowRuntimeId } else { "" }
+
+                if (-not [string]::IsNullOrWhiteSpace($entryRuntimeId)) {
+                    $procName = [string](& $ProcessNameProvider $hwnd)
+                    $exists   = [bool](& $HwndExistsProvider $hwnd)
+                    $classOk  = if ($exists) { [bool](& $HwndValidator $hwnd) } else { $false }
+                    $runtime  = if ($exists -and $classOk -and (Test-DevWSProcessNameIsWindowsTerminal -ProcessName $procName)) { & $RuntimeIdentityProvider $hwnd } else { $null }
+                    $identity = if ($exists) { & $ProcessIdentityProvider $hwnd } else { $null }
+
+                    $processMatches = $true
+
+                    if ($entryProcessId -gt 0 -and -not [string]::IsNullOrWhiteSpace($entryProcessStart)) {
+                        $processMatches = ($null -ne $identity -and [int]$identity.ProcessId -eq $entryProcessId)
+
+                        if ($processMatches) {
+                            $expectedStart = [DateTimeOffset]::MinValue
+                            $actualStart   = [DateTimeOffset]::MinValue
+                            $processMatches = [DateTimeOffset]::TryParse($entryProcessStart, [ref]$expectedStart) -and
+                                [DateTimeOffset]::TryParse([string]$identity.ProcessStartTimeUtc, [ref]$actualStart) -and
+                                ([Math]::Abs(($expectedStart - $actualStart).TotalSeconds) -lt 1)
+                        }
+                    }
+
+                    if ($exists -and $classOk -and (Test-DevWSProcessNameIsWindowsTerminal -ProcessName $procName) -and
+                        $null -ne $runtime -and [bool]$runtime.Ok -and $processMatches) {
+                        if ([string]$runtime.WindowRuntimeId -ceq $entryRuntimeId) {
+                            $classify[$index] = [pscustomobject]@{
+                                State                 = "present"
+                                Source                = "state"
+                                Hwnd                  = $hwnd
+                                Diagnostic            = $null
+                                ProcessId             = if ($null -ne $identity) { [int]$identity.ProcessId } else { 0 }
+                                ProcessStartTimeUtc   = if ($null -ne $identity) { [string]$identity.ProcessStartTimeUtc } else { "" }
+                                WindowRuntimeId       = [string]$runtime.WindowRuntimeId
+                                TabRuntimeIds         = @($runtime.TabRuntimeIds)
+                                WindowRuntimeVerified = $true
+                                TitleFamilyVerified   = $false
+                            }
+                            $stateHits++
+                            [void]$accounted.Add($hwnd)
+                            continue
+                        }
+                    }
+
+                    if ($exists -and $classOk) {
+                        $diagnostic = if ($null -eq $runtime -or -not [bool]$runtime.Ok) {
+                            $kind = if ($null -ne $runtime.PSObject.Properties["ErrorKind"]) { [string]$runtime.ErrorKind } else { "unreadable" }
+                            "state HWND $hwnd window-lifetime identity could not be read ($kind)"
+                        }
+                        elseif (-not $processMatches) {
+                            "state HWND $hwnd no longer belongs to the recorded Windows Terminal process instance"
+                        }
+                        else {
+                            "state HWND $hwnd no longer belongs to the recorded window lifetime"
+                        }
+
+                        $classify[$index] = [pscustomobject]@{
+                            State                 = "inaccessible"
+                            Source                = "state"
+                            Hwnd                  = [long]$hwnd
+                            Diagnostic            = $diagnostic
+                            WindowRuntimeVerified = $false
+                            TitleFamilyVerified   = $false
+                        }
+                        $inaccessibleCount++
+                    }
+                    else {
+                        $classify[$index] = [pscustomobject]@{
+                            State                 = "missing"
+                            Source                = "state"
+                            Hwnd                  = [long]0
+                            Diagnostic            = $null
+                            WindowRuntimeVerified = $false
+                            TitleFamilyVerified   = $false
+                        }
+                    }
+
+                    continue
+                }
 
                 if ($entryProcessId -gt 0 -and -not [string]::IsNullOrWhiteSpace($entryProcessStart)) {
                     $procName = [string](& $ProcessNameProvider $hwnd)
                     $exists   = [bool](& $HwndExistsProvider $hwnd)
                     $classOk  = if ($exists) { [bool](& $HwndValidator $hwnd) } else { $false }
-                    $identity = if ($exists) { Get-DevWSWindowProcessIdentity -Hwnd $hwnd } else { $null }
+                    $identity = if ($exists) { & $ProcessIdentityProvider $hwnd } else { $null }
 
                     if ($exists -and $classOk -and (Test-DevWSProcessNameIsWindowsTerminal -ProcessName $procName) -and $null -ne $identity) {
                         $candidate = [pscustomobject]@{
@@ -518,7 +619,18 @@ function Get-DevWSTerminalPresenceSnapshot {
                         $selected = Select-DevWSTerminalHwndCandidate -Candidates @($candidate) -WindowId $windowId -RequireProcess
 
                         if ($null -ne $selected) {
-                            $classify[$index] = [pscustomobject]@{ State = "present"; Source = "state"; Hwnd = $hwnd; Diagnostic = $null; ProcessId = [int]$identity.ProcessId; ProcessStartTimeUtc = [string]$identity.ProcessStartTimeUtc }
+                            $classify[$index] = [pscustomobject]@{
+                                State                 = "present"
+                                Source                = "state"
+                                Hwnd                  = $hwnd
+                                Diagnostic            = $null
+                                ProcessId             = [int]$identity.ProcessId
+                                ProcessStartTimeUtc   = [string]$identity.ProcessStartTimeUtc
+                                WindowRuntimeId       = ""
+                                TabRuntimeIds         = @()
+                                WindowRuntimeVerified = $false
+                                TitleFamilyVerified   = $false
+                            }
                             $stateHits++
                             [void]$accounted.Add($hwnd)
                         }
@@ -571,7 +683,16 @@ function Get-DevWSTerminalPresenceSnapshot {
                         $selected = Select-DevWSTerminalHwndCandidate -Candidates @($candidate) -WindowId $windowId -RequireProcess
 
                         if ($null -ne $selected) {
-                            $classification = [pscustomobject]@{ State = "present"; Source = "state"; Hwnd = $hwnd; Diagnostic = $null }
+                            $classification = [pscustomobject]@{
+                                State                 = "present"
+                                Source                = "state"
+                                Hwnd                  = $hwnd
+                                Diagnostic            = $null
+                                WindowRuntimeId       = ""
+                                TabRuntimeIds         = @()
+                                WindowRuntimeVerified = $false
+                                TitleFamilyVerified   = $true
+                            }
                             $stateHits++
                             [void]$accounted.Add($hwnd)
                         }
@@ -697,7 +818,16 @@ function Get-DevWSTerminalPresenceSnapshot {
                 })
 
                 if ($eligible.Count -eq 1) {
-                    $classify[$index] = [pscustomobject]@{ State = "present"; Source = "snapshot"; Hwnd = [long]$eligible[0].Hwnd; Diagnostic = $null }
+                    $classify[$index] = [pscustomobject]@{
+                        State                 = "present"
+                        Source                = "snapshot"
+                        Hwnd                  = [long]$eligible[0].Hwnd
+                        Diagnostic            = $null
+                        WindowRuntimeId       = ""
+                        TabRuntimeIds         = @()
+                        WindowRuntimeVerified = $false
+                        TitleFamilyVerified   = $true
+                    }
                     $snapshotHits++
                 }
                 elseif ($eligible.Count -gt 1) {
@@ -770,16 +900,20 @@ function Get-DevWSTerminalPresenceSnapshot {
         if ($classification.State -eq "missing") { $missingClassified++ }
 
         $records.Add([pscustomobject]@{
-            Order               = $index
-            Terminal            = $terminal
-            TerminalId          = [string]$terminal.id
-            WindowId            = [string]$terminal.windowId
-            State               = [string]$classification.State
-            Source              = $classification.Source
-            Hwnd                = [long]$classification.Hwnd
-            ProcessId           = if ($null -ne $classification.PSObject.Properties["ProcessId"]) { [int]$classification.ProcessId } else { 0 }
-            ProcessStartTimeUtc = if ($null -ne $classification.PSObject.Properties["ProcessStartTimeUtc"]) { [string]$classification.ProcessStartTimeUtc } else { "" }
-            Diagnostic          = $classification.Diagnostic
+            Order                 = $index
+            Terminal              = $terminal
+            TerminalId            = [string]$terminal.id
+            WindowId              = [string]$terminal.windowId
+            State                 = [string]$classification.State
+            Source                = $classification.Source
+            Hwnd                  = [long]$classification.Hwnd
+            ProcessId             = if ($null -ne $classification.PSObject.Properties["ProcessId"]) { [int]$classification.ProcessId } else { 0 }
+            ProcessStartTimeUtc   = if ($null -ne $classification.PSObject.Properties["ProcessStartTimeUtc"]) { [string]$classification.ProcessStartTimeUtc } else { "" }
+            WindowRuntimeId       = if ($null -ne $classification.PSObject.Properties["WindowRuntimeId"]) { [string]$classification.WindowRuntimeId } else { "" }
+            TabRuntimeIds         = if ($null -ne $classification.PSObject.Properties["TabRuntimeIds"]) { @($classification.TabRuntimeIds) } else { @() }
+            WindowRuntimeVerified = if ($null -ne $classification.PSObject.Properties["WindowRuntimeVerified"]) { [bool]$classification.WindowRuntimeVerified } else { $false }
+            TitleFamilyVerified   = if ($null -ne $classification.PSObject.Properties["TitleFamilyVerified"]) { [bool]$classification.TitleFamilyVerified } else { $false }
+            Diagnostic            = $classification.Diagnostic
         }) | Out-Null
     }
 
@@ -978,6 +1112,12 @@ function Get-DevWSTerminalLaunchPlan {
                 -State "present" `
                 -Source $entry.Source `
                 -Hwnd ([long]$entry.Hwnd) `
+                -ProcessId $(if ($null -ne $entry.PSObject.Properties["ProcessId"]) { [int]$entry.ProcessId } else { 0 }) `
+                -ProcessStartTimeUtc $(if ($null -ne $entry.PSObject.Properties["ProcessStartTimeUtc"]) { [string]$entry.ProcessStartTimeUtc } else { "" }) `
+                -WindowRuntimeId $(if ($null -ne $entry.PSObject.Properties["WindowRuntimeId"]) { [string]$entry.WindowRuntimeId } else { "" }) `
+                -TabRuntimeIds $(if ($null -ne $entry.PSObject.Properties["TabRuntimeIds"]) { @($entry.TabRuntimeIds) } else { @() }) `
+                -WindowRuntimeVerified $(if ($null -ne $entry.PSObject.Properties["WindowRuntimeVerified"]) { [bool]$entry.WindowRuntimeVerified } else { $false }) `
+                -TitleFamilyVerified $(if ($null -ne $entry.PSObject.Properties["TitleFamilyVerified"]) { [bool]$entry.TitleFamilyVerified } else { $false }) `
                 -ApplyGeometry ([bool]$placement.ApplyGeometry) `
                 -Layout $placement.Layout)) | Out-Null
             continue
@@ -1143,6 +1283,176 @@ function Get-DevWSTerminalLaunchPlanSummary {
     }
 }
 
+function Get-DevWSLaunchWindowIdentity {
+    # Positive launch correlation. A window appearing at the same time as a
+    # `wt` invocation is not proof that DevWS created it. A temporary,
+    # GUID-titled locator tab is attached to the requested WT window name; the
+    # exact locator title proves which top-level HWND received it. The HWND
+    # must be new (not present before the kick and not claimed by another
+    # terminal), must hold exactly configured+1 tabs while the locator exists,
+    # and must keep the same TabView runtime id after the locator is removed.
+    param(
+        [Parameter(Mandatory)][string]$WindowId,
+        [Parameter(Mandatory)][int]$ConfiguredTabCount,
+        [AllowEmptyCollection()][long[]]$BaselineHwnds = @(),
+        [AllowEmptyCollection()][long[]]$ClaimedHwnds = @(),
+        [int]$TimeoutSeconds = 15,
+        [scriptblock]$LocatorStarter = $null,
+        [scriptblock]$LocatorRemover = $null,
+        [scriptblock]$RuntimeIdentityProvider = $null,
+        [scriptblock]$TopLevelValidator = $null,
+        [scriptblock]$ProcessNameProvider = $null,
+        [scriptblock]$ProcessIdentityProvider = $null
+    )
+
+    if ($null -eq $LocatorStarter) {
+        $LocatorStarter = { param([string]$TargetWindowId) Start-DevWSLocator -WindowId $TargetWindowId -TimeoutSeconds 10 }
+    }
+
+    if ($null -eq $LocatorRemover) {
+        $LocatorRemover = { param($Locator) Remove-DevWSLocator -Locator $Locator }
+    }
+
+    if ($null -eq $RuntimeIdentityProvider) {
+        $RuntimeIdentityProvider = { param([long]$Target) Get-DevWSTerminalRuntimeIdentity -Hwnd $Target }
+    }
+
+    if ($null -eq $TopLevelValidator) {
+        $TopLevelValidator = { param([long]$Target) Test-DevWSTerminalTopLevelHwnd -Hwnd $Target }
+    }
+
+    if ($null -eq $ProcessNameProvider) {
+        $ProcessNameProvider = { param([long]$Target) Get-DevWSWindowHwndProcessName -Hwnd $Target }
+    }
+
+    if ($null -eq $ProcessIdentityProvider) {
+        $ProcessIdentityProvider = { param([long]$Target) Get-DevWSWindowProcessIdentity -Hwnd $Target }
+    }
+
+    $locator = & $LocatorStarter $WindowId
+    $removed = $false
+
+    try {
+        if ($null -eq $locator -or [long]$locator.Hwnd -le 0) {
+            throw "a locator window did not identify the requested Windows Terminal window"
+        }
+
+        $hwnd = [long]$locator.Hwnd
+
+        if (@($BaselineHwnds) -contains $hwnd) {
+            throw "the requested window name already belonged to a live Windows Terminal window; refusing to treat the locator attachment as a new DevWS window"
+        }
+
+        if (@($ClaimedHwnds) -contains $hwnd) {
+            throw "the identified window was already claimed by another terminal in this launch"
+        }
+
+        if (-not (& $TopLevelValidator $hwnd)) {
+            throw "the locator HWND $hwnd is not a Windows Terminal top-level window"
+        }
+
+        $processName = [string](& $ProcessNameProvider $hwnd)
+
+        if (-not (Test-DevWSProcessNameIsWindowsTerminal -ProcessName $processName)) {
+            throw "the locator HWND $hwnd belongs to '$processName', not WindowsTerminal"
+        }
+
+        $expectedWithLocator = $ConfiguredTabCount + 1
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds($TimeoutSeconds)
+        $runtime = $null
+
+        while ([DateTimeOffset]::UtcNow -lt $deadline) {
+            $runtime = & $RuntimeIdentityProvider $hwnd
+
+            if ($null -ne $runtime -and [bool]$runtime.Ok -and [int]$runtime.TabCount -ge $expectedWithLocator) {
+                break
+            }
+
+            Start-Sleep -Milliseconds 150
+        }
+
+        if ($null -eq $runtime -or -not [bool]$runtime.Ok) {
+            $kind = if ($null -ne $runtime.PSObject.Properties["ErrorKind"]) { [string]$runtime.ErrorKind } else { "unreadable" }
+            throw "the identified window's lifetime tab identity could not be read ($kind)"
+        }
+
+        if ([int]$runtime.TabCount -ne $expectedWithLocator) {
+            throw "the identified window reports $($runtime.TabCount) tabs; expected exactly $expectedWithLocator (configured tabs plus the locator)"
+        }
+
+        if ([int]$runtime.RuntimeIdFailures -gt 0) {
+            throw "the identified window has unreadable tab runtime ids; refusing to record partial tab identity"
+        }
+
+        $windowRuntimeId = [string]$runtime.WindowRuntimeId
+
+        if ([string]::IsNullOrWhiteSpace($windowRuntimeId)) {
+            throw "the identified window has no window-lifetime runtime id"
+        }
+
+        $removal = & $LocatorRemover $locator
+
+        if ($null -eq $removal -or -not [bool]$removal.Removed) {
+            $detail = if ($null -ne $removal) { [string]$removal.Message } else { "no result" }
+            throw "the temporary locator tab could not be removed ($detail); runtime state was left unchanged"
+        }
+
+        $removed = $true
+
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds($TimeoutSeconds)
+        $final = $null
+
+        while ([DateTimeOffset]::UtcNow -lt $deadline) {
+            $final = & $RuntimeIdentityProvider $hwnd
+
+            if ($null -ne $final -and [bool]$final.Ok -and [int]$final.TabCount -eq $ConfiguredTabCount) {
+                break
+            }
+
+            Start-Sleep -Milliseconds 150
+        }
+
+        if ($null -eq $final -or -not [bool]$final.Ok) {
+            $kind = if ($null -ne $final.PSObject.Properties["ErrorKind"]) { [string]$final.ErrorKind } else { "unreadable" }
+            throw "the window lifetime identity could not be read after locator removal ($kind)"
+        }
+
+        if ([int]$final.TabCount -ne $ConfiguredTabCount) {
+            throw "the window reports $($final.TabCount) tabs after locator removal; expected exactly $ConfiguredTabCount configured tabs"
+        }
+
+        if ([int]$final.RuntimeIdFailures -gt 0) {
+            throw "the window has unreadable tab runtime ids after locator removal"
+        }
+
+        if ([string]$final.WindowRuntimeId -cne $windowRuntimeId) {
+            throw "the window lifetime identity changed across locator removal; refusing to record an unstable identity"
+        }
+
+        $identity = & $ProcessIdentityProvider $hwnd
+
+        return [pscustomobject]@{
+            Hwnd                = [long]$hwnd
+            ProcessId           = if ($null -ne $identity) { [int]$identity.ProcessId } else { 0 }
+            ProcessStartTimeUtc = if ($null -ne $identity) { [string]$identity.ProcessStartTimeUtc } else { "" }
+            WindowRuntimeId     = [string]$final.WindowRuntimeId
+            TabRuntimeIds       = @($final.TabRuntimeIds)
+            LocatorTitle        = [string]$locator.Title
+        }
+    }
+    finally {
+        if (-not $removed -and $null -ne $locator -and -not [string]::IsNullOrWhiteSpace([string]$locator.Title)) {
+            try {
+                [void](& $LocatorRemover $locator)
+            }
+            catch {
+                # The original correlation failure is more important; the
+                # caller reports that the window was not adopted.
+            }
+        }
+    }
+}
+
 function Start-DevWSTerminalLaunchPlan {
     # Back-to-back kickoff of every missing terminal: one ProcessStartInfo WT
     # invocation each, exact argument boundaries, no cmd.exe/PowerShell
@@ -1179,6 +1489,8 @@ function Start-DevWSTerminalLaunchPlan {
         $newHwnd = [long]0
         $newProcessId = 0
         $newProcessStart = ""
+        $newWindowRuntimeId = ""
+        $newTabRuntimeIds = @()
 
         try {
             if ($null -ne $ProcessStarter) {
@@ -1209,55 +1521,48 @@ function Start-DevWSTerminalLaunchPlan {
         }
 
         if ($waitForWindow) {
-            $deadline = [DateTimeOffset]::UtcNow.AddSeconds($script:DevWSTerminalLaunchIdentityTimeoutSecondsDefault)
-            $ambiguous = $false
+            # A new HWND is only a timing signal here, never identity. Wait
+            # briefly for the initial window to materialize, then correlate the
+            # exact window through a GUID-titled locator tab.
+            $materializeDeadline = [DateTimeOffset]::UtcNow.AddSeconds(10)
 
-            while ([DateTimeOffset]::UtcNow -lt $deadline) {
-                $after = @(Get-DevWSTerminalTopLevelHwnds)
-                $new = @($after | Where-Object {
+            while ([DateTimeOffset]::UtcNow -lt $materializeDeadline) {
+                $afterLaunch = @(Get-DevWSTerminalTopLevelHwnds)
+                $novel = @($afterLaunch | Where-Object {
                     $candidateHwnd = [long]$_
                     -not ($baselineHwnds -contains $candidateHwnd) -and -not $claimed.Contains($candidateHwnd)
                 })
 
-                if ($new.Count -eq 1) {
-                    $newHwnd = [long]$new[0]
-                    break
-                }
-
-                if ($new.Count -gt 1) {
-                    $ambiguous = $true
-                    $failures.Add([pscustomobject]@{
-                        Order      = [int]$record.Order
-                        TerminalId = [string]$record.TerminalId
-                        Ref        = "$([string]$Plan.SetId)/$($record.TerminalId)"
-                        Message    = "created $($new.Count) new Windows Terminal windows; refusing to choose an identity."
-                    }) | Out-Null
+                if ($novel.Count -gt 0) {
                     break
                 }
 
                 Start-Sleep -Milliseconds 150
             }
 
-            if ($ambiguous) {
-                continue
+            try {
+                $correlated = Get-DevWSLaunchWindowIdentity `
+                    -WindowId ([string]$record.WindowId) `
+                    -ConfiguredTabCount (@($record.Terminal.tabs).Count) `
+                    -BaselineHwnds $baselineHwnds `
+                    -ClaimedHwnds @($claimed) `
+                    -TimeoutSeconds $script:DevWSTerminalLaunchIdentityTimeoutSecondsDefault
             }
-
-            if ($newHwnd -le 0) {
+            catch {
                 $failures.Add([pscustomobject]@{
                     Order      = [int]$record.Order
                     TerminalId = [string]$record.TerminalId
                     Ref        = "$([string]$Plan.SetId)/$($record.TerminalId)"
-                    Message    = "was created but a new Windows Terminal window identity did not appear."
+                    Message    = "could not positively correlate the created window: $($_.Exception.Message)"
                 }) | Out-Null
                 continue
             }
 
-            $identity = Get-DevWSWindowProcessIdentity -Hwnd $newHwnd
-
-            if ($null -ne $identity) {
-                $newProcessId = [int]$identity.ProcessId
-                $newProcessStart = [string]$identity.ProcessStartTimeUtc
-            }
+            $newHwnd = [long]$correlated.Hwnd
+            $newProcessId = [int]$correlated.ProcessId
+            $newProcessStart = [string]$correlated.ProcessStartTimeUtc
+            $newWindowRuntimeId = [string]$correlated.WindowRuntimeId
+            $newTabRuntimeIds = @($correlated.TabRuntimeIds)
 
             [void]$claimed.Add($newHwnd)
         }
@@ -1272,6 +1577,8 @@ function Start-DevWSTerminalLaunchPlan {
             Hwnd                = [long]$newHwnd
             ProcessId           = [int]$newProcessId
             ProcessStartTimeUtc = [string]$newProcessStart
+            WindowRuntimeId     = [string]$newWindowRuntimeId
+            TabRuntimeIds       = @($newTabRuntimeIds)
         }) | Out-Null
     }
 
@@ -1301,6 +1608,7 @@ function Complete-DevWSTerminalLaunchPlan {
 
     $failures = [System.Collections.Generic.List[object]]::new()
     $finalized = [System.Collections.Generic.List[string]]::new()
+    $warnings = [System.Collections.Generic.List[string]]::new()
     $setId = [string]$Plan.SetId
 
     if ($null -ne $KickResult) {
@@ -1362,12 +1670,53 @@ function Complete-DevWSTerminalLaunchPlan {
                 })
             }
 
-            [void](Select-DevWSTabByIndexFromHwnd `
-                -Hwnd ([long]$record.Hwnd) `
-                -Index ([int]$record.ActiveTab) `
-                -Context "terminal '$ref' ($($record.WindowId))")
+            $recordWindowRuntimeId = if ($null -ne $record.PSObject.Properties["WindowRuntimeId"]) { [string]$record.WindowRuntimeId } else { "" }
+            $recordTabRuntimeIds = if ($null -ne $record.PSObject.Properties["TabRuntimeIds"]) { @($record.TabRuntimeIds) } else { @() }
+            $activeTabIndex = [int]$record.ActiveTab
+            $activeTabRuntimeId = if (@($recordTabRuntimeIds).Count -gt $activeTabIndex) { [string]$recordTabRuntimeIds[$activeTabIndex] } else { "" }
 
-            if ([string]$record.Source -eq "snapshot") {
+            if (-not [string]::IsNullOrWhiteSpace($activeTabRuntimeId)) {
+                [void](Select-DevWSTabByRuntimeIdFromHwnd `
+                    -Hwnd ([long]$record.Hwnd) `
+                    -RuntimeId $activeTabRuntimeId `
+                    -Context "terminal '$ref' ($($record.WindowId))")
+            }
+            elseif ([bool]$record.TitleFamilyVerified) {
+                [void](Select-DevWSTabByManagedIndexFromHwnd `
+                    -Hwnd ([long]$record.Hwnd) `
+                    -WindowId ([string]$record.WindowId) `
+                    -ConfiguredIndex $activeTabIndex `
+                    -Context "terminal '$ref' ($($record.WindowId))")
+            }
+            else {
+                $warnings.Add("Terminal '$($record.TerminalId)' in set '$setId' was focused but activeTab $activeTabIndex was not applied: no verified tab lifetime identity is recorded for this already-running window.") | Out-Null
+            }
+
+            $updateRuntimeId = $recordWindowRuntimeId
+            $updateTabRuntimeIds = @($recordTabRuntimeIds)
+
+            if ([string]::IsNullOrWhiteSpace($updateRuntimeId) -and [bool]$record.TitleFamilyVerified) {
+                $runtime = Get-DevWSTerminalRuntimeIdentity -Hwnd ([long]$record.Hwnd)
+                $configuredCount = @($record.Terminal.tabs).Count
+
+                if ($null -ne $runtime -and [bool]$runtime.Ok -and [int]$runtime.TabCount -eq $configuredCount -and [int]$runtime.RuntimeIdFailures -eq 0) {
+                    $updateRuntimeId = [string]$runtime.WindowRuntimeId
+                    $updateTabRuntimeIds = @($runtime.TabRuntimeIds)
+                }
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($updateRuntimeId)) {
+                Update-DevWSRuntimeTerminal `
+                    -SetId $setId `
+                    -Id $record.TerminalId `
+                    -WindowId $record.WindowId `
+                    -Hwnd ([long]$record.Hwnd) `
+                    -ProcessId $(if ($null -ne $record.PSObject.Properties["ProcessId"]) { [int]$record.ProcessId } else { 0 }) `
+                    -ProcessStartTimeUtc $(if ($null -ne $record.PSObject.Properties["ProcessStartTimeUtc"]) { [string]$record.ProcessStartTimeUtc } else { "" }) `
+                    -WindowRuntimeId $updateRuntimeId `
+                    -TabRuntimeIds $updateTabRuntimeIds
+            }
+            elseif ([string]$record.Source -eq "snapshot") {
                 Update-DevWSRuntimeTerminal -SetId $setId -Id $record.TerminalId -WindowId $record.WindowId -Hwnd ([long]$record.Hwnd)
             }
 
@@ -1405,6 +1754,8 @@ function Complete-DevWSTerminalLaunchPlan {
                 $hwnd = [long]$kick.Hwnd
                 $kickProcessId = if ($null -ne $kick.PSObject.Properties["ProcessId"]) { [int]$kick.ProcessId } else { 0 }
                 $kickProcessStart = if ($null -ne $kick.PSObject.Properties["ProcessStartTimeUtc"]) { [string]$kick.ProcessStartTimeUtc } else { "" }
+                $kickWindowRuntimeId = if ($null -ne $kick.PSObject.Properties["WindowRuntimeId"]) { [string]$kick.WindowRuntimeId } else { "" }
+                $kickTabRuntimeIds = if ($null -ne $kick.PSObject.Properties["TabRuntimeIds"]) { @($kick.TabRuntimeIds) } else { @() }
 
                 if (-not (Test-DevWSWindowHwnd -Hwnd $hwnd) -or
                     -not (Test-DevWSTerminalTopLevelHwnd -Hwnd $hwnd) -or
@@ -1414,12 +1765,36 @@ function Complete-DevWSTerminalLaunchPlan {
                     continue
                 }
 
-                $read = Read-DevWSTerminalHwndTabs -Hwnd $hwnd
                 $configuredCount = @($record.Terminal.tabs).Count
+                $runtime = $null
 
-                if ($read.HwndPresent -and $read.ReadOk -and -not (Test-DevWSCreatedTabCount -ActualCount ([int]$read.RawCount) -ConfiguredCount $configuredCount)) {
-                    $failures.Add([pscustomobject]@{ Order = [int]$record.Order; TerminalId = [string]$record.TerminalId; Ref = $ref; Message = "the window reports $($read.RawCount) tabs for $configuredCount configured tabs; wt may have attached to an existing window." }) | Out-Null
-                    continue
+                if (-not [string]::IsNullOrWhiteSpace($kickWindowRuntimeId)) {
+                    $runtime = Get-DevWSTerminalRuntimeIdentity -Hwnd $hwnd
+
+                    if ($null -eq $runtime -or -not [bool]$runtime.Ok) {
+                        $failures.Add([pscustomobject]@{ Order = [int]$record.Order; TerminalId = [string]$record.TerminalId; Ref = $ref; Message = "the created window lifetime identity could not be re-read before completion." }) | Out-Null
+                        continue
+                    }
+
+                    if ([string]$runtime.WindowRuntimeId -cne $kickWindowRuntimeId) {
+                        $failures.Add([pscustomobject]@{ Order = [int]$record.Order; TerminalId = [string]$record.TerminalId; Ref = $ref; Message = "the created window lifetime identity changed before completion." }) | Out-Null
+                        continue
+                    }
+
+                    if ([int]$runtime.TabCount -ne $configuredCount -or [int]$runtime.RuntimeIdFailures -gt 0) {
+                        $failures.Add([pscustomobject]@{ Order = [int]$record.Order; TerminalId = [string]$record.TerminalId; Ref = $ref; Message = "the created window reports $($runtime.TabCount) tabs with $($runtime.RuntimeIdFailures) unreadable tab identities; expected exactly $configuredCount." }) | Out-Null
+                        continue
+                    }
+
+                    $kickTabRuntimeIds = @($runtime.TabRuntimeIds)
+                }
+                else {
+                    $read = Read-DevWSTerminalHwndTabs -Hwnd $hwnd
+
+                    if ($read.HwndPresent -and $read.ReadOk -and -not (Test-DevWSCreatedTabCount -ActualCount ([int]$read.RawCount) -ConfiguredCount $configuredCount)) {
+                        $failures.Add([pscustomobject]@{ Order = [int]$record.Order; TerminalId = [string]$record.TerminalId; Ref = $ref; Message = "the window reports $($read.RawCount) tabs for $configuredCount configured tabs; wt may have attached to an existing window." }) | Out-Null
+                        continue
+                    }
                 }
 
                 try {
@@ -1427,7 +1802,32 @@ function Complete-DevWSTerminalLaunchPlan {
                         Move-DevWSWindowHwnd -Hwnd $hwnd -Layout $record.Layout -Context "terminal '$ref' ($windowId)"
                     }
 
-                    Update-DevWSRuntimeTerminal -SetId $setId -Id $record.TerminalId -WindowId $windowId -Hwnd $hwnd
+                    if (@($kickTabRuntimeIds).Count -gt [int]$record.ActiveTab -and
+                        -not [string]::IsNullOrWhiteSpace([string]$kickTabRuntimeIds[[int]$record.ActiveTab])) {
+                        [void](Select-DevWSTabByRuntimeIdFromHwnd `
+                            -Hwnd $hwnd `
+                            -RuntimeId ([string]$kickTabRuntimeIds[[int]$record.ActiveTab]) `
+                            -Context "terminal '$ref' ($windowId)")
+                    }
+                    else {
+                        # Injected test starters have no runtime correlation;
+                        # production kicks always carry tab runtime ids.
+                        [void](Select-DevWSTabByIndexFromHwnd `
+                            -Hwnd $hwnd `
+                            -Index ([int]$record.ActiveTab) `
+                            -Context "terminal '$ref' ($windowId)")
+                    }
+
+                    Update-DevWSRuntimeTerminal `
+                        -SetId $setId `
+                        -Id $record.TerminalId `
+                        -WindowId $windowId `
+                        -Hwnd $hwnd `
+                        -ProcessId $kickProcessId `
+                        -ProcessStartTimeUtc $kickProcessStart `
+                        -WindowRuntimeId $kickWindowRuntimeId `
+                        -TabRuntimeIds $kickTabRuntimeIds
+
                     $finalized.Add($ref) | Out-Null
                 }
                 catch {
@@ -1528,5 +1928,6 @@ function Complete-DevWSTerminalLaunchPlan {
         Finalized = $finalized.ToArray()
         Failed    = @($failures | ForEach-Object { $_.Ref })
         Failures  = $orderedFailures.ToArray()
+        Warnings  = $warnings.ToArray()
     }
 }

@@ -170,11 +170,24 @@ Each configured tab has a visible-title policy:
 - `terminal`: the configured terminal item id.
 - `workspace`: the configured workspace/set id.
 
-DevWS keeps a runtime HWND association to the exact Windows Terminal process instance
-(process id and start time) for managed terminals. That association is the primary
-title-independent identity. The historical canonical tab-title family remains a compatible
-fallback for older runtime state and pre-existing windows. When a managed window is
-recreated, its runtime association is replaced atomically.
+DevWS keeps a runtime association to the exact Windows Terminal window lifetime and to each
+configured tab:
+
+- the UI Automation `TabView` runtime id identifies the live window object. A reused HWND
+  inside the same Windows Terminal process has a different runtime id, so PID + start time
+  alone is never treated as destructive-reset evidence.
+- each configured tab's UI Automation tab runtime id is stored in configured order. Tab
+  attribution, `activeTab` selection and capture prefer these ids; visible titles are only a
+  legacy fallback for older windows that still expose the canonical managed title family.
+- a newly created or recreated window is adopted only after a GUID-titled locator tab proves
+  that the requested `wt -w` window received the launch and that the window is new. A plain
+  HWND-set difference is never accepted as launch identity.
+
+When no verified window/tab lifetime identity is available, DevWS preserves the existing
+runtime state and reports that the operation could not be attributed. Destructive reset
+refuses process-identity-only windows rather than risking a reused HWND; a later verified
+launch, reset of a canonical-title window or explicit re-capture can establish the newer
+identity.
 
 Windows Terminal does not expose a supported API or command-line operation for renaming an
 existing tab in place. Title edits therefore apply when that tab is next created or

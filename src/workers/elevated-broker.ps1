@@ -522,6 +522,7 @@ try {
                     $finalPayload.summary = [ordered]@{
                         finalized = @($completion.Finalized)
                         failures  = @($completion.Failures)
+                        warnings  = @($completion.Warnings)
                     }
                     $finalPayload.elapsedMs = [Environment]::TickCount64 - $goStart
 

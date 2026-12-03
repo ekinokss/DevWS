@@ -23,6 +23,7 @@ Assert-DevWSWorkerLibraryRoot -LibDir $LibDir
 . (Join-Path $LibDir "devws-uia.ps1")
 . (Join-Path $LibDir "devws-state.ps1")
 . (Join-Path $LibDir "devws-identity.ps1")
+. (Join-Path $LibDir "devws-locator.ps1")
 . (Join-Path $LibDir "devws-worker-protocol.ps1")
 . (Join-Path $LibDir "devws-terminal-launch.ps1")
 
@@ -113,7 +114,14 @@ try {
             throw (@($summary.Failures) -join " | ")
         }
 
-        [void](Send-DevWSWorkerFinal -Server $server -Kind $kind -RequestId $requestId -Ok $true -Message "OK")
+        $message = if (@($summary.Warnings).Count -gt 0) {
+            "OK; " + (@($summary.Warnings) -join " | ")
+        }
+        else {
+            "OK"
+        }
+
+        [void](Send-DevWSWorkerFinal -Server $server -Kind $kind -RequestId $requestId -Ok $true -Message $message)
     }
     catch {
         [void](Send-DevWSWorkerFinal -Server $server -Kind $kind -RequestId $requestId -Ok $false -Message $_.Exception.Message)

@@ -132,11 +132,21 @@ id in two sets can never share a cached handle. Runtime state is disposable: los
 costs a discovery pass, never correctness.
 
 Configured tabs have a visible-title policy (`auto`, `custom`, `terminal` or `workspace`).
-Runtime state binds each managed window to the exact Windows Terminal process instance
-(process id and start time) as the primary title-independent identity. The historical
+Runtime state binds each managed window to the UI Automation `TabView` runtime id and each
+configured tab to its tab runtime id in configured order. Those ids belong to the live XAML
+object graph: a reused HWND inside the same Windows Terminal process gets a new window
+runtime id, while a title change or tab reorder does not. PID + process start time remains
+useful corroboration but is never sufficient destructive-reset evidence. The historical
 canonical title family (the window id for tab 0 and a suffixed form for later tabs) remains
 a validated compatibility fallback for older state; its single generator/parser pair and
 configuration-wide collision invariant are retained.
+
+New windows are adopted only after a GUID-titled locator tab proves which `wt -w` window
+received the launch, the window is new relative to the pre-launch population, and its
+TabView lifetime id is stable across locator removal. An HWND-set difference alone is never
+treated as launch identity. Where a live window has no verified lifetime id and no managed
+title family, runtime state is preserved and destructive reset refuses instead of guessing
+from position or PID reuse.
 
 ## 5. Application identity and ownership
 
