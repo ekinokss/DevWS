@@ -192,6 +192,10 @@
                             IsEnabled="{Binding CanManageShortcuts}"
                             ToolTip="Manage default-workspace and per-workspace launch shortcuts. Save or discard draft changes first."
                             AutomationProperties.Name="Manage shortcuts" />
+                    <Button Content="Display profiles" Click="ProfilesButton_Click"
+                            IsEnabled="{Binding CanManageWorkspace}"
+                            ToolTip="Manage exact-topology display profiles, monitor associations and per-profile geometry."
+                            AutomationProperties.Name="Manage display profiles" />
                     <Button Content="Save changes" Click="SaveButton_Click"
                             IsEnabled="{Binding CanPreview}"
                             ToolTip="{Binding SaveAvailabilityText}"

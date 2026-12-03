@@ -826,6 +826,78 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         }
     }
 
+    public async Task<ProfileListResult?> LoadProfilesAsync()
+    {
+        if (_draft is null || SelectedSet is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return await _session.GetProfilesAsync(
+                SelectedSet.Info.Id,
+                _draft.BaseSha256,
+                _lifetime.Token);
+        }
+        catch (Exception ex)
+        {
+            SetError(ex);
+            return null;
+        }
+    }
+
+    public async Task<ProfileAdminResult?> ManageProfileAsync(
+        string action,
+        string? profileId,
+        string? newId,
+        string? itemId,
+        object? rect)
+    {
+        if (!CanManageWorkspace || _draft is null || SelectedSet is null)
+        {
+            SetEditError("Save or discard the current draft before changing layout profiles.");
+            return null;
+        }
+
+        ProfileAdminResult? result = null;
+        var setId = SelectedSet.Info.Id;
+        SetBusy(true);
+        ClearError();
+
+        try
+        {
+            result = await _session.ManageProfileAsync(
+                action,
+                setId,
+                profileId,
+                newId,
+                itemId,
+                rect,
+                _draft.BaseSha256,
+                _lifetime.Token);
+            _statusMessage = result.Message;
+            OnPropertyChanged(nameof(StatusMessage));
+        }
+        catch (Exception ex)
+        {
+            SetError(ex);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+
+        if (result is not null)
+        {
+            await LoadAsync(setId);
+            _statusMessage = result.Message;
+            OnPropertyChanged(nameof(StatusMessage));
+        }
+
+        return result;
+    }
+
     public async Task<ItemAdminResult?> SaveAppSettingsAsync(
         string setId,
         string itemId,

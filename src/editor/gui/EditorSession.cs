@@ -252,6 +252,55 @@ public sealed class EditorSession : IDisposable
         return result;
     }
 
+    public async Task<ProfileListResult> GetProfilesAsync(
+        string setId,
+        string baseSha256,
+        CancellationToken cancellationToken = default)
+    {
+        var response = await _client
+            .SendAsync(
+                "profile-admin",
+                new Dictionary<string, object?>
+                {
+                    ["action"] = "list",
+                    ["setId"] = setId,
+                    ["expectedSha256"] = baseSha256
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        return ProfileListResult.Parse(response.Result);
+    }
+
+    public async Task<ProfileAdminResult> ManageProfileAsync(
+        string action,
+        string setId,
+        string? profileId,
+        string? newId,
+        string? itemId,
+        object? rect,
+        string baseSha256,
+        CancellationToken cancellationToken = default)
+    {
+        var parameters = new Dictionary<string, object?>
+        {
+            ["action"] = action,
+            ["setId"] = setId,
+            ["expectedSha256"] = baseSha256
+        };
+
+        if (!string.IsNullOrWhiteSpace(profileId)) parameters["profileId"] = profileId;
+        if (!string.IsNullOrWhiteSpace(newId)) parameters["newId"] = newId;
+        if (!string.IsNullOrWhiteSpace(itemId)) parameters["itemId"] = itemId;
+        if (rect is not null) parameters["rect"] = rect;
+
+        var response = await _client
+            .SendMutationAsync("profile-admin", parameters, cancellationToken)
+            .ConfigureAwait(false);
+
+        return ProfileAdminResult.Parse(response.Result);
+    }
+
     public async Task<ItemAdminResult> SaveAppSettingsAsync(
         string setId,
         string itemId,

@@ -185,6 +185,8 @@ public sealed class RelativeLayoutInfo
     }
 }
 
+public sealed record ProfileEntryInfo(string ProfileId, RectInfo Rect);
+
 public sealed class ProjectedItem
 {
     public string ItemId { get; init; } = "";
@@ -203,6 +205,7 @@ public sealed class ProjectedItem
     public bool ProfileMatched { get; init; }
     public bool ProfileOverridesRelative { get; init; }
     public RectInfo? ProfileEntry { get; init; }
+    public IReadOnlyList<ProfileEntryInfo> ProfileEntries { get; init; } = Array.Empty<ProfileEntryInfo>();
     public RelativeLayoutInfo? RelativeLayout { get; init; }
     public string RelativeStatus { get; init; } = "";
     public string? RelativeReason { get; init; }
@@ -261,6 +264,25 @@ public sealed class ProjectedItem
             }
         }
 
+        var profileEntries = new List<ProfileEntryInfo>();
+
+        if (element.ValueKind == JsonValueKind.Object &&
+            element.TryGetProperty("profileEntries", out var profileEntryElements) &&
+            profileEntryElements.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var profileEntry in profileEntryElements.EnumerateArray())
+            {
+                var rect = JsonText.Rect(profileEntry, "rect");
+
+                if (rect is not null)
+                {
+                    profileEntries.Add(new ProfileEntryInfo(
+                        JsonText.String(profileEntry, "profileId"),
+                        rect));
+                }
+            }
+        }
+
         return new ProjectedItem
         {
             ItemId = JsonText.String(element, "itemId"),
@@ -278,6 +300,7 @@ public sealed class ProjectedItem
             ProfileMatched = JsonText.Bool(element, "profileMatched"),
             ProfileOverridesRelative = JsonText.Bool(element, "profileOverridesRelative"),
             ProfileEntry = JsonText.Rect(element, "profileEntry"),
+            ProfileEntries = profileEntries,
             RelativeLayout = RelativeLayoutInfo.Parse(JsonText.Object(element, "relativeLayout")),
             RelativeStatus = JsonText.String(element, "relativeStatus"),
             RelativeReason = JsonText.NullableString(element, "relativeReason"),
@@ -579,6 +602,89 @@ public sealed class RelativeConversionResult
             RoundTripRect = roundTrip,
             Reachable = JsonText.Bool(result, "reachable"),
             VisibleRatio = JsonText.NullableDouble(result, "visibleRatio")
+        };
+    }
+}
+
+public sealed class ProfileAdminResult
+{
+    public bool Saved { get; init; }
+    public bool Changed { get; init; }
+    public string Action { get; init; } = "";
+    public string SetId { get; init; } = "";
+    public string ProfileId { get; init; } = "";
+    public string NewSha256 { get; init; } = "";
+    public string Message { get; init; } = "";
+
+    public static ProfileAdminResult Parse(JsonElement element)
+    {
+        return new ProfileAdminResult
+        {
+            Saved = JsonText.Bool(element, "saved"),
+            Changed = JsonText.Bool(element, "changed"),
+            Action = JsonText.String(element, "action"),
+            SetId = JsonText.String(element, "setId"),
+            ProfileId = JsonText.String(element, "profileId"),
+            NewSha256 = JsonText.String(element, "newSha256"),
+            Message = JsonText.String(element, "message")
+        };
+    }
+}
+
+public sealed class LayoutProfileInfo
+{
+    public string Id { get; init; } = "";
+    public IReadOnlyList<string> MonitorTokens { get; init; } = Array.Empty<string>();
+    public int OverrideCount { get; init; }
+    public bool MatchesCurrent { get; init; }
+
+    public string MonitorText => MonitorTokens.Count == 0
+        ? "No monitor tokens"
+        : string.Join("  ·  ", MonitorTokens);
+}
+
+public sealed class ProfileListResult
+{
+    public string SetId { get; init; } = "";
+    public bool TopologyAvailable { get; init; }
+    public string TopologyReason { get; init; } = "";
+    public IReadOnlyList<string> TopologyTokens { get; init; } = Array.Empty<string>();
+    public string TopologyFingerprint { get; init; } = "";
+    public string SelectionStatus { get; init; } = "";
+    public string SelectionReason { get; init; } = "";
+    public string? MatchedProfileId { get; init; }
+    public IReadOnlyList<LayoutProfileInfo> Profiles { get; init; } = Array.Empty<LayoutProfileInfo>();
+
+    public static ProfileListResult Parse(JsonElement element)
+    {
+        var profiles = new List<LayoutProfileInfo>();
+        if (element.ValueKind == JsonValueKind.Object &&
+            element.TryGetProperty("profiles", out var profileElements) &&
+            profileElements.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var profile in profileElements.EnumerateArray())
+            {
+                profiles.Add(new LayoutProfileInfo
+                {
+                    Id = JsonText.String(profile, "id"),
+                    MonitorTokens = JsonText.StringArray(profile, "monitorTokens"),
+                    OverrideCount = JsonText.Int(profile, "overrideCount"),
+                    MatchesCurrent = JsonText.Bool(profile, "matchesCurrent")
+                });
+            }
+        }
+
+        return new ProfileListResult
+        {
+            SetId = JsonText.String(element, "setId"),
+            TopologyAvailable = JsonText.Bool(element, "topologyAvailable"),
+            TopologyReason = JsonText.String(element, "topologyReason"),
+            TopologyTokens = JsonText.StringArray(element, "topologyTokens"),
+            TopologyFingerprint = JsonText.String(element, "topologyFingerprint"),
+            SelectionStatus = JsonText.String(element, "selectionStatus"),
+            SelectionReason = JsonText.String(element, "selectionReason"),
+            MatchedProfileId = JsonText.NullableString(element, "matchedProfileId"),
+            Profiles = profiles
         };
     }
 }

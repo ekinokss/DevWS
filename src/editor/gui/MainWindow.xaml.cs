@@ -254,6 +254,114 @@ public partial class MainWindow : Window
         dialog.ShowDialog();
     }
 
+    private void ProfilesButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_viewModel.Draft is null || _viewModel.SelectedSet is null)
+        {
+            return;
+        }
+
+        var dialog = new ProfileManagerWindow(
+            () => _viewModel.LoadProfilesAsync(),
+            GetProfileManagerItems,
+            async (action, profileId, newId, itemId, rect) =>
+            {
+                var result = await _viewModel.ManageProfileAsync(action, profileId, newId, itemId, rect);
+
+                if (result is null)
+                {
+                    return new ProfileManageOutcome(false, _viewModel.ErrorText);
+                }
+
+                RefreshAfterAdminChange();
+                return new ProfileManageOutcome(true, result.Message);
+            },
+            CaptureLiveLayoutIntoProfileAsync,
+            !_viewModel.IsDevelopmentConfig,
+            null)
+        {
+            Owner = this
+        };
+
+        dialog.ShowDialog();
+    }
+
+    private IReadOnlyList<ProfileManagerItem> GetProfileManagerItems()
+    {
+        return _viewModel.Items.Select(item => new ProfileManagerItem(
+            item.Item.ItemId,
+            item.Item.Type,
+            item.Item.Enabled,
+            item.Item.GeometryControlledByApp,
+            item.Item.FallbackRect ?? item.Item.Rect,
+            item.Item.ProfileEntries)).ToArray();
+    }
+
+    private Task<ProfileCaptureOutcome> CaptureLiveLayoutIntoProfileAsync(Window owner, string profileId)
+    {
+        if (_viewModel.IsDevelopmentConfig || _viewModel.SelectedSet is null)
+        {
+            return Task.FromResult(new ProfileCaptureOutcome(
+                false,
+                "Live layout capture requires the canonical installed configuration.",
+                null));
+        }
+
+        var setId = _viewModel.SelectedSet.Info.Id;
+        var runner = new WorkspaceCommandRunner(
+            PwshLocator.Resolve(),
+            WorkspaceScriptLocator.Resolve(),
+            null);
+
+        var result = OperationDialog.Run(
+            owner,
+            "Capture display profile",
+            $"Capture live layout into '{profileId}'",
+            "All enabled managed windows must resolve on a stable exact monitor topology. No live window is moved.",
+            async (progress, cancellationToken) =>
+            {
+                progress.Report("Reading live window geometry...");
+                var command = await runner.RunAsync(
+                    new[] { "save-layout", setId, "--profile", profileId },
+                    TimeSpan.FromSeconds(180),
+                    cancellationToken);
+
+                var output = command.Combined;
+
+                if (!command.Success)
+                {
+                    progress.Report(output);
+                    return new OperationDialogResult(false, $"Capture failed with exit code {command.ExitCode}.");
+                }
+
+                if (output.Contains("Nothing was saved", StringComparison.OrdinalIgnoreCase) ||
+                    output.Contains("Nothing was changed", StringComparison.OrdinalIgnoreCase) ||
+                    output.Contains("No enabled workspace items", StringComparison.OrdinalIgnoreCase) ||
+                    output.Contains("No managed geometry targets", StringComparison.OrdinalIgnoreCase))
+                {
+                    progress.Report(output);
+                    return new OperationDialogResult(false, "The capture did not save a complete profile.");
+                }
+
+                if (!output.Contains("Storage: profile", StringComparison.OrdinalIgnoreCase))
+                {
+                    progress.Report(output);
+                    return new OperationDialogResult(false, "The capture did not report profile storage.");
+                }
+
+                progress.Report("Reloading the saved configuration...");
+                await _viewModel.LoadAsync(setId);
+                RefreshAfterAdminChange();
+                progress.Report(output);
+                return new OperationDialogResult(true, $"Captured display profile '{profileId}'.");
+            });
+
+        return Task.FromResult(new ProfileCaptureOutcome(
+            result?.Success == true,
+            result?.Message ?? "Capture was cancelled.",
+            result?.Success == true ? profileId : null));
+    }
+
     private async void NewWorkspaceButton_Click(object sender, RoutedEventArgs e)
     {
         var suggested = SuggestWorkspaceId("new-workspace");
@@ -2126,3 +2234,4 @@ public partial class MainWindow : Window
         File.WriteAllText(path, json);
     }
 }
+

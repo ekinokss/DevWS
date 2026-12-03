@@ -14,7 +14,7 @@ $script:MaxRequestBytes = 4194304
 $script:MaxResponseBytes = 16777216
 $script:MaxJsonDepth = 32
 $script:MaxConfigBytes = 4194304
-$script:SupportedOps = @('hello', 'inspect', 'read-config', 'project', 'validate', 'preview', 'convert', 'save', 'set-admin', 'item-admin', 'app-settings', 'shortcuts', 'shutdown')
+$script:SupportedOps = @('hello', 'inspect', 'read-config', 'project', 'validate', 'preview', 'convert', 'save', 'set-admin', 'item-admin', 'app-settings', 'profile-admin', 'shortcuts', 'shutdown')
 $script:UnsupportedOps = @()
 
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false, $true)
@@ -404,6 +404,35 @@ function Test-EditorParams {
             return New-EditorError -Code 'request-invalid' -Message "convert 'topologyFingerprint' must be 64 hexadecimal characters."
         }
 
+        return $null
+    }
+
+    if ($Op -eq 'profile-admin') {
+        $unknown = @($names | Where-Object { $_ -notin @('action', 'setId', 'profileId', 'newId', 'itemId', 'rect', 'expectedSha256') })
+        if ($unknown.Count -gt 0) {
+            return New-EditorError -Code 'request-invalid' -Message "Unknown profile-admin parameter(s): $($unknown -join ', ')."
+        }
+        if ($names -notcontains 'action' -or $Params.action -isnot [string] -or $Params.action -notin @('list', 'rename', 'remove', 'associate', 'set-entry', 'remove-entry', 'set-fallback')) {
+            return New-EditorError -Code 'request-invalid' -Message "profile-admin 'action' must be list, rename, remove, associate, set-entry, remove-entry or set-fallback."
+        }
+        if ($names -notcontains 'setId' -or $Params.setId -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.setId)) {
+            return New-EditorError -Code 'request-invalid' -Message "profile-admin requires a non-empty 'setId'."
+        }
+        if ($names -notcontains 'expectedSha256' -or $Params.expectedSha256 -isnot [string] -or $Params.expectedSha256 -notmatch '^[0-9a-f]{64}$') {
+            return New-EditorError -Code 'request-invalid' -Message "profile-admin 'expectedSha256' must be 64 lowercase hexadecimal characters."
+        }
+        if ($Params.action -ne 'list' -and ($names -notcontains 'profileId' -or $Params.profileId -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.profileId))) {
+            return New-EditorError -Code 'request-invalid' -Message "profile-admin '$($Params.action)' requires a non-empty 'profileId'."
+        }
+        if ($Params.action -eq 'rename' -and ($names -notcontains 'newId' -or $Params.newId -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.newId))) {
+            return New-EditorError -Code 'request-invalid' -Message "profile-admin 'rename' requires a non-empty 'newId'."
+        }
+        if ($Params.action -in @('set-entry', 'remove-entry', 'set-fallback') -and ($names -notcontains 'itemId' -or $Params.itemId -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.itemId))) {
+            return New-EditorError -Code 'request-invalid' -Message "profile-admin '$($Params.action)' requires a non-empty 'itemId'."
+        }
+        if ($Params.action -in @('set-entry', 'set-fallback') -and ($names -notcontains 'rect' -or $Params.rect -isnot [System.Management.Automation.PSCustomObject])) {
+            return New-EditorError -Code 'request-invalid' -Message "profile-admin '$($Params.action)' requires a 'rect' object."
+        }
         return $null
     }
 
@@ -1224,6 +1253,205 @@ function Invoke-EditorOperation {
                 Ok          = $true
                 Result      = $confirmation.Result
                 Warnings    = @($preview.Warnings)
+                ErrorObject = $null
+            }
+        }
+
+        'profile-admin' {
+            $snapshot = Read-EditorConfigSnapshot -StartPath $editorRoot -MaxBytes $script:MaxConfigBytes
+
+            if (-not $snapshot.Ok) {
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code $snapshot.Code -Message $snapshot.Message }
+            }
+
+            if (-not $snapshot.Valid) {
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code 'config-invalid' -Message $snapshot.ValidationError }
+            }
+
+            if ([string]$Params.expectedSha256 -cne [string]$snapshot.Sha256) {
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code 'external-change' -Message 'The canonical configuration changed before the layout profile action could be applied.' -Details ([ordered]@{ expectedSha256 = [string]$Params.expectedSha256; actualSha256 = [string]$snapshot.Sha256 }) }
+            }
+
+            try {
+                $target = Resolve-DevWSTargetSet -Config $snapshot.Config -Set ([string]$Params.setId)
+            }
+            catch {
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code 'set-not-found' -Message $_.Exception.Message }
+            }
+
+            if ([string]$Params.action -eq 'list') {
+                $topology = $null
+                try { $topology = Get-DevWSMonitorTopology } catch { $topology = $null }
+
+                $eligibility = Test-DevWSLayoutTopologyMatchable -Topology $topology
+                $selection = Resolve-DevWSLayoutProfile -Set $target -Topology $topology
+                $topologyTokens = @()
+
+                if ($eligibility.Eligible) {
+                    $topologyTokens = @(Get-DevWSLayoutTopologyTokens -Topology $topology)
+                }
+
+                $profileRows = [System.Collections.Generic.List[object]]::new()
+
+                foreach ($profileObject in @(Get-DevWSLayoutProfiles -Set $target)) {
+                    $monitors = @()
+                    if ($null -ne $profileObject -and $null -ne $profileObject.match -and $null -ne $profileObject.match.monitors) {
+                        $monitors = @($profileObject.match.monitors)
+                    }
+
+                    $layouts = if ($null -ne $profileObject) { Get-DevWSProperty -Object $profileObject -Name "layouts" } else { $null }
+                    $overrideCount = 0
+                    if ($null -ne $layouts -and $layouts -is [System.Management.Automation.PSCustomObject]) {
+                        $overrideCount = @($layouts.PSObject.Properties).Count
+                    }
+
+                    $profileRows.Add([pscustomobject][ordered]@{
+                        id             = [string]$profileObject.id
+                        monitorTokens  = @($monitors)
+                        overrideCount  = $overrideCount
+                        matchesCurrent = ($selection.Status -eq 'matched' -and ([string]$profileObject.id) -ieq ([string]$selection.ProfileId))
+                    }) | Out-Null
+                }
+
+                $fingerprint = if ($null -ne $topology) { [string](Get-DevWSProperty -Object $topology -Name "Fingerprint") } else { $null }
+
+                return [pscustomobject]@{
+                    Ok          = $true
+                    Result      = [pscustomobject][ordered]@{
+                        setId             = [string]$target.id
+                        topologyAvailable = [bool]$eligibility.Eligible
+                        topologyReason    = [string]$eligibility.Reason
+                        topologyTokens    = @($topologyTokens)
+                        topologyFingerprint = $fingerprint
+                        selectionStatus   = [string]$selection.Status
+                        selectionReason   = [string]$selection.Reason
+                        matchedProfileId  = $selection.ProfileId
+                        profiles          = @($profileRows.ToArray())
+                    }
+                    Warnings    = @()
+                    ErrorObject = $null
+                }
+            }
+
+            $profileId = [string]$Params.profileId
+            $resultProfileId = $profileId
+            $message = ""
+
+            if (-not [bool]$snapshot.Location.IsWritable) {
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code 'config-not-writable' -Message "The effective configuration '$($snapshot.Location.Path)' is not writable." }
+            }
+
+            try {
+                $profileObject = Get-DevWSLayoutProfile -Set $target -Id $profileId
+
+                if ($null -eq $profileObject) {
+                    throw "Layout profile '$profileId' does not exist in set '$([string]$target.id)'."
+                }
+
+                switch ([string]$Params.action) {
+                    'rename' {
+                        $newId = [string]$Params.newId
+
+                        if (-not (Test-DevWSStableIdSyntax -Id $newId) -or (Test-DevWSLayoutProfileIdReserved -Id $newId)) {
+                            throw "Profile id '$newId' is invalid. Use letters, digits, '.', '_' and '-' ('fallback' is reserved)."
+                        }
+
+                        foreach ($other in @(Get-DevWSLayoutProfiles -Set $target)) {
+                            if (-not [object]::ReferenceEquals($other, $profileObject) -and ([string]$other.id) -ieq $newId) {
+                                throw "Layout profile '$newId' already exists in set '$([string]$target.id)'."
+                            }
+                        }
+
+                        $profileObject.id = $newId
+                        $resultProfileId = $newId
+                        $message = "Renamed layout profile '$profileId' to '$newId'."
+                    }
+                    'remove' {
+                        Remove-DevWSLayoutProfile -Set $target -ProfileId $profileId
+                        $resultProfileId = $profileId
+                        $message = "Removed layout profile '$profileId'."
+                    }
+                    'associate' {
+                        $topology = Get-DevWSMonitorTopology
+                        $eligibility = Test-DevWSLayoutTopologyMatchable -Topology $topology
+
+                        if (-not $eligibility.Eligible) {
+                            throw "The current monitor topology is not safely matchable ($($eligibility.Reason)); no profile was re-keyed."
+                        }
+
+                        $signature = [string]$topology.Signature
+
+                        foreach ($other in @(Get-DevWSLayoutProfiles -Set $target)) {
+                            if ([object]::ReferenceEquals($other, $profileObject)) { continue }
+
+                            $otherSignature = Get-DevWSLayoutProfileMatcherSignature -Profile $other
+                            if ($null -ne $otherSignature -and [string]::Equals($otherSignature, $signature, [System.StringComparison]::Ordinal)) {
+                                throw "The current topology is already matched by profile '$([string]$other.id)'. Two profiles in one set cannot share a matcher."
+                            }
+                        }
+
+                        Set-DevWSLayoutProfileMatcher -Profile $profileObject -MonitorTokens (Get-DevWSLayoutTopologyTokens -Topology $topology)
+                        $message = "Associated layout profile '$profileId' with the current topology. Stored overrides were preserved."
+                    }
+                    'set-entry' {
+                        $item = Resolve-DevWSItemById -Config $snapshot.Config -Reference ([string]$Params.itemId) -CommandName "editor profile entry" -Set $target
+
+                        if ([string]$item.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $item) -eq "externalSession") {
+                            throw "Application '$($item.id)' is application-managed; its profile geometry is compatibility data and cannot be edited."
+                        }
+
+                        $rect = [pscustomobject][ordered]@{
+                            x = [int]$Params.rect.x
+                            y = [int]$Params.rect.y
+                            w = [int]$Params.rect.w
+                            h = [int]$Params.rect.h
+                        }
+
+                        if ($rect.w -le 0 -or $rect.h -le 0) {
+                            throw "Profile geometry width and height must be greater than 0."
+                        }
+
+                        Set-DevWSLayoutProfileRect -Profile $profileObject -ItemId ([string]$item.id) -Rect $rect
+                        $message = "Updated profile '$profileId' geometry for item '$($item.id)'."
+                    }
+                    'remove-entry' {
+                        $item = Resolve-DevWSItemById -Config $snapshot.Config -Reference ([string]$Params.itemId) -CommandName "editor profile entry" -Set $target
+                        Remove-DevWSLayoutProfileEntry -Profile $profileObject -ItemId ([string]$item.id)
+                        $message = "Removed profile '$profileId' override for item '$($item.id)'; the fallback applies."
+                    }
+                    'set-fallback' {
+                        $item = Resolve-DevWSItemById -Config $snapshot.Config -Reference ([string]$Params.itemId) -CommandName "editor fallback geometry" -Set $target
+
+                        if ([string]$item.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $item) -eq "externalSession") {
+                            throw "Application '$($item.id)' is application-managed; its fallback geometry is compatibility data and cannot be edited."
+                        }
+
+                        [void](Set-DevWSItemGeometry -Config $snapshot.Config -Item $item -X ([int]$Params.rect.x) -Y ([int]$Params.rect.y) -W ([int]$Params.rect.w) -H ([int]$Params.rect.h))
+                        $message = "Updated fallback geometry for item '$($item.id)'."
+                    }
+                }
+
+                Assert-DevWSConfig -Config $snapshot.Config -Source "layout profile mutation"
+                $newSha256 = [string]$snapshot.Sha256
+                Save-DevWSConfig -Config $snapshot.Config -Location $snapshot.Location -ExpectedSha256 ([string]$Params.expectedSha256) -WrittenSha256 ([ref]$newSha256)
+            }
+            catch {
+                $code = if ($null -ne $_.Exception.Data -and $_.Exception.Data.Contains('DevWSCode')) { [string]$_.Exception.Data['DevWSCode'] } else { 'profile-admin-failed' }
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code $code -Message ([string]$_.Exception.Message) }
+            }
+
+            return [pscustomobject]@{
+                Ok          = $true
+                Result      = [pscustomobject][ordered]@{
+                    saved     = $true
+                    changed   = $true
+                    action    = [string]$Params.action
+                    setId     = [string]$target.id
+                    profileId = $resultProfileId
+                    newSha256 = $newSha256
+                    message   = $message
+                }
+                Warnings    = @()
                 ErrorObject = $null
             }
         }
