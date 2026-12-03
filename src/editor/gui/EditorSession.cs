@@ -252,6 +252,45 @@ public sealed class EditorSession : IDisposable
         return result;
     }
 
+    public async Task<ItemAdminResult> SaveAppSettingsAsync(
+        string setId,
+        string itemId,
+        string launchKind,
+        string launchValue,
+        IReadOnlyList<string> launchArgs,
+        string matchKind,
+        string matchValue,
+        string instanceMode,
+        string windowHandling,
+        string baseSha256,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed)
+        {
+            throw new ObjectDisposedException(nameof(EditorSession));
+        }
+
+        var parameters = new Dictionary<string, object?>
+        {
+            ["setId"] = setId,
+            ["itemId"] = itemId,
+            ["launchKind"] = launchKind,
+            ["launchValue"] = launchValue,
+            ["launchArgs"] = launchArgs.ToArray(),
+            ["matchKind"] = matchKind,
+            ["matchValue"] = matchValue,
+            ["instanceMode"] = instanceMode,
+            ["windowHandling"] = windowHandling,
+            ["expectedSha256"] = baseSha256
+        };
+
+        var response = await _client
+            .SendMutationAsync("app-settings", parameters, cancellationToken)
+            .ConfigureAwait(false);
+
+        return ItemAdminResult.Parse(response.Result);
+    }
+
     public async Task<ItemAdminResult> ManageItemAsync(
         string action,
         string setId,

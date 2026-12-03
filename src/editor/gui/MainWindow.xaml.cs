@@ -56,6 +56,10 @@ public partial class MainWindow : Window
         Canvas.DraftRectCommitted += Canvas_DraftRectCommitted;
         Canvas.DraftRectCancelled += Canvas_DraftRectCancelled;
         BasisCombo.SelectedItem = _viewModel.SelectedBasis;
+        AppLaunchKindCombo.SelectedIndex = 0;
+        AppMatchKindCombo.SelectedIndex = 0;
+        AppInstanceModeCombo.SelectedIndex = 0;
+        AppWindowHandlingCombo.SelectedIndex = 0;
         SavedModeButton.IsChecked = true;
         UpdateModeChrome();
         Loaded += Window_Loaded;
@@ -78,6 +82,7 @@ public partial class MainWindow : Window
         SyncSelectionFromViewModel();
         SyncScopeSelection();
         _viewModel.RefreshEditFields();
+        PopulateAppSettingsFields();
         UpdateModeChrome();
         UpdateStatus();
     }
@@ -94,6 +99,7 @@ public partial class MainWindow : Window
         SyncSelectionFromViewModel();
         SyncScopeSelection();
         _viewModel.RefreshEditFields();
+        PopulateAppSettingsFields();
         UpdateStatus();
     }
 
@@ -120,6 +126,7 @@ public partial class MainWindow : Window
         Canvas.SelectItem(ItemList.SelectedIndex);
         SyncScopeSelection();
         _viewModel.RefreshEditFields();
+        PopulateAppSettingsFields();
         UpdateStatus();
     }
 
@@ -166,6 +173,7 @@ public partial class MainWindow : Window
         _viewModel.SelectItemAt(Canvas.SelectedItemIndex);
         SyncScopeSelection();
         _viewModel.RefreshEditFields();
+        PopulateAppSettingsFields();
         UpdateStatus();
     }
 
@@ -660,6 +668,144 @@ public partial class MainWindow : Window
         }
 
         return null;
+    }
+
+    private void AppLaunchKindCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (AppBrowseButton is not null)
+        {
+            AppBrowseButton.IsEnabled = SelectedTag(AppLaunchKindCombo) == "exe";
+        }
+    }
+
+    private void AppBrowseButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Choose an application executable",
+            Filter = "Applications (*.exe)|*.exe|All files (*.*)|*.*",
+            CheckFileExists = true,
+            Multiselect = false
+        };
+
+        if (dialog.ShowDialog(this) == true)
+        {
+            SelectTag(AppLaunchKindCombo, "exe");
+            AppLaunchValueBox.Text = dialog.FileName;
+
+            if (string.IsNullOrWhiteSpace(AppMatchValueBox.Text))
+            {
+                AppMatchValueBox.Text = Path.GetFileName(dialog.FileName);
+            }
+        }
+    }
+
+    private async void ApplyAppSettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        var item = _viewModel.SelectedItem;
+
+        if (item is null || !item.IsApplication || _viewModel.SelectedSet is null)
+        {
+            return;
+        }
+
+        var launchKind = SelectedTag(AppLaunchKindCombo) ?? "exe";
+        var launchValue = AppLaunchValueBox.Text.Trim();
+        var matchKind = SelectedTag(AppMatchKindCombo) ?? "exe";
+        var matchValue = AppMatchValueBox.Text.Trim();
+        var instanceMode = SelectedTag(AppInstanceModeCombo) ?? "dedicated";
+        var windowHandling = SelectedTag(AppWindowHandlingCombo) ?? "single";
+        var args = AppArgsBox.Text
+            .Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(argument => argument.Trim())
+            .Where(argument => argument.Length > 0)
+            .ToArray();
+
+        if (string.IsNullOrWhiteSpace(launchValue))
+        {
+            EditorDialog.ShowError(this, "Application settings", "A launch value is required.");
+            return;
+        }
+
+        if (launchKind == "exe" && !File.Exists(launchValue))
+        {
+            EditorDialog.ShowError(this, "Application settings", $"The executable does not exist:\n{launchValue}");
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(matchValue))
+        {
+            EditorDialog.ShowError(this, "Application settings", "A window matching value is required.");
+            return;
+        }
+
+        if (launchKind == "appId" && args.Length > 0)
+        {
+            EditorDialog.ShowError(this, "Application settings", "Application ID launches do not support startup arguments.");
+            return;
+        }
+
+        if (windowHandling == "externalSession" && instanceMode != "shared")
+        {
+            EditorDialog.ShowError(this, "Application settings", "Application-managed external sessions require shared instance mode.");
+            return;
+        }
+
+        var result = await _viewModel.SaveAppSettingsAsync(
+            _viewModel.SelectedSet.Info.Id,
+            item.Item.ItemId,
+            launchKind,
+            launchValue,
+            args,
+            matchKind,
+            matchValue,
+            instanceMode,
+            windowHandling);
+
+        if (result is null)
+        {
+            EditorDialog.ShowError(this, "Application settings failed", _viewModel.ErrorText);
+            return;
+        }
+
+        RefreshAfterAdminChange();
+        PopulateAppSettingsFields();
+    }
+
+    private void PopulateAppSettingsFields()
+    {
+        var item = _viewModel.SelectedItem;
+
+        if (item is null || !item.IsApplication)
+        {
+            return;
+        }
+
+        SelectTag(AppLaunchKindCombo, string.IsNullOrWhiteSpace(item.Item.LaunchKind) ? "exe" : item.Item.LaunchKind);
+        AppLaunchValueBox.Text = item.Item.LaunchValue;
+        AppArgsBox.Text = string.Join(Environment.NewLine, item.Item.Args);
+        SelectTag(AppMatchKindCombo, string.IsNullOrWhiteSpace(item.Item.MatchKind) ? "exe" : item.Item.MatchKind);
+        AppMatchValueBox.Text = item.Item.MatchValue;
+        SelectTag(AppInstanceModeCombo, string.IsNullOrWhiteSpace(item.Item.InstanceMode) ? "dedicated" : item.Item.InstanceMode);
+        SelectTag(AppWindowHandlingCombo, string.IsNullOrWhiteSpace(item.Item.WindowHandling) ? "single" : item.Item.WindowHandling);
+        AppBrowseButton.IsEnabled = SelectedTag(AppLaunchKindCombo) == "exe";
+    }
+
+    private static string? SelectedTag(ComboBox combo)
+    {
+        return (combo.SelectedItem as ComboBoxItem)?.Tag as string;
+    }
+
+    private static void SelectTag(ComboBox combo, string tag)
+    {
+        foreach (var item in combo.Items.OfType<ComboBoxItem>())
+        {
+            if (string.Equals(item.Tag as string, tag, StringComparison.Ordinal))
+            {
+                combo.SelectedItem = item;
+                return;
+            }
+        }
     }
 
     private async Task RunWorkspaceAdminAsync(string action, string? setId, string? newId)
@@ -1409,6 +1555,8 @@ public partial class MainWindow : Window
         {
             _syncingSelection = false;
         }
+
+        PopulateAppSettingsFields();
     }
 
     private void SyncScopeSelection()

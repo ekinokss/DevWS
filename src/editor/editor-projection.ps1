@@ -741,6 +741,7 @@ function Get-EditorProjection {
         $launchValue = [string](Get-DevWSProperty -Object $launch -Name "value")
         $matchKind = [string](Get-DevWSProperty -Object $match -Name "kind")
         $matchValue = [string](Get-DevWSProperty -Object $match -Name "value")
+        $instanceMode = [string](Get-DevWSProperty -Object $configItem -Name "instanceMode")
         $terminalPath = [string](Get-DevWSProperty -Object $configItem -Name "path")
         $terminalCommand = [string](Get-DevWSProperty -Object $activeTabInfo -Name "command")
         $terminalArgs = if (Test-DevWSProperty -Object $activeTabInfo -Name "args") { @($activeTabInfo.args) } else { @() }
@@ -805,6 +806,7 @@ function Get-EditorProjection {
             launchValue               = $launchValue
             matchKind                 = $matchKind
             matchValue                = $matchValue
+            instanceMode              = $instanceMode
             path                      = $terminalPath
             command                   = $terminalCommand
             args                      = @($terminalArgs)

@@ -567,6 +567,74 @@
                                            Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,6,0,0" />
                             </StackPanel>
 
+                            <StackPanel Visibility="{Binding SelectedItem.IsApplication, Converter={StaticResource BoolToVisibility}}"
+                                        Margin="0,14,0,0">
+                                <TextBlock Text="Application settings" Style="{StaticResource SectionTitle}" />
+                                <TextBlock Text="Launch definition" Style="{StaticResource MutedText}" Margin="0,5,0,3" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="115" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox x:Name="AppLaunchKindCombo" SelectedValuePath="Tag"
+                                              SelectionChanged="AppLaunchKindCombo_SelectionChanged"
+                                              AutomationProperties.Name="Application launch kind">
+                                        <ComboBoxItem Content="Executable" Tag="exe" />
+                                        <ComboBoxItem Content="Application ID" Tag="appId" />
+                                    </ComboBox>
+                                    <TextBox x:Name="AppLaunchValueBox" Grid.Column="1" Margin="6,0,0,0"
+                                             AutomationProperties.Name="Application launch value" />
+                                    <Button x:Name="AppBrowseButton" Grid.Column="2" Content="Browse"
+                                            Margin="6,0,0,0" Click="AppBrowseButton_Click"
+                                            AutomationProperties.Name="Browse application executable" />
+                                </Grid>
+                                <Button Content="Apply application settings" Style="{StaticResource CompactButton}"
+                                        HorizontalAlignment="Right" Margin="0,7,0,0"
+                                        Click="ApplyAppSettingsButton_Click"
+                                        AutomationProperties.Name="Apply application settings" />
+
+                                <Expander Header="Advanced matching and behavior" Margin="0,7,0,0" IsExpanded="False">
+                                    <StackPanel>
+                                        <TextBlock Text="Startup arguments (one per line)" Style="{StaticResource MutedText}" />
+                                        <TextBox x:Name="AppArgsBox" MinHeight="48" AcceptsReturn="True"
+                                                 VerticalScrollBarVisibility="Auto" Margin="0,3,0,8"
+                                                 AutomationProperties.Name="Application startup arguments" />
+
+                                        <TextBlock Text="Window matching" Style="{StaticResource MutedText}" />
+                                        <Grid Margin="0,3,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="150" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <ComboBox x:Name="AppMatchKindCombo" SelectedValuePath="Tag"
+                                                      AutomationProperties.Name="Window matching kind">
+                                                <ComboBoxItem Content="Executable name" Tag="exe" />
+                                                <ComboBoxItem Content="Process path contains" Tag="processPathContains" />
+                                            </ComboBox>
+                                            <TextBox x:Name="AppMatchValueBox" Grid.Column="1" Margin="6,0,0,0"
+                                                     AutomationProperties.Name="Window matching value" />
+                                        </Grid>
+
+                                        <TextBlock Text="Instance mode" Style="{StaticResource MutedText}" Margin="0,8,0,0" />
+                                        <ComboBox x:Name="AppInstanceModeCombo" SelectedValuePath="Tag" Margin="0,3,0,0"
+                                                  AutomationProperties.Name="Application instance mode">
+                                            <ComboBoxItem Content="Dedicated instance" Tag="dedicated" />
+                                            <ComboBoxItem Content="Shared instance" Tag="shared" />
+                                        </ComboBox>
+
+                                        <TextBlock Text="Window behavior" Style="{StaticResource MutedText}" Margin="0,8,0,0" />
+                                        <ComboBox x:Name="AppWindowHandlingCombo" SelectedValuePath="Tag" Margin="0,3,0,0"
+                                                  AutomationProperties.Name="Application window behavior">
+                                            <ComboBoxItem Content="Restore window position" Tag="single" />
+                                            <ComboBoxItem Content="Application-managed external session" Tag="externalSession" />
+                                        </ComboBox>
+                                        <TextBlock Text="Application-managed requires shared instance mode. Shared apps with the same id must keep matching launch/match/behavior definitions."
+                                                   Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,3,0,0" />
+                                    </StackPanel>
+                                </Expander>
+                            </StackPanel>
+
                             <Expander x:Name="ReviewExpander" Margin="0,14,0,0" IsExpanded="False">
                                 <Expander.Header>
                                     <StackPanel>

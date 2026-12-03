@@ -826,6 +826,72 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         }
     }
 
+    public async Task<ItemAdminResult?> SaveAppSettingsAsync(
+        string setId,
+        string itemId,
+        string launchKind,
+        string launchValue,
+        IReadOnlyList<string> launchArgs,
+        string matchKind,
+        string matchValue,
+        string instanceMode,
+        string windowHandling)
+    {
+        if (!CanManageWorkspace || _draft is null)
+        {
+            SetEditError("Save or discard the current draft before changing application settings.");
+            return null;
+        }
+
+        ItemAdminResult? result = null;
+        SetBusy(true);
+        ClearError();
+
+        try
+        {
+            result = await _session.SaveAppSettingsAsync(
+                setId,
+                itemId,
+                launchKind,
+                launchValue,
+                launchArgs,
+                matchKind,
+                matchValue,
+                instanceMode,
+                windowHandling,
+                _draft.BaseSha256,
+                _lifetime.Token);
+            _statusMessage = result.Message;
+            OnPropertyChanged(nameof(StatusMessage));
+        }
+        catch (Exception ex)
+        {
+            SetError(ex);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+
+        if (result is not null)
+        {
+            await LoadAsync(setId);
+
+            var item = Items.FirstOrDefault(candidate =>
+                string.Equals(candidate.Item.ItemId, itemId, StringComparison.OrdinalIgnoreCase));
+
+            if (item is not null)
+            {
+                SelectItem(item);
+            }
+
+            _statusMessage = result.Message;
+            OnPropertyChanged(nameof(StatusMessage));
+        }
+
+        return result;
+    }
+
     public async Task<ItemAdminResult?> ManageItemAsync(
         string action,
         string setId,

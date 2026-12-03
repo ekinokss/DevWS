@@ -14,7 +14,7 @@ $script:MaxRequestBytes = 4194304
 $script:MaxResponseBytes = 16777216
 $script:MaxJsonDepth = 32
 $script:MaxConfigBytes = 4194304
-$script:SupportedOps = @('hello', 'inspect', 'read-config', 'project', 'validate', 'preview', 'convert', 'save', 'set-admin', 'item-admin', 'shortcuts', 'shutdown')
+$script:SupportedOps = @('hello', 'inspect', 'read-config', 'project', 'validate', 'preview', 'convert', 'save', 'set-admin', 'item-admin', 'app-settings', 'shortcuts', 'shutdown')
 $script:UnsupportedOps = @()
 
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false, $true)
@@ -404,6 +404,25 @@ function Test-EditorParams {
             return New-EditorError -Code 'request-invalid' -Message "convert 'topologyFingerprint' must be 64 hexadecimal characters."
         }
 
+        return $null
+    }
+
+    if ($Op -eq 'app-settings') {
+        $unknown = @($names | Where-Object { $_ -notin @('setId', 'itemId', 'launchKind', 'launchValue', 'launchArgs', 'matchKind', 'matchValue', 'instanceMode', 'windowHandling', 'expectedSha256') })
+        if ($unknown.Count -gt 0) {
+            return New-EditorError -Code 'request-invalid' -Message "Unknown app-settings parameter(s): $($unknown -join ', ')."
+        }
+        foreach ($required in @('setId', 'itemId', 'launchKind', 'launchValue', 'matchKind', 'matchValue', 'instanceMode', 'windowHandling')) {
+            if ($names -notcontains $required -or $Params.$required -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.$required)) {
+                return New-EditorError -Code 'request-invalid' -Message "app-settings requires a non-empty '$required' string."
+            }
+        }
+        if ($names -notcontains 'launchArgs' -or $null -eq $Params.launchArgs -or $Params.launchArgs -isnot [System.Array]) {
+            return New-EditorError -Code 'request-invalid' -Message "app-settings requires a 'launchArgs' array."
+        }
+        if ($names -notcontains 'expectedSha256' -or $Params.expectedSha256 -isnot [string] -or $Params.expectedSha256 -notmatch '^[0-9a-f]{64}$') {
+            return New-EditorError -Code 'request-invalid' -Message "app-settings 'expectedSha256' must be 64 lowercase hexadecimal characters."
+        }
         return $null
     }
 
@@ -1205,6 +1224,111 @@ function Invoke-EditorOperation {
                 Ok          = $true
                 Result      = $confirmation.Result
                 Warnings    = @($preview.Warnings)
+                ErrorObject = $null
+            }
+        }
+
+        'app-settings' {
+            $snapshot = Read-EditorConfigSnapshot -StartPath $editorRoot -MaxBytes $script:MaxConfigBytes
+
+            if (-not $snapshot.Ok) {
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code $snapshot.Code -Message $snapshot.Message }
+            }
+
+            if (-not $snapshot.Valid) {
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code 'config-invalid' -Message $snapshot.ValidationError }
+            }
+
+            if (-not [bool]$snapshot.Location.IsWritable) {
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code 'config-not-writable' -Message "The effective configuration '$($snapshot.Location.Path)' is not writable." }
+            }
+
+            if ([string]$Params.expectedSha256 -cne [string]$snapshot.Sha256) {
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code 'external-change' -Message 'The canonical configuration changed before the application settings could be applied.' -Details ([ordered]@{ expectedSha256 = [string]$Params.expectedSha256; actualSha256 = [string]$snapshot.Sha256 }) }
+            }
+
+            try {
+                $target = Resolve-DevWSTargetSet -Config $snapshot.Config -Set ([string]$Params.setId)
+                $app = Resolve-DevWSAppById -Config $snapshot.Config -Reference ([string]$Params.itemId) -CommandName "editor app settings" -Set $target
+
+                $launchKind = [string]$Params.launchKind
+                $launchValue = [string]$Params.launchValue
+                $args = @($Params.launchArgs | ForEach-Object {
+                    if ($_ -is [string]) { [string]$_ }
+                    elseif (Test-DevWSInteger $_) { [string]$_ }
+                    else { throw "Application startup arguments must be strings or numbers." }
+                })
+
+                if ((Resolve-DevWSAppLaunchKind -Kind $launchKind) -eq "appId" -and $args.Count -gt 0) {
+                    throw "Application ID launches do not support startup arguments."
+                }
+
+                if ((Resolve-DevWSAppLaunchKind -Kind $launchKind) -eq "appId") {
+                    [void](Set-DevWSAppArguments -Config $snapshot.Config -App $app -Arguments @())
+                }
+
+                [void](Set-DevWSAppLaunch -Config $snapshot.Config -App $app -Kind $launchKind -Value $launchValue)
+                [void](Set-DevWSAppMatch -Config $snapshot.Config -App $app -Kind ([string]$Params.matchKind) -Value ([string]$Params.matchValue))
+                [void](Set-DevWSAppArguments -Config $snapshot.Config -App $app -Arguments $args)
+
+                $canonicalMode = Resolve-DevWSInstanceModeValue -Mode ([string]$Params.instanceMode)
+                $appId = [string]$app.id
+
+                foreach ($set in @(Get-DevWSSets -Config $snapshot.Config)) {
+                    if ($null -eq $set) { continue }
+
+                    foreach ($candidate in @($set.windows)) {
+                        if ($null -eq $candidate -or [string]$candidate.type -ne "app" -or ([string]$candidate.id) -ine $appId) {
+                            continue
+                        }
+
+                        $candidate | Add-Member -NotePropertyName "instanceMode" -NotePropertyValue $canonicalMode -Force
+                    }
+                }
+
+                $handling = [string]$Params.windowHandling
+                if ($handling -eq "externalSession") {
+                    if ($canonicalMode -ne "shared") {
+                        throw "Application-managed external sessions require shared instance mode."
+                    }
+
+                    $app | Add-Member -NotePropertyName "windowHandling" -NotePropertyValue "externalSession" -Force
+                }
+                else {
+                    if ($handling -ne "single") {
+                        throw "windowHandling must be 'single' or 'externalSession'."
+                    }
+
+                    if ($null -ne $app.PSObject.Properties['windowHandling']) {
+                        $app.PSObject.Properties.Remove('windowHandling')
+                    }
+                }
+
+                Assert-DevWSConfig -Config $snapshot.Config -Source "application settings"
+                $newSha256 = [string]$snapshot.Sha256
+                Save-DevWSConfig `
+                    -Config $snapshot.Config `
+                    -Location $snapshot.Location `
+                    -ExpectedSha256 ([string]$Params.expectedSha256) `
+                    -WrittenSha256 ([ref]$newSha256)
+            }
+            catch {
+                $code = if ($null -ne $_.Exception.Data -and $_.Exception.Data.Contains('DevWSCode')) { [string]$_.Exception.Data['DevWSCode'] } else { 'app-settings-failed' }
+
+                return [pscustomobject]@{ Ok = $false; Result = $null; Warnings = @(); ErrorObject = New-EditorError -Code $code -Message ([string]$_.Exception.Message) }
+            }
+
+            return [pscustomobject]@{
+                Ok          = $true
+                Result      = [pscustomobject][ordered]@{
+                    saved     = $true
+                    changed   = $true
+                    setId     = [string]$Params.setId
+                    itemId    = [string]$app.id
+                    newSha256 = $newSha256
+                    message   = "Application settings saved for '$($app.id)'."
+                }
+                Warnings    = @()
                 ErrorObject = $null
             }
         }
