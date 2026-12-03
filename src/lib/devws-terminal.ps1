@@ -14,9 +14,10 @@
 # only; every DevWS production creation path supplies the full bundle).
 #
 # Pass 6C: each configured tab receives its EFFECTIVE path (the tab's explicit
-# override when present, otherwise terminal.path) and its canonical managed
-# configured-tab title (<windowId> for tab 0, <windowId>#DevWS:<N> for N>0)
-# plus --suppressApplicationTitle.
+# override when present, otherwise terminal.path). Visible titles follow the
+# per-tab titleMode: automatic tabs use --useApplicationTitle, while fixed
+# modes use --title <visible> --suppressApplicationTitle. Window identity is
+# carried by runtime HWND plus process instance, not by the visible title.
 
 function ConvertTo-DevWSPowerShellSingleQuoted {
     param(

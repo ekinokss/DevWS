@@ -131,10 +131,12 @@ Runtime state is keyed by the scoped identity `<set-id>/<terminal-id>`, so the s
 id in two sets can never share a cached handle. Runtime state is disposable: losing it
 costs a discovery pass, never correctness.
 
-Configured tabs have a canonical managed title family — the window id for tab 0 and a
-suffixed form for later tabs — generated and parsed by exactly one pair of helpers, with a
-configuration-wide collision invariant so that one terminal cannot impersonate another's
-managed titles.
+Configured tabs have a visible-title policy (`auto`, `custom`, `terminal` or `workspace`).
+Runtime state binds each managed window to the exact Windows Terminal process instance
+(process id and start time) as the primary title-independent identity. The historical
+canonical title family (the window id for tab 0 and a suffixed form for later tabs) remains
+a validated compatibility fallback for older state; its single generator/parser pair and
+configuration-wide collision invariant are retained.
 
 ## 5. Application identity and ownership
 
