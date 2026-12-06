@@ -21,6 +21,7 @@ public sealed class TerminalTabValue
 public sealed class CaptureTabDirectory
 {
     public int Index { get; init; }
+    public int? SourceIndex { get; init; }
     public string Path { get; init; } = "";
     public string SavedPath { get; init; } = "";
     public string Status { get; init; } = "";
@@ -32,6 +33,7 @@ public sealed class CaptureTabDirectory
         return new CaptureTabDirectory
         {
             Index = JsonText.Int(element, "index"),
+            SourceIndex = JsonText.NullableInt(element, "sourceIndex"),
             Path = JsonText.String(element, "path"),
             SavedPath = JsonText.String(element, "savedPath"),
             Status = JsonText.String(element, "status"),
@@ -541,7 +543,12 @@ public sealed class TerminalTabsEditor : ObservableObject
         try
         {
             var byIndex = (tabDirectories ?? Array.Empty<CaptureTabDirectory>())
+                .Where(entry => !entry.SourceIndex.HasValue)
                 .GroupBy(entry => entry.Index)
+                .ToDictionary(group => group.Key, group => group.First());
+            var bySourceIndex = (tabDirectories ?? Array.Empty<CaptureTabDirectory>())
+                .Where(entry => entry.SourceIndex.HasValue)
+                .GroupBy(entry => entry.SourceIndex!.Value)
                 .ToDictionary(group => group.Key, group => group.First());
             var liveDefault = string.Equals(defaultStatus, "verified-live", StringComparison.Ordinal) &&
                               !string.IsNullOrWhiteSpace(suggestedPath);
@@ -575,8 +582,18 @@ public sealed class TerminalTabsEditor : ObservableObject
             for (var index = 0; index < Tabs.Count; index++)
             {
                 var tab = Tabs[index];
+                CaptureTabDirectory? entry = null;
 
-                if (byIndex.TryGetValue(index, out var entry))
+                if (tab.SourceIndex.HasValue && bySourceIndex.TryGetValue(tab.SourceIndex.Value, out var sourceEntry))
+                {
+                    entry = sourceEntry;
+                }
+                else if (byIndex.TryGetValue(index, out var indexEntry))
+                {
+                    entry = indexEntry;
+                }
+
+                if (entry is not null)
                 {
                     if (!string.IsNullOrWhiteSpace(entry.SavedPath))
                     {

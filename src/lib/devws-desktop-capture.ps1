@@ -526,18 +526,32 @@ function Set-DevWSDesktopCaptureTerminalSuggestion {
     $Terminal | Add-Member -NotePropertyName "cwdCandidates" -NotePropertyValue @($Suggestion.cwdCandidates) -Force
 
     $tabSuggestionByIndex = @{}
+    $tabSuggestionBySourceIndex = @{}
     foreach ($entry in @(Get-DevWSDesktopCapturePropertyList -Object $Suggestion -Name "tabCwd")) {
         if ($null -eq $entry) { continue }
         $tabSuggestionByIndex[[int]$entry.index] = $entry
+        $entrySourceIndex = Get-DevWSProperty -Object $entry -Name "sourceIndex"
+        if ($null -ne $entrySourceIndex) {
+            $tabSuggestionBySourceIndex[[int]$entrySourceIndex] = $entry
+        }
     }
 
     foreach ($tab in @(Get-DevWSDesktopCapturePropertyList -Object $Terminal -Name "tabs")) {
         if ($null -eq $tab) { continue }
 
-        $tabIndexValue = Get-DevWSProperty -Object $tab -Name "sourceIndex"
+        $tabSourceIndexValue = Get-DevWSProperty -Object $tab -Name "sourceIndex"
+        $tabIndexValue = $tabSourceIndexValue
+        if ($null -eq $tabIndexValue) {
+            $tabIndexValue = Get-DevWSProperty -Object $tab -Name "index"
+        }
         if ($null -eq $tabIndexValue) { continue }
 
-        $entry = $tabSuggestionByIndex[[int]$tabIndexValue]
+        $entry = if ($null -ne $tabSourceIndexValue -and $tabSuggestionBySourceIndex.ContainsKey([int]$tabSourceIndexValue)) {
+            $tabSuggestionBySourceIndex[[int]$tabSourceIndexValue]
+        }
+        else {
+            $tabSuggestionByIndex[[int]$tabIndexValue]
+        }
         if ($null -eq $entry) { continue }
 
         $entrySavedPath = [string](Get-DevWSProperty -Object $entry -Name "savedPath")
@@ -1682,7 +1696,10 @@ function Get-DevWSDesktopCaptureTabDirectories {
         }
 
         $results.Add([pscustomobject][ordered]@{
-            index     = $index
+            index       = $index
+            sourceIndex = $(if ($null -ne (Get-DevWSProperty -Object $tab -Name "sourceIndex")) {
+                [int](Get-DevWSProperty -Object $tab -Name "sourceIndex")
+            } else { $null })
             path      = $path
             savedPath = $savedPath
             status    = $status
@@ -1887,7 +1904,10 @@ function Get-DevWSDesktopCaptureDirectorySuggestions {
             }
 
             $tabModels += [pscustomobject][ordered]@{
-                index     = $tabIndex
+                index       = $tabIndex
+                sourceIndex = $(if ($null -ne (Get-DevWSProperty -Object $tab -Name "sourceIndex")) {
+                    [int](Get-DevWSProperty -Object $tab -Name "sourceIndex")
+                } else { $null })
                 command   = [string](Get-DevWSProperty -Object $tab -Name "command")
                 savedPath = $savedPath
             }

@@ -73,6 +73,7 @@ public sealed class CaptureRunner
             ["tabs"] = terminal.TabsEditor.Tabs.Select((tab, index) => new Dictionary<string, object?>
             {
                 ["index"] = index,
+                ["sourceIndex"] = tab.SourceIndex,
                 ["command"] = tab.Command,
                 ["savedPath"] = tab.SavedPath
             }).ToArray()
