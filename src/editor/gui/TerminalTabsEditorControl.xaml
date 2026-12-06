@@ -21,6 +21,24 @@
         <TextBlock Text="{Binding DetectionText}" Style="{StaticResource MutedText}"
                    TextWrapping="Wrap" Margin="0,5,0,0" />
 
+        <TextBlock Text="{Binding WorkingDirectoryStatusText}" FontSize="10" Margin="0,3,0,0"
+                   TextWrapping="Wrap"
+                   Visibility="{Binding HasWorkingDirectoryStatus, Converter={StaticResource BoolToVisibility}}">
+            <TextBlock.Style>
+                <Style TargetType="TextBlock">
+                    <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}" />
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsWorkingDirectoryVerifiedLive}" Value="True">
+                            <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding IsWorkingDirectoryLiveDifferent}" Value="True">
+                            <Setter Property="Foreground" Value="{StaticResource WarningBrush}" />
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </TextBlock.Style>
+        </TextBlock>
+
         <StackPanel Visibility="{Binding HasSuggestions, Converter={StaticResource BoolToVisibility}}"
                     Margin="0,6,0,0">
             <TextBlock Text="Detected folders" Style="{StaticResource MutedText}" />
@@ -119,6 +137,26 @@
                                         <Button Grid.Column="1" Content="Browse" Margin="7,0,0,0"
                                                 Click="BrowseTabPath_Click" />
                                     </Grid>
+                                    <TextBlock Text="{Binding PathStatusText}" FontSize="10" Margin="0,3,0,0"
+                                               TextWrapping="Wrap"
+                                               Visibility="{Binding HasPathStatus, Converter={StaticResource BoolToVisibility}}">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding LiveStatus}" Value="verified-live">
+                                                        <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding IsLiveDifferent}" Value="True">
+                                                        <Setter Property="Foreground" Value="{StaticResource WarningBrush}" />
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding LiveStatus}" Value="multiple">
+                                                        <Setter Property="Foreground" Value="{StaticResource WarningBrush}" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
                                 </StackPanel>
                             </Expander>
                         </StackPanel>

@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Text.Json;
 
 namespace DevWS.Editor;
 
@@ -9,8 +10,35 @@ public sealed class TerminalTabValue
     public string Command { get; init; } = "";
     public IReadOnlyList<string> Args { get; init; } = Array.Empty<string>();
     public string PathOverride { get; init; } = "";
+    public string SavedPath { get; init; } = "";
+    public string LivePath { get; init; } = "";
+    public string LiveStatus { get; init; } = "";
+    public string LiveSource { get; init; } = "";
     public string TitleMode { get; init; } = "auto";
     public string CustomTitle { get; init; } = "";
+}
+
+public sealed class CaptureTabDirectory
+{
+    public int Index { get; init; }
+    public string Path { get; init; } = "";
+    public string SavedPath { get; init; } = "";
+    public string Status { get; init; } = "";
+    public string Reason { get; init; } = "";
+    public string Source { get; init; } = "";
+
+    public static CaptureTabDirectory Parse(JsonElement element)
+    {
+        return new CaptureTabDirectory
+        {
+            Index = JsonText.Int(element, "index"),
+            Path = JsonText.String(element, "path"),
+            SavedPath = JsonText.String(element, "savedPath"),
+            Status = JsonText.String(element, "status"),
+            Reason = JsonText.String(element, "reason"),
+            Source = JsonText.String(element, "source")
+        };
+    }
 }
 
 public sealed class TerminalTabsState
@@ -33,6 +61,11 @@ public sealed class TerminalTabEdit : ObservableObject
     private string _command = "";
     private string _argsText = "";
     private string _pathOverride = "";
+    private string _savedPath = "";
+    private string _livePath = "";
+    private string _liveStatus = "";
+    private string _liveSource = "";
+    private bool _pathManuallyEdited;
     private int _number;
     private bool _isActive;
 
@@ -86,6 +119,107 @@ public sealed class TerminalTabEdit : ObservableObject
         set => Set(ref _pathOverride, value);
     }
 
+    public string SavedPath
+    {
+        get => _savedPath;
+        internal set
+        {
+            if (Set(ref _savedPath, value))
+            {
+                OnPropertyChanged(nameof(PathStatusText));
+                OnPropertyChanged(nameof(IsLiveDifferent));
+                OnPropertyChanged(nameof(HasPathStatus));
+            }
+        }
+    }
+
+    public string LivePath
+    {
+        get => _livePath;
+        internal set
+        {
+            if (Set(ref _livePath, value))
+            {
+                OnPropertyChanged(nameof(PathStatusText));
+                OnPropertyChanged(nameof(IsLiveDifferent));
+            }
+        }
+    }
+
+    public string LiveStatus
+    {
+        get => _liveStatus;
+        internal set
+        {
+            if (Set(ref _liveStatus, value))
+            {
+                OnPropertyChanged(nameof(PathStatusText));
+                OnPropertyChanged(nameof(IsLiveDifferent));
+                OnPropertyChanged(nameof(IsVerifiedLive));
+                OnPropertyChanged(nameof(HasPathStatus));
+            }
+        }
+    }
+
+    public string LiveSource
+    {
+        get => _liveSource;
+        internal set => Set(ref _liveSource, value);
+    }
+
+    public bool PathManuallyEdited
+    {
+        get => _pathManuallyEdited;
+        internal set
+        {
+            if (Set(ref _pathManuallyEdited, value))
+            {
+                OnPropertyChanged(nameof(PathStatusText));
+                OnPropertyChanged(nameof(HasPathStatus));
+            }
+        }
+    }
+
+    public bool HasPathStatus =>
+        PathManuallyEdited ||
+        !string.IsNullOrWhiteSpace(LiveStatus) ||
+        !string.IsNullOrWhiteSpace(SavedPath);
+
+    public bool IsVerifiedLive =>
+        string.Equals(LiveStatus, "verified-live", StringComparison.Ordinal) &&
+        !string.IsNullOrWhiteSpace(LivePath);
+
+    public bool IsLiveDifferent =>
+        IsVerifiedLive &&
+        !string.IsNullOrWhiteSpace(SavedPath) &&
+        !string.Equals(LivePath.TrimEnd('\\'), SavedPath.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+
+    public string PathStatusText
+    {
+        get
+        {
+            if (PathManuallyEdited)
+            {
+                return "Edited manually";
+            }
+
+            return LiveStatus switch
+            {
+                "verified-live" when string.IsNullOrWhiteSpace(LivePath) =>
+                    string.IsNullOrWhiteSpace(SavedPath) ? "" : "Saved fallback · live directory unavailable",
+                "verified-live" when IsLiveDifferent => "Verified live · differs from saved",
+                "verified-live" => "Verified live",
+                "saved-fallback" => "Saved fallback · live directory unavailable",
+                "multiple" => "Multiple live directories · choose one",
+                "suggested" => "Suggested · verify before saving",
+                "detected" => "Detected from the running process",
+                "pending" => "Finding live directory...",
+                _ when string.IsNullOrWhiteSpace(PathOverride) && string.IsNullOrWhiteSpace(SavedPath) => "",
+                _ => "Saved fallback · live directory unavailable"
+            };
+        }
+    }
+
     private string _titleMode = "auto";
     private string _customTitle = "";
 
@@ -128,10 +262,15 @@ public sealed class TerminalTabsEditor : ObservableObject
 {
     private readonly List<TerminalDirectorySuggestion> _suggestedDirectories;
     private string _workingDirectory = "";
+    private string _savedWorkingDirectory = "";
+    private string _workingDirectoryStatus = "";
+    private string _workingDirectoryReason = "";
+    private bool _workingDirectoryManuallyEdited;
     private string _detectionText;
     private TerminalTabEdit? _activeTab;
     private TerminalDirectorySuggestion? _selectedSuggestion;
     private bool _loading;
+    private bool _applyingDirectoryInfo;
 
     public TerminalTabsEditor(
         bool isManaged,
@@ -172,15 +311,77 @@ public sealed class TerminalTabsEditor : ObservableObject
         get => _workingDirectory;
         set
         {
-            if (Set(ref _workingDirectory, value) && !_loading)
+            if (Set(ref _workingDirectory, value))
             {
                 OnPropertyChanged(nameof(HasWorkingDirectory));
+                OnPropertyChanged(nameof(IsWorkingDirectoryLiveDifferent));
+
+                if (!_loading && !_applyingDirectoryInfo)
+                {
+                    _workingDirectoryManuallyEdited = true;
+                    WorkingDirectoryStatus = "manual";
+                    WorkingDirectoryReason = "manual";
+                }
+
                 RaiseChanged();
             }
         }
     }
 
     public bool HasWorkingDirectory => !string.IsNullOrWhiteSpace(WorkingDirectory);
+
+    public string WorkingDirectoryStatus
+    {
+        get => _workingDirectoryStatus;
+        private set
+        {
+            if (Set(ref _workingDirectoryStatus, value))
+            {
+                OnPropertyChanged(nameof(WorkingDirectoryStatusText));
+                OnPropertyChanged(nameof(IsWorkingDirectoryVerifiedLive));
+                OnPropertyChanged(nameof(IsWorkingDirectoryLiveDifferent));
+            }
+        }
+    }
+
+    public string WorkingDirectoryReason
+    {
+        get => _workingDirectoryReason;
+        private set => Set(ref _workingDirectoryReason, value);
+    }
+
+    public bool IsWorkingDirectoryVerifiedLive =>
+        string.Equals(WorkingDirectoryStatus, "verified-live", StringComparison.Ordinal) &&
+        !string.IsNullOrWhiteSpace(WorkingDirectory);
+
+    public bool IsWorkingDirectoryLiveDifferent =>
+        IsWorkingDirectoryVerifiedLive &&
+        !string.IsNullOrWhiteSpace(_savedWorkingDirectory) &&
+        !string.Equals(WorkingDirectory.TrimEnd('\\'), _savedWorkingDirectory.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+
+    public string WorkingDirectoryStatusText
+    {
+        get
+        {
+            if (_workingDirectoryManuallyEdited)
+            {
+                return "Edited manually";
+            }
+
+            return WorkingDirectoryStatus switch
+            {
+                "verified-live" => "Verified live directory",
+                "saved-fallback" => "Saved fallback · live directory unavailable",
+                "multiple" => "Multiple live directories · choose one",
+                "suggested" => "Suggested directory · verify before saving",
+                "detected" => "Detected from the running process",
+                "pending" => "Finding live directory...",
+                _ => HasWorkingDirectory ? "" : "Live directory unavailable"
+            };
+        }
+    }
+
+    public bool HasWorkingDirectoryStatus => !string.IsNullOrWhiteSpace(WorkingDirectoryStatusText);
 
     public TerminalDirectorySuggestion? SelectedSuggestion
     {
@@ -233,10 +434,14 @@ public sealed class TerminalTabsEditor : ObservableObject
 
     public void Load(
         IEnumerable<TerminalTabValue> values,
-        string workingDirectory,
-        int activeTabIndex)
+        string savedWorkingDirectory,
+        int activeTabIndex,
+        string? liveWorkingDirectory = null,
+        string? liveWorkingDirectoryStatus = null,
+        string? liveWorkingDirectoryReason = null)
     {
         _loading = true;
+        _applyingDirectoryInfo = true;
 
         try
         {
@@ -247,16 +452,37 @@ public sealed class TerminalTabsEditor : ObservableObject
 
             Tabs.Clear();
             _activeTab = null;
+            _workingDirectoryManuallyEdited = false;
+            _savedWorkingDirectory = savedWorkingDirectory;
+
+            var commonPath = string.Equals(liveWorkingDirectoryStatus, "verified-live", StringComparison.Ordinal) &&
+                             !string.IsNullOrWhiteSpace(liveWorkingDirectory)
+                ? liveWorkingDirectory
+                : savedWorkingDirectory;
 
             foreach (var value in values)
             {
+                var savedPath = !string.IsNullOrWhiteSpace(value.SavedPath)
+                    ? value.SavedPath
+                    : (!string.IsNullOrWhiteSpace(value.PathOverride) ? value.PathOverride : savedWorkingDirectory);
+                var livePath = string.Equals(value.LiveStatus, "verified-live", StringComparison.Ordinal)
+                    ? value.LivePath
+                    : "";
+                var desiredPath = !string.IsNullOrWhiteSpace(livePath) ? livePath : savedPath;
+
                 var tab = new TerminalTabEdit
                 {
                     SourceIndex = value.SourceIndex,
                     Number = Tabs.Count + 1,
                     Command = value.Command,
                     ArgsText = JoinArguments(value.Args),
-                    PathOverride = value.PathOverride,
+                    PathOverride = PathForCommon(desiredPath, commonPath, value.PathOverride),
+                    SavedPath = savedPath,
+                    LivePath = livePath,
+                    LiveStatus = string.IsNullOrWhiteSpace(value.LiveStatus)
+                        ? (string.IsNullOrWhiteSpace(savedPath) ? "unavailable" : "saved-fallback")
+                        : value.LiveStatus,
+                    LiveSource = value.LiveSource,
                     TitleMode = string.IsNullOrWhiteSpace(value.TitleMode) ? "auto" : value.TitleMode,
                     CustomTitle = value.CustomTitle
                 };
@@ -269,15 +495,29 @@ public sealed class TerminalTabsEditor : ObservableObject
                 AddTabCore("", "", "", null);
             }
 
-            _workingDirectory = workingDirectory;
+            _workingDirectory = commonPath;
+            _workingDirectoryStatus = string.IsNullOrWhiteSpace(liveWorkingDirectoryStatus)
+                ? (string.IsNullOrWhiteSpace(commonPath) ? "unavailable" : "saved-fallback")
+                : liveWorkingDirectoryStatus;
+            _workingDirectoryReason = string.IsNullOrWhiteSpace(liveWorkingDirectoryReason)
+                ? _workingDirectoryStatus
+                : liveWorkingDirectoryReason;
+
             OnPropertyChanged(nameof(WorkingDirectory));
+            OnPropertyChanged(nameof(WorkingDirectoryStatus));
+            OnPropertyChanged(nameof(WorkingDirectoryStatusText));
+            OnPropertyChanged(nameof(WorkingDirectoryReason));
             OnPropertyChanged(nameof(HasWorkingDirectory));
+            OnPropertyChanged(nameof(IsWorkingDirectoryVerifiedLive));
+            OnPropertyChanged(nameof(IsWorkingDirectoryLiveDifferent));
+            OnPropertyChanged(nameof(HasWorkingDirectoryStatus));
             ActiveTab = Tabs[Math.Clamp(activeTabIndex, 0, Tabs.Count - 1)];
             OnPropertyChanged(nameof(HasAtLeastOneTab));
             OnPropertyChanged(nameof(TabCountText));
         }
         finally
         {
+            _applyingDirectoryInfo = false;
             _loading = false;
         }
     }
@@ -285,7 +525,10 @@ public sealed class TerminalTabsEditor : ObservableObject
     public void ApplyDirectoryInfo(
         string detectionText,
         string suggestedPath,
-        IEnumerable<TerminalDirectorySuggestion> suggestions)
+        IEnumerable<TerminalDirectorySuggestion> suggestions,
+        string? defaultStatus = null,
+        string? defaultReason = null,
+        IEnumerable<CaptureTabDirectory>? tabDirectories = null)
     {
         _suggestedDirectories.Clear();
         _suggestedDirectories.AddRange(suggestions);
@@ -293,18 +536,146 @@ public sealed class TerminalTabsEditor : ObservableObject
         OnPropertyChanged(nameof(SuggestedDirectories));
         OnPropertyChanged(nameof(HasSuggestions));
 
-        if (!string.IsNullOrWhiteSpace(WorkingDirectory) || string.IsNullOrWhiteSpace(suggestedPath))
+        _applyingDirectoryInfo = true;
+
+        try
         {
-            return;
+            var byIndex = (tabDirectories ?? Array.Empty<CaptureTabDirectory>())
+                .GroupBy(entry => entry.Index)
+                .ToDictionary(group => group.Key, group => group.First());
+            var liveDefault = string.Equals(defaultStatus, "verified-live", StringComparison.Ordinal) &&
+                              !string.IsNullOrWhiteSpace(suggestedPath);
+
+            if (liveDefault && !_workingDirectoryManuallyEdited)
+            {
+                _workingDirectory = suggestedPath;
+                _workingDirectoryStatus = "verified-live";
+                _workingDirectoryReason = string.IsNullOrWhiteSpace(defaultReason) ? "live" : defaultReason;
+                OnPropertyChanged(nameof(WorkingDirectory));
+                OnPropertyChanged(nameof(WorkingDirectoryStatus));
+                OnPropertyChanged(nameof(WorkingDirectoryStatusText));
+                OnPropertyChanged(nameof(WorkingDirectoryReason));
+                OnPropertyChanged(nameof(HasWorkingDirectory));
+                OnPropertyChanged(nameof(IsWorkingDirectoryVerifiedLive));
+                OnPropertyChanged(nameof(IsWorkingDirectoryLiveDifferent));
+                OnPropertyChanged(nameof(HasWorkingDirectoryStatus));
+            }
+            else if (!_workingDirectoryManuallyEdited && !string.IsNullOrWhiteSpace(defaultStatus))
+            {
+                _workingDirectoryStatus = defaultStatus;
+                _workingDirectoryReason = string.IsNullOrWhiteSpace(defaultReason) ? defaultStatus : defaultReason;
+                OnPropertyChanged(nameof(WorkingDirectoryStatus));
+                OnPropertyChanged(nameof(WorkingDirectoryStatusText));
+                OnPropertyChanged(nameof(WorkingDirectoryReason));
+                OnPropertyChanged(nameof(IsWorkingDirectoryVerifiedLive));
+                OnPropertyChanged(nameof(IsWorkingDirectoryLiveDifferent));
+                OnPropertyChanged(nameof(HasWorkingDirectoryStatus));
+            }
+
+            for (var index = 0; index < Tabs.Count; index++)
+            {
+                var tab = Tabs[index];
+
+                if (byIndex.TryGetValue(index, out var entry))
+                {
+                    if (!string.IsNullOrWhiteSpace(entry.SavedPath))
+                    {
+                        tab.SavedPath = entry.SavedPath;
+                    }
+
+                    if (string.Equals(entry.Status, "verified-live", StringComparison.Ordinal) &&
+                        !string.IsNullOrWhiteSpace(entry.Path))
+                    {
+                        tab.LivePath = entry.Path;
+                        tab.LiveStatus = "verified-live";
+                        tab.LiveSource = entry.Source;
+                    }
+                    else if (!tab.IsVerifiedLive)
+                    {
+                        tab.LiveStatus = string.Equals(entry.Status, "multiple", StringComparison.Ordinal)
+                            ? "multiple"
+                            : (string.IsNullOrWhiteSpace(tab.SavedPath) ? "unavailable" : "saved-fallback");
+                        tab.LivePath = "";
+                        tab.LiveSource = "";
+                    }
+                }
+                else if (!tab.IsVerifiedLive && !string.IsNullOrWhiteSpace(defaultStatus))
+                {
+                    tab.LiveStatus = string.Equals(defaultStatus, "verified-live", StringComparison.Ordinal)
+                        ? (string.IsNullOrWhiteSpace(tab.SavedPath) ? "unavailable" : "saved-fallback")
+                        : defaultStatus;
+                }
+
+                if (!tab.PathManuallyEdited)
+                {
+                    var desired = tab.IsVerifiedLive
+                        ? tab.LivePath
+                        : (!string.IsNullOrWhiteSpace(tab.SavedPath) ? tab.SavedPath : tab.PathOverride);
+                    tab.PathOverride = PathForCommon(desired, _workingDirectory, tab.PathOverride);
+                }
+            }
+
+            if (!IsManaged)
+            {
+                var hasMappedLiveTab = Tabs.Any(tab => tab.IsVerifiedLive);
+                var canPopulate = liveDefault || hasMappedLiveTab;
+
+                if (canPopulate && !_workingDirectoryManuallyEdited && string.IsNullOrWhiteSpace(_workingDirectory))
+                {
+                    var preferredPath = liveDefault
+                        ? suggestedPath
+                        : Tabs.First(tab => tab.IsVerifiedLive).LivePath;
+                    WorkingDirectory = preferredPath;
+                    WorkingDirectoryStatus = "verified-live";
+
+                    foreach (var tab in Tabs)
+                    {
+                        if (!tab.IsVerifiedLive || tab.PathManuallyEdited)
+                        {
+                            continue;
+                        }
+
+                        tab.PathOverride = PathForCommon(tab.LivePath, preferredPath, tab.PathOverride);
+                    }
+
+                    NotifyWorkingDirectoryPathState();
+                }
+            }
+        }
+        finally
+        {
+            _applyingDirectoryInfo = false;
         }
 
-        WorkingDirectory = suggestedPath;
-        SelectedSuggestion = _suggestedDirectories.FirstOrDefault(candidate =>
-            string.Equals(candidate.Path, suggestedPath, StringComparison.OrdinalIgnoreCase));
+        RaiseChanged();
     }
 
-    public TerminalTabEdit AddTab(string command = "", string argsText = "", string pathOverride = "")
+    public void SetInitialDirectory(string path, string status, TerminalDirectorySuggestion? suggestion)
     {
+        _applyingDirectoryInfo = true;
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                WorkingDirectory = path;
+                WorkingDirectoryStatus = string.IsNullOrWhiteSpace(status) ? "saved-fallback" : status;
+                WorkingDirectoryReason = WorkingDirectoryStatus;
+            }
+
+            if (suggestion is not null)
+            {
+                _selectedSuggestion = suggestion;
+                OnPropertyChanged(nameof(SelectedSuggestion));
+            }
+        }
+        finally
+        {
+            _applyingDirectoryInfo = false;
+        }
+    }
+
+    public TerminalTabEdit AddTab(string command = "", string argsText = "", string pathOverride = "")    {
         var tab = AddTabCore(command, argsText, pathOverride, null);
 
         if (_activeTab is null)
@@ -403,8 +774,14 @@ public sealed class TerminalTabsEditor : ObservableObject
 
     private void Tab_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (!_loading)
+        if (!_loading && !_applyingDirectoryInfo)
         {
+            if (e.PropertyName == nameof(TerminalTabEdit.PathOverride) &&
+                sender is TerminalTabEdit editedTab)
+            {
+                editedTab.PathManuallyEdited = true;
+            }
+
             RaiseChanged();
         }
     }
@@ -424,6 +801,30 @@ public sealed class TerminalTabsEditor : ObservableObject
     private static string JoinArguments(IReadOnlyList<string> arguments)
     {
         return string.Join(" ", arguments.Select(CapturePreviewData.QuoteArgument));
+    }
+
+    private static string PathForCommon(string? desiredPath, string commonPath, string savedOverride)
+    {
+        if (string.IsNullOrWhiteSpace(desiredPath))
+        {
+            return savedOverride;
+        }
+
+        return string.Equals(desiredPath.TrimEnd('\\'), commonPath.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
+            ? ""
+            : desiredPath;
+    }
+
+    private void NotifyWorkingDirectoryPathState()
+    {
+        OnPropertyChanged(nameof(WorkingDirectory));
+        OnPropertyChanged(nameof(WorkingDirectoryStatus));
+        OnPropertyChanged(nameof(WorkingDirectoryStatusText));
+        OnPropertyChanged(nameof(WorkingDirectoryReason));
+        OnPropertyChanged(nameof(HasWorkingDirectory));
+        OnPropertyChanged(nameof(IsWorkingDirectoryVerifiedLive));
+        OnPropertyChanged(nameof(IsWorkingDirectoryLiveDifferent));
+        OnPropertyChanged(nameof(HasWorkingDirectoryStatus));
     }
 }
 

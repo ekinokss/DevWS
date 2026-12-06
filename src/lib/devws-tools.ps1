@@ -254,6 +254,312 @@ function Invoke-DevWSEditSession {
     }
 }
 
+# --- graphical workspace editor launch ---
+
+function Get-DevWSEditorAppPath {
+    # Resolve the installed graphical editor from the installation location.
+    # Repository runs use the same installed payload; the editor is never
+    # launched from a checkout, so no PATH or working-directory lookup can
+    # select a different executable.
+    param(
+        [string]$InstallRoot = (Get-DevWSInstallRoot)
+    )
+
+    if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
+        throw "The DevWS installation root could not be resolved."
+    }
+
+    return (Join-Path $InstallRoot 'app\editor\DevWS.Editor.exe')
+}
+
+function Get-DevWSEditorAppProcesses {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ExecutablePath
+    )
+
+    $fullPath = [System.IO.Path]::GetFullPath($ExecutablePath)
+    $matches = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($process in @(Get-Process -Name 'DevWS.Editor' -ErrorAction SilentlyContinue)) {
+        try {
+            $processPath = [System.IO.Path]::GetFullPath([string]$process.Path)
+
+            if ([string]::Equals($processPath, $fullPath, [StringComparison]::OrdinalIgnoreCase)) {
+                $matches.Add($process) | Out-Null
+            }
+        }
+        catch {
+            # A process whose path cannot be read is not assumed to be the
+            # installed editor.
+        }
+    }
+
+    return @($matches.ToArray() | Sort-Object -Property StartTime -Descending)
+}
+
+function Get-DevWSEditorAppProcessIntegrity {
+    param(
+        [Parameter(Mandatory)]
+        [System.Diagnostics.Process]$Process
+    )
+
+    try {
+        $Process.Refresh()
+
+        if ($Process.HasExited -or $Process.Handle -eq [IntPtr]::Zero) {
+            return $null
+        }
+
+        return (Get-DevWSProcessIntegrityLevel -ProcessHandle $Process.Handle)
+    }
+    catch {
+        return $null
+    }
+}
+
+function Wait-DevWSEditorAppProcess {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ExecutablePath,
+        [AllowEmptyCollection()]
+        [int[]]$ExcludedProcessIds = @(),
+        [int]$TimeoutSeconds = 15
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+
+    do {
+        foreach ($process in @(Get-DevWSEditorAppProcesses -ExecutablePath $ExecutablePath)) {
+            if ($ExcludedProcessIds -notcontains [int]$process.Id) {
+                return $process
+            }
+        }
+
+        Start-Sleep -Milliseconds 200
+    } while ((Get-Date) -lt $deadline)
+
+    return $null
+}
+
+function Wait-DevWSEditorAppWindow {
+    param(
+        [Parameter(Mandatory)]
+        [System.Diagnostics.Process]$Process,
+        [int]$TimeoutSeconds = 15
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+
+    do {
+        try {
+            $Process.Refresh()
+
+            if ($Process.HasExited) {
+                return $false
+            }
+
+            if ($Process.MainWindowHandle -ne [IntPtr]::Zero) {
+                return $true
+            }
+        }
+        catch {
+            return $false
+        }
+
+        Start-Sleep -Milliseconds 200
+    } while ((Get-Date) -lt $deadline)
+
+    return $false
+}
+
+function Assert-DevWSEditorAppMediumIntegrity {
+    param(
+        [Parameter(Mandatory)]
+        [System.Diagnostics.Process]$Process,
+        [switch]$StopOnFailure
+    )
+
+    $integrity = Get-DevWSEditorAppProcessIntegrity -Process $Process
+    $name = if ($null -ne $integrity) { [string]$integrity.Name } else { "Unknown" }
+
+    if ($null -ne $integrity -and [bool]$integrity.IsMedium) {
+        return $integrity
+    }
+
+    if ($StopOnFailure) {
+        try {
+            Stop-Process -Id $Process.Id -Force -ErrorAction Stop
+        }
+        catch {
+            # The failure below remains authoritative; the process may have
+            # exited on its own.
+        }
+    }
+
+    throw "The DevWS Editor is running at $name integrity (PID $($Process.Id)); it must run at normal (Medium) integrity. Close it and run 'ws editor' again."
+}
+
+function Get-DevWSEditorAppDesktopShellPath {
+    # explorer.exe lives directly under the Windows folder, not System32. The
+    # OS-known folder is authoritative; PATH lookup is never used.
+    $windows = [Environment]::GetFolderPath('Windows')
+
+    if ([string]::IsNullOrWhiteSpace($windows)) {
+        throw "The Windows folder could not be resolved; cannot locate the interactive desktop shell."
+    }
+
+    $shell = Join-Path $windows 'explorer.exe'
+
+    if (-not (Test-Path -LiteralPath $shell -PathType Leaf)) {
+        throw "The interactive desktop shell was not found at '$shell'."
+    }
+
+    return $shell
+}
+
+function Start-DevWSEditorAppAtNormalIntegrity {
+    # Launch through the current desktop shell when the caller is elevated.
+    # The interactive Explorer process already owns a Medium token, so the
+    # editor starts at normal integrity without UAC, a helper console or a
+    # manual privilege switch. A non-elevated caller starts it directly.
+    param(
+        [Parameter(Mandatory)]
+        [string]$ExecutablePath
+    )
+
+    $currentIntegrity = Get-DevWSProcessIntegrityLevel
+    $before = @(Get-DevWSEditorAppProcesses -ExecutablePath $ExecutablePath |
+        ForEach-Object { [int]$_.Id })
+    $process = $null
+
+    switch ([string]$currentIntegrity.Name) {
+        "Medium" {
+            $process = Start-Process `
+                -FilePath $ExecutablePath `
+                -WorkingDirectory (Split-Path -Parent $ExecutablePath) `
+                -PassThru
+        }
+
+        "High" {
+            $sessionId = (Get-Process -Id $PID).SessionId
+            $shell = @(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue |
+                Where-Object { $_.SessionId -eq $sessionId } |
+                Select-Object -First 1)
+
+            if ($shell.Count -eq 0) {
+                throw "The DevWS Editor needs the normal-integrity desktop shell, but no Explorer process is running in this session. Sign in to the desktop or run 'ws editor' from a non-elevated terminal."
+            }
+
+            $explorer = Get-DevWSEditorAppDesktopShellPath
+
+            try {
+                Start-Process -FilePath $explorer -ArgumentList ('"{0}"' -f $ExecutablePath) | Out-Null
+            }
+            catch {
+                throw "The DevWS Editor could not be handed to the desktop shell: $($_.Exception.Message)"
+            }
+
+            $process = Wait-DevWSEditorAppProcess `
+                -ExecutablePath $ExecutablePath `
+                -ExcludedProcessIds $before
+        }
+
+        default {
+            throw "ws editor requires a Medium or High terminal; the current process is $($currentIntegrity.Name) integrity."
+        }
+    }
+
+    if ($null -ne $process) {
+        # Verify the launched instance rather than assuming the shell honored
+        # the requested token. An unexpected elevated instance is stopped and
+        # reported, never silently accepted.
+        [void](Assert-DevWSEditorAppMediumIntegrity -Process $process -StopOnFailure)
+
+        if (-not (Wait-DevWSEditorAppWindow -Process $process)) {
+            try {
+                if (-not $process.HasExited) {
+                    Stop-Process -Id $process.Id -Force -ErrorAction Stop
+                }
+            }
+            catch {
+            }
+
+            throw "The DevWS Editor process started but no main window appeared. It may have failed during startup; run it once from a normal terminal to see the error."
+        }
+
+        return $process
+    }
+
+    # The desktop shell returned without a new process. Re-check in case an
+    # existing instance was focused instead of a second one being created.
+    $existing = @(Get-DevWSEditorAppProcesses -ExecutablePath $ExecutablePath)
+
+    if ($existing.Count -gt 0) {
+        $ready = @($existing | Where-Object {
+            $integrity = Get-DevWSEditorAppProcessIntegrity -Process $_
+            $null -ne $integrity -and [bool]$integrity.IsMedium
+        })
+
+        if ($ready.Count -gt 0) {
+            if (-not (Wait-DevWSEditorAppWindow -Process $ready[0])) {
+                throw "The DevWS Editor is running (PID $($ready[0].Id)) but no main window appeared."
+            }
+
+            return $ready[0]
+        }
+
+        [void](Assert-DevWSEditorAppMediumIntegrity -Process $existing[0])
+    }
+
+    throw "The desktop shell did not start the DevWS Editor. Run '$ExecutablePath' once from a normal terminal to see the error."
+}
+
+function Invoke-DevWSEditorApp {
+    param([string]$InstallRoot = (Get-DevWSInstallRoot))
+
+    $editorPath = Get-DevWSEditorAppPath -InstallRoot $InstallRoot
+
+    if (-not (Test-Path -LiteralPath $editorPath -PathType Leaf)) {
+        throw "The graphical workspace editor is not installed at '$editorPath'. Run install.ps1 to install the editor payload."
+    }
+
+    $existing = @(Get-DevWSEditorAppProcesses -ExecutablePath $editorPath)
+    $ready = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($process in $existing) {
+        $integrity = Get-DevWSEditorAppProcessIntegrity -Process $process
+
+        if ($null -ne $integrity -and [bool]$integrity.IsMedium) {
+            $ready.Add($process) | Out-Null
+        }
+    }
+
+    if ($ready.Count -gt 0) {
+        $process = $ready[0]
+
+        if (-not (Wait-DevWSEditorAppWindow -Process $process -TimeoutSeconds 5)) {
+            throw "The DevWS Editor is running (PID $($process.Id)) but no main window is available to focus."
+        }
+
+        Focus-DevWSWindowHwnd -Hwnd ([long]$process.MainWindowHandle) -Context "DevWS Editor (PID $($process.Id))"
+        Write-Host "Focused the running DevWS Editor (PID $($process.Id))." -ForegroundColor Green
+        return
+    }
+
+    if ($existing.Count -gt 0) {
+        # Do not focus an elevated instance: it is outside the supported
+        # normal-integrity mode and must be closed deliberately.
+        [void](Assert-DevWSEditorAppMediumIntegrity -Process $existing[0])
+    }
+
+    $launched = Start-DevWSEditorAppAtNormalIntegrity -ExecutablePath $editorPath
+    Focus-DevWSWindowHwnd -Hwnd ([long]$launched.MainWindowHandle) -Context "DevWS Editor (PID $($launched.Id))"
+
+    Write-Host "Opened the DevWS workspace editor at normal integrity." -ForegroundColor Green
+    Write-Host "  $editorPath" -ForegroundColor DarkGray
+}
+
 # --- doctor orchestration ---
 
 function Invoke-DevWSDoctorCheck {

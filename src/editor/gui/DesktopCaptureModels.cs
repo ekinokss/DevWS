@@ -302,6 +302,10 @@ public sealed class CaptureTerminalRow : ObservableObject
     public string ManagedTerminalId { get; init; } = "";
     public string CwdStatus { get; init; } = "";
     public string CwdReason { get; init; } = "";
+    public string InitialDefaultPath { get; init; } = "";
+    public string SavedDefaultPath { get; init; } = "";
+    public string DefaultPathStatus { get; init; } = "";
+    public string DefaultPathReason { get; init; } = "";
     public ImageSource? Icon { get; init; }
     public bool HasIcon => Icon is not null;
     public IReadOnlyList<TerminalTabValue> ConfiguredTabs { get; init; } = Array.Empty<TerminalTabValue>();
@@ -327,9 +331,9 @@ public sealed class CaptureTerminalRow : ObservableObject
 
     public void InitializeTabs()
     {
-        var detectionText = Managed
-            ? "Loaded from the saved terminal definition."
-            : DirectoryDetectionText(CwdStatus);
+        var detectionText = DirectoryDetectionText(
+            string.IsNullOrWhiteSpace(DefaultPathStatus) ? CwdStatus : DefaultPathStatus,
+            DefaultPathReason);
 
         _tabsEditor = new TerminalTabsEditor(Managed, IsOpenCode, detectionText, SuggestedDirectories);
         _tabsEditor.Changed += (_, _) =>
@@ -346,7 +350,13 @@ public sealed class CaptureTerminalRow : ObservableObject
 
         if (Managed)
         {
-            _tabsEditor.Load(ConfiguredTabs, ConfiguredPath, ActiveTabIndex);
+            _tabsEditor.Load(
+                ConfiguredTabs,
+                string.IsNullOrWhiteSpace(SavedDefaultPath) ? ConfiguredPath : SavedDefaultPath,
+                ActiveTabIndex,
+                InitialDefaultPath,
+                DefaultPathStatus,
+                DefaultPathReason);
             return;
         }
 
@@ -362,30 +372,35 @@ public sealed class CaptureTerminalRow : ObservableObject
 
         if (!string.IsNullOrWhiteSpace(SuggestedPath))
         {
-            _tabsEditor.WorkingDirectory = SuggestedPath;
-            _tabsEditor.SelectedSuggestion = _tabsEditor.SuggestedDirectories.FirstOrDefault(candidate =>
+            var suggestion = _tabsEditor.SuggestedDirectories.FirstOrDefault(candidate =>
                 string.Equals(candidate.Path, SuggestedPath, StringComparison.OrdinalIgnoreCase));
+            _tabsEditor.SetInitialDirectory(
+                SuggestedPath,
+                string.IsNullOrWhiteSpace(DefaultPathStatus) ? CwdStatus : DefaultPathStatus,
+                suggestion);
         }
         else if (_tabsEditor.SuggestedDirectories.Count == 1)
         {
-            _tabsEditor.SelectedSuggestion = _tabsEditor.SuggestedDirectories[0];
+            _tabsEditor.SetInitialDirectory(
+                _tabsEditor.SuggestedDirectories[0].Path,
+                string.IsNullOrWhiteSpace(DefaultPathStatus) ? CwdStatus : DefaultPathStatus,
+                _tabsEditor.SuggestedDirectories[0]);
         }
     }
 
     public void ApplyDirectoryInfo(CaptureDirectorySuggestion suggestion)
     {
-        if (Managed)
-        {
-            return;
-        }
-
         LastCwdStatus = suggestion.CwdStatus;
         LastSuggestedPath = suggestion.SuggestedPath;
         LastDirectoryCandidates = suggestion.Candidates;
+        var status = string.IsNullOrWhiteSpace(suggestion.CwdStatus) ? CwdStatus : suggestion.CwdStatus;
         TabsEditor.ApplyDirectoryInfo(
-            DirectoryDetectionText(suggestion.CwdStatus),
+            DirectoryDetectionText(status, suggestion.CwdReason),
             suggestion.SuggestedPath,
-            suggestion.Candidates);
+            suggestion.Candidates,
+            suggestion.CwdStatus,
+            suggestion.CwdReason,
+            suggestion.TabDirectories);
         OnPropertyChanged(nameof(NeedsPath));
         OnPropertyChanged(nameof(CanSaveRow));
         OnPropertyChanged(nameof(IsPathMissing));
@@ -394,13 +409,19 @@ public sealed class CaptureTerminalRow : ObservableObject
         OnPropertyChanged(nameof(PathProblemLabel));
     }
 
-    private static string DirectoryDetectionText(string status) => status switch
+    private string DirectoryDetectionText(string status, string reason) => status switch
     {
-        "detected" => "Detected from the OpenCode process.",
-        "suggested" => "Suggested from a matching process or folder. Verify it before saving.",
-        "multiple" => "Multiple folders detected. Choose one below.",
-        "pending" => "Finding a working directory in the background...",
-        _ => "No folder detected. Enter one manually."
+        "verified-live" => reason == "tracked"
+            ? "Verified live directory from the tracked terminal state."
+            : "Verified live directory from a running terminal process.",
+        "saved-fallback" => "Saved directory from the terminal definition. Live discovery was unavailable.",
+        "detected" => "Detected from the running OpenCode process.",
+        "suggested" => "Suggested from a running process. Verify it before saving.",
+        "multiple" => "Multiple live directories detected. Choose one below.",
+        "pending" => "Finding the working directory in the background...",
+        _ => Managed
+            ? "No live directory detected. The saved directory remains the fallback."
+            : "No folder detected. Enter one manually."
     };
 
     public bool Include
@@ -497,12 +518,16 @@ public sealed class CaptureDirectorySuggestion
     public bool IsOpenCode { get; init; }
     public string SuggestedPath { get; init; } = "";
     public string CwdStatus { get; init; } = "";
+    public string CwdReason { get; init; } = "";
     public IReadOnlyList<TerminalDirectorySuggestion> Candidates { get; init; } =
         Array.Empty<TerminalDirectorySuggestion>();
+    public IReadOnlyList<CaptureTabDirectory> TabDirectories { get; init; } =
+        Array.Empty<CaptureTabDirectory>();
 
     public static CaptureDirectorySuggestion Parse(JsonElement element)
     {
         var candidates = new List<TerminalDirectorySuggestion>();
+        var tabDirectories = new List<CaptureTabDirectory>();
 
         foreach (var candidate in JsonText.ArrayElements(element, "cwdCandidates"))
         {
@@ -518,13 +543,20 @@ public sealed class CaptureDirectorySuggestion
             }
         }
 
+        foreach (var directory in JsonText.ArrayElements(element, "tabCwd"))
+        {
+            tabDirectories.Add(CaptureTabDirectory.Parse(directory));
+        }
+
         return new CaptureDirectorySuggestion
         {
             Hwnd = JsonText.String(element, "hwnd"),
             IsOpenCode = JsonText.Bool(element, "isOpenCode"),
             SuggestedPath = JsonText.String(element, "suggestedPath"),
             CwdStatus = JsonText.String(element, "cwdStatus"),
-            Candidates = candidates
+            CwdReason = JsonText.String(element, "cwdReason"),
+            Candidates = candidates,
+            TabDirectories = tabDirectories
         };
     }
 }
@@ -700,6 +732,10 @@ public sealed class CapturePreviewData
                         Command = JsonText.String(tab, "command"),
                         Args = JsonText.StringArray(tab, "args"),
                         PathOverride = JsonText.String(tab, "path"),
+                        SavedPath = JsonText.String(tab, "savedPath"),
+                        LivePath = JsonText.String(tab, "livePath"),
+                        LiveStatus = JsonText.String(tab, "liveStatus"),
+                        LiveSource = JsonText.String(tab, "liveSource"),
                         TitleMode = string.IsNullOrWhiteSpace(JsonText.String(tab, "titleMode")) ? "auto" : JsonText.String(tab, "titleMode"),
                         CustomTitle = JsonText.String(tab, "title")
                     });
@@ -736,6 +772,16 @@ public sealed class CapturePreviewData
                     ManagedTerminalId = JsonText.String(terminal, "managedTerminalId"),
                     CwdStatus = JsonText.String(terminal, "cwdStatus"),
                     CwdReason = JsonText.String(terminal, "cwdReason"),
+                    InitialDefaultPath = defaultPath,
+                    SavedDefaultPath = string.IsNullOrWhiteSpace(JsonText.String(terminal, "savedDefaultPath"))
+                        ? defaultPath
+                        : JsonText.String(terminal, "savedDefaultPath"),
+                    DefaultPathStatus = string.IsNullOrWhiteSpace(JsonText.String(terminal, "defaultPathStatus"))
+                        ? JsonText.String(terminal, "cwdStatus")
+                        : JsonText.String(terminal, "defaultPathStatus"),
+                    DefaultPathReason = string.IsNullOrWhiteSpace(JsonText.String(terminal, "defaultPathReason"))
+                        ? JsonText.String(terminal, "cwdReason")
+                        : JsonText.String(terminal, "defaultPathReason"),
                     ConfiguredTabs = configuredTabs,
                     ActiveTabIndex = JsonText.Int(terminal, "activeTab"),
                     IsOpenCode = JsonText.Bool(terminal, "isOpenCode"),

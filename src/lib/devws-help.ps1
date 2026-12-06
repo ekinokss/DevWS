@@ -571,6 +571,22 @@ function Get-DevWSHelpCommandInfo {
         }
 
         [pscustomobject]@{
+            Name     = "editor"
+            Usage    = "ws editor"
+            Summary  = "Open the installed graphical workspace editor."
+            Section  = "Tools / diagnostics"
+            Aliases  = @()
+            Details  = @(
+                "Launches DevWS.Editor.exe from the installation location at normal (Medium) integrity.",
+                "From an elevated terminal, the editor is handed to the interactive desktop shell; no UAC prompt or helper console is used.",
+                "If the installed editor is already running, its window is brought to the foreground.",
+                "This is the graphical editor; ws edit remains the temporary-copy text editor."
+            )
+            Examples = @("ws editor")
+            Warning  = $null
+        }
+
+        [pscustomobject]@{
             Name     = "edit"
             Usage    = "ws edit"
             Summary  = "Edit the workspace config safely (temporary copy + validation)."
@@ -680,6 +696,8 @@ function Get-DevWSHelpCommandInfo {
                 "Discovery is read-only and reports visible top-level application and terminal windows with monitor placement.",
                 "Multiple windows of one executable are saved as one application-managed external group; individual window rectangles are not saved.",
                 "Unmanaged Windows Terminal windows become new managed definitions only when the user supplies a working directory and optional startup command.",
+                "Working directories are discovered per tab. Managed tabs use their verified tracked publication first; readable shell/OpenCode process directories are an additional live source, elevated terminals are discovered where access allows, and the saved directory remains an explicit fallback when live discovery fails.",
+                "Verified live directories are populated and highlighted against saved definitions. Ambiguous candidates stay suggestions, manual path edits are never overwritten by late discovery, and window titles never produce a filesystem path.",
                 "Saving validates the configuration revision, monitor topology and the reviewed HWND/PID/application identities, preserves other sets and writes atomically; no window is launched, closed, focused or rearranged.",
                 "Existing external-session fallback, relative and profile rectangles are compatibility state only and are never replaced by captured window unions.",
                 "The visual editor exposes the same operation through Capture Current Desktop."
@@ -753,7 +771,7 @@ function Get-DevWSHelpTopicInfo {
             Title           = "Tools and terminal reset"
             Direct          = $true
             ShortcutSummary = "Diagnostics and terminal reset"
-            Commands        = @("edit", "doctor", "detect-app", "monitors", "reset", "reset-terminals")
+            Commands        = @("edit", "editor", "doctor", "detect-app", "monitors", "reset", "reset-terminals")
         }
     )
 }
@@ -875,6 +893,7 @@ function Show-DevWSHelpQuick {
     Write-DevWSHelpEntry "help sets" "Browse set-management commands"
     Write-Host ""
     Write-Host "Utilities" -ForegroundColor Yellow
+    Write-DevWSHelpEntry "editor" "Open the graphical editor"
     Write-DevWSHelpEntry "edit" "Edit the config"
     Write-DevWSHelpEntry "doctor" "Check the installation"
     Write-Host ""

@@ -365,6 +365,9 @@ The packaged v0.4.0 setup includes a native WPF layout editor at
 `%LOCALAPPDATA%\DevWS\app\editor\DevWS.Editor.exe`. It is part of the **packaged**
 installation only; an ordinary source-layout installation does not include it, and no Start
 Menu shortcut is created. Run it at normal integrity — the editor refuses to start elevated.
+`ws editor` resolves the installed executable, starts it at normal integrity from either a
+normal or an elevated terminal, and focuses the existing window instead of opening a second
+instance.
 
 The editor reads the canonical configuration and draws the current monitor topology with
 each item's rectangle on it. You can drag and resize rectangles directly, and edit absolute

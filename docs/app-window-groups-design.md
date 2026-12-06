@@ -44,6 +44,8 @@ The desired UI is `Capture Current Desktop`, with **read-only discovery first**.
 
 The assistant must not imply that discovering an arbitrary existing Windows Terminal means its live tabs/working directories can be adopted. When a terminal is not verifiably DevWS-managed, UI must label it `unmanaged / cannot adopt as-is` and offer an explicit create-managed-replacement plan, without closing or rearranging the existing terminal automatically.
 
+Live working-directory discovery is opportunistic and source-labelled. Managed terminals use their tracked per-tab publications first; readable shell/OpenCode process directories are an additional per-tab live source where the mapping is unambiguous. A verified live directory is shown as live and highlighted when it differs from the saved definition. When live discovery is unavailable (for example, an elevated shell whose process memory is not readable), the configured directory remains an explicit saved fallback. Ambiguous candidates remain suggestions and are never auto-applied. Window titles are display-only and never produce a filesystem path.
+
 Do **not** implement Current Desktop Capture as a side effect of the R2 group feature. R3 requires its own schema/identity, privilege, UI, and atomic-save design gate.
 
 ### R4: Default shortcut integration (separate gate)

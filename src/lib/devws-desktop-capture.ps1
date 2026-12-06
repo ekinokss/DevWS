@@ -39,6 +39,24 @@ $script:DevWSDesktopCaptureShellClasses = @(
     "ShellHandwritingCanvas"
 )
 
+function Get-DevWSDesktopCapturePropertyList {
+    # Get-DevWSProperty deliberately returns arrays as a single object. List
+    # consumers must unroll before indexing or foreach so a two-tab JSON array
+    # never collapses into one opaque element.
+    param(
+        $Object,
+        [string]$Name
+    )
+
+    $value = Get-DevWSProperty -Object $Object -Name $Name
+
+    if ($null -eq $value) {
+        return @()
+    }
+
+    return @($value | ForEach-Object { $_ })
+}
+
 function Test-DevWSDesktopCaptureShellWindow {
     param(
         [string]$ProcessName,
@@ -215,28 +233,69 @@ function Get-DevWSDesktopCaptureManagedTerminals {
                 continue
             }
 
-            $cwdStatus = "unavailable"
-            $cwdReason = "cwd-unavailable"
-            $cwd = $null
             $tabs = @($terminal.tabs)
+            $savedDefaultPath = [string](Get-DevWSProperty -Object $terminal -Name "path")
+            $activeTab = [Math]::Min(
+                [Math]::Max([int](Get-DevWSProperty -Object $terminal -Name "activeTab"), 0),
+                [Math]::Max($tabs.Count - 1, 0)
+            )
+            $tabCwds = [System.Collections.Generic.List[object]]::new()
+            $activeLivePath = $null
+            $activeLiveSource = $null
 
+            # Live discovery starts with the tracked per-tab publication. It
+            # is authoritative for managed terminals even when the shell runs
+            # elevated, and it is the only source that preserves the identity
+            # of each configured tab.
             for ($tabIndex = 0; $tabIndex -lt $tabs.Count; $tabIndex++) {
-                $resolvedCwd = Resolve-DevWSTrackedCwd `
-                    -SetId ([string]$set.id) `
-                    -TerminalId ([string]$terminal.id) `
-                    -TabIndex $tabIndex
+                $tab = $tabs[$tabIndex]
+                $savedTabPath = [string](Get-DevWSProperty -Object $tab -Name "path")
 
-                if ($null -ne $resolvedCwd -and [string]$resolvedCwd.Status -eq "available" -and
+                if ([string]::IsNullOrWhiteSpace($savedTabPath)) {
+                    $savedTabPath = $savedDefaultPath
+                }
+
+                $livePath = $null
+                $liveReason = "live-unavailable"
+                $liveSource = "Saved"
+                $liveStatus = "saved-fallback"
+
+                try {
+                    $resolvedCwd = Resolve-DevWSTrackedCwd `
+                        -SetId ([string]$set.id) `
+                        -TerminalId ([string]$terminal.id) `
+                        -TabIndex $tabIndex
+                }
+                catch {
+                    $resolvedCwd = $null
+                    $liveReason = "tracked-unavailable"
+                }
+
+                if ($null -ne $resolvedCwd -and
+                    [string]$resolvedCwd.Status -eq "available" -and
                     -not [string]::IsNullOrWhiteSpace([string]$resolvedCwd.Cwd)) {
-                    $cwdStatus = "available"
-                    $cwdReason = [string]$resolvedCwd.Reason
-                    $cwd = [string]$resolvedCwd.Cwd
-                    break
+                    $livePath = [string]$resolvedCwd.Cwd
+                    $liveReason = "tracked"
+                    $liveSource = "Tracked"
+                    $liveStatus = "verified-live"
+
+                    if ($tabIndex -eq $activeTab) {
+                        $activeLivePath = $livePath
+                        $activeLiveSource = $liveSource
+                    }
+                }
+                elseif ($null -ne $resolvedCwd -and -not [string]::IsNullOrWhiteSpace([string]$resolvedCwd.Reason)) {
+                    $liveReason = [string]$resolvedCwd.Reason
                 }
 
-                if ($null -ne $resolvedCwd) {
-                    $cwdReason = [string]$resolvedCwd.Reason
-                }
+                $tabCwds.Add([pscustomobject][ordered]@{
+                    index   = $tabIndex
+                    path    = $(if ($null -ne $livePath) { $livePath } else { $savedTabPath })
+                    savedPath = $savedTabPath
+                    status  = $liveStatus
+                    reason  = $liveReason
+                    source  = $liveSource
+                }) | Out-Null
             }
 
             $command = ""
@@ -246,27 +305,31 @@ function Get-DevWSDesktopCaptureManagedTerminals {
                 $arguments = @($tabs[0].args)
             }
 
-            $path = if (-not [string]::IsNullOrWhiteSpace($cwd)) {
-                $cwd
-            }
-            else {
-                [string](Get-DevWSProperty -Object $terminal -Name "path")
-            }
+            # The common path is the active tab's verified live directory when
+            # available. Otherwise the configured path remains the explicit
+            # saved fallback; an unverified tab never becomes the default.
+            $path = if ($null -ne $activeLivePath) { $activeLivePath } else { $savedDefaultPath }
+            $cwdStatus = if ($null -ne $activeLivePath) { "verified-live" } else { "saved-fallback" }
+            $cwdReason = if ($null -ne $activeLivePath) { "tracked" } else { "live-unavailable" }
 
             $map[[long]$resolved.Hwnd] = [pscustomobject][ordered]@{
-                Managed     = $true
-                SetId       = [string]$set.id
-                TerminalId  = [string]$terminal.id
-                WindowId    = $windowId
-                Path        = $path
-                Cwd         = $cwd
-                CwdStatus   = $cwdStatus
-                CwdReason   = $cwdReason
-                Command     = $command
-                Args        = @($arguments)
-                Tabs        = @($tabs)
-                ActiveTab   = [int](Get-DevWSProperty -Object $terminal -Name "activeTab")
-                TabCount    = $tabs.Count
+                Managed         = $true
+                SetId           = [string]$set.id
+                TerminalId      = [string]$terminal.id
+                WindowId        = $windowId
+                Path            = $path
+                SavedPath       = $savedDefaultPath
+                Cwd             = $activeLivePath
+                CwdStatus       = $cwdStatus
+                CwdReason       = $cwdReason
+                DefaultPathStatus = $cwdStatus
+                DefaultPathReason = $cwdReason
+                TabCwds         = @($tabCwds.ToArray())
+                Command         = $command
+                Args            = @($arguments)
+                Tabs            = @($tabs)
+                ActiveTab       = $activeTab
+                TabCount        = $tabs.Count
             }
         }
     }
@@ -391,9 +454,13 @@ function Get-DevWSDesktopCaptureManagedTerminalsFast {
                 TerminalId  = [string]$terminal.id
                 WindowId    = $windowId
                 Path        = [string](Get-DevWSProperty -Object $terminal -Name "path")
+                SavedPath   = [string](Get-DevWSProperty -Object $terminal -Name "path")
                 Cwd         = $null
                 CwdStatus   = "pending"
                 CwdReason   = "deferred"
+                DefaultPathStatus = "pending"
+                DefaultPathReason = "deferred"
+                TabCwds     = @()
                 Command     = $command
                 Args        = @($arguments)
                 Tabs        = @($tabs)
@@ -434,6 +501,90 @@ function Get-DevWSDesktopCaptureUnionRect {
         w = $maxX - $minX
         h = $maxY - $minY
     }
+}
+
+function Set-DevWSDesktopCaptureTerminalSuggestion {
+    param(
+        [Parameter(Mandatory)]$Terminal,
+        $Suggestion
+    )
+
+    if ($null -eq $Suggestion) {
+        return
+    }
+
+    $status = [string]$Suggestion.cwdStatus
+    $suggestedPath = [string]$Suggestion.suggestedPath
+    $savedDefaultPath = [string](Get-DevWSProperty -Object $Terminal -Name "savedDefaultPath")
+
+    $Terminal | Add-Member -NotePropertyName "isOpenCode" -NotePropertyValue ([bool]$Suggestion.isOpenCode) -Force
+    $Terminal | Add-Member -NotePropertyName "suggestedPath" -NotePropertyValue $suggestedPath -Force
+    $Terminal | Add-Member -NotePropertyName "cwdStatus" -NotePropertyValue $status -Force
+    if ($null -ne (Get-DevWSProperty -Object $Suggestion -Name "cwdReason")) {
+        $Terminal | Add-Member -NotePropertyName "cwdReason" -NotePropertyValue ([string]$Suggestion.cwdReason) -Force
+    }
+    $Terminal | Add-Member -NotePropertyName "cwdCandidates" -NotePropertyValue @($Suggestion.cwdCandidates) -Force
+
+    $tabSuggestionByIndex = @{}
+    foreach ($entry in @(Get-DevWSDesktopCapturePropertyList -Object $Suggestion -Name "tabCwd")) {
+        if ($null -eq $entry) { continue }
+        $tabSuggestionByIndex[[int]$entry.index] = $entry
+    }
+
+    foreach ($tab in @(Get-DevWSDesktopCapturePropertyList -Object $Terminal -Name "tabs")) {
+        if ($null -eq $tab) { continue }
+
+        $tabIndexValue = Get-DevWSProperty -Object $tab -Name "sourceIndex"
+        if ($null -eq $tabIndexValue) { continue }
+
+        $entry = $tabSuggestionByIndex[[int]$tabIndexValue]
+        if ($null -eq $entry) { continue }
+
+        $entrySavedPath = [string](Get-DevWSProperty -Object $entry -Name "savedPath")
+        if (-not [string]::IsNullOrWhiteSpace($entrySavedPath)) {
+            $tab | Add-Member -NotePropertyName "savedPath" -NotePropertyValue $entrySavedPath -Force
+        }
+
+        $entryStatus = [string](Get-DevWSProperty -Object $entry -Name "status")
+        $entryPath = [string](Get-DevWSProperty -Object $entry -Name "path")
+
+        if ($entryStatus -eq "verified-live" -and -not [string]::IsNullOrWhiteSpace($entryPath)) {
+            $tab | Add-Member -NotePropertyName "livePath" -NotePropertyValue $entryPath -Force
+            $tab | Add-Member -NotePropertyName "liveStatus" -NotePropertyValue "verified-live" -Force
+            $tab | Add-Member -NotePropertyName "liveSource" -NotePropertyValue ([string]$entry.source) -Force
+        }
+        elseif ([string](Get-DevWSProperty -Object $tab -Name "liveStatus") -ne "verified-live") {
+            $fallbackStatus = if ($entryStatus -in @("multiple", "unavailable")) { $entryStatus } elseif ([bool]$Terminal.managed) { "saved-fallback" } else { "unavailable" }
+            $tab | Add-Member -NotePropertyName "liveStatus" -NotePropertyValue $fallbackStatus -Force
+        }
+    }
+
+    if ([bool]$Terminal.managed) {
+        if ($status -eq "verified-live" -and -not [string]::IsNullOrWhiteSpace($suggestedPath)) {
+            $Terminal | Add-Member -NotePropertyName "defaultPath" -NotePropertyValue $suggestedPath -Force
+            $Terminal | Add-Member -NotePropertyName "defaultPathStatus" -NotePropertyValue "verified-live" -Force
+            $Terminal | Add-Member -NotePropertyName "defaultPathReason" -NotePropertyValue ([string]$Suggestion.cwdReason) -Force
+        }
+        else {
+            $Terminal | Add-Member -NotePropertyName "defaultPath" -NotePropertyValue $savedDefaultPath -Force
+            $fallbackDefaultStatus = if ($status -eq "multiple") {
+                "multiple"
+            }
+            elseif ([string]::IsNullOrWhiteSpace($savedDefaultPath)) {
+                "unavailable"
+            }
+            else {
+                "saved-fallback"
+            }
+            $Terminal | Add-Member -NotePropertyName "defaultPathStatus" -NotePropertyValue $fallbackDefaultStatus -Force
+            $Terminal | Add-Member -NotePropertyName "defaultPathReason" -NotePropertyValue ([string]$Suggestion.cwdReason) -Force
+        }
+        return
+    }
+
+    $Terminal | Add-Member -NotePropertyName "defaultPath" -NotePropertyValue $(if ($status -in @("verified-live", "detected", "suggested") -and -not [string]::IsNullOrWhiteSpace($suggestedPath)) { $suggestedPath } else { "" }) -Force
+    $Terminal | Add-Member -NotePropertyName "defaultPathStatus" -NotePropertyValue $status -Force
+    $Terminal | Add-Member -NotePropertyName "defaultPathReason" -NotePropertyValue ([string]$Suggestion.cwdReason) -Force
 }
 
 function Get-DevWSDesktopCapturePreview {
@@ -492,11 +643,26 @@ function Get-DevWSDesktopCapturePreview {
                 $tabIndex = 0
 
                 foreach ($configuredTab in @($managed.Tabs)) {
+                    $savedTabPath = [string](Get-DevWSProperty -Object $configuredTab -Name "path")
+
+                    if ([string]::IsNullOrWhiteSpace($savedTabPath)) {
+                        $savedTabPath = [string]$managed.SavedPath
+                    }
+
+                    $tabCwd = @($managed.TabCwds | Where-Object { [int]$_.index -eq $tabIndex }) | Select-Object -First 1
+                    $livePath = if ($null -ne $tabCwd) { [string]$tabCwd.path } else { "" }
+                    $liveStatus = if ($null -ne $tabCwd) { [string]$tabCwd.status } else { $(if ($Basic) { "pending" } else { "saved-fallback" }) }
+                    $liveSource = if ($null -ne $tabCwd) { [string]$tabCwd.source } else { "Saved" }
+
                     $tabModels += [pscustomobject][ordered]@{
                         sourceIndex = $tabIndex
                         command     = [string](Get-DevWSProperty -Object $configuredTab -Name "command")
                         args        = $(if (Test-DevWSProperty -Object $configuredTab -Name "args") { @($configuredTab.args) } else { @() })
                         path        = [string](Get-DevWSProperty -Object $configuredTab -Name "path")
+                        savedPath   = $savedTabPath
+                        livePath    = $(if ($liveStatus -eq "verified-live") { $livePath } else { "" })
+                        liveStatus  = $liveStatus
+                        liveSource  = $liveSource
                         titleMode   = $(if (Test-DevWSProperty -Object $configuredTab -Name "titleMode") { [string]$configuredTab.titleMode } else { "auto" })
                         title       = [string](Get-DevWSProperty -Object $configuredTab -Name "title")
                     }
@@ -525,7 +691,10 @@ function Get-DevWSDesktopCapturePreview {
                 managedWindowId  = $(if ($null -ne $managed) { [string]$managed.WindowId } else { $null })
                 cwdStatus        = $(if ($null -ne $managed) { [string]$managed.CwdStatus } elseif ($Basic) { "pending" } else { "unavailable" })
                 cwdReason        = $(if ($null -ne $managed) { [string]$managed.CwdReason } elseif ($Basic) { "deferred" } else { "unmanaged" })
-                defaultPath      = $(if ($null -ne $managed) { [string]$managed.Path } else { "" })
+                defaultPath      = $(if ($null -ne $managed) { $(if ($Basic) { [string]$managed.SavedPath } else { [string]$managed.Path }) } else { "" })
+                savedDefaultPath = $(if ($null -ne $managed) { [string]$managed.SavedPath } else { "" })
+                defaultPathStatus = $(if ($null -ne $managed) { $(if ($Basic) { "pending" } else { [string]$managed.DefaultPathStatus }) } elseif ($Basic) { "pending" } else { "unavailable" })
+                defaultPathReason = $(if ($null -ne $managed) { $(if ($Basic) { "deferred" } else { [string]$managed.DefaultPathReason }) } elseif ($Basic) { "deferred" } else { "unmanaged" })
                 command          = $(if ($null -ne $managed) { [string]$managed.Command } else { "" })
                 args             = $(if ($null -ne $managed) { @($managed.Args) } else { @() })
                 tabs             = @($tabModels)
@@ -569,19 +738,18 @@ function Get-DevWSDesktopCapturePreview {
         }) | Out-Null
     }
 
-    $unmanagedTerminals = @($terminals | Where-Object { -not [bool]$_.managed })
+    if (-not $Basic -and $terminals.Count -gt 0) {
+        # The asynchronous/full pass enriches EVERY terminal, including
+        # already-managed ones. Managed terminals first use their tracked
+        # per-tab publications; the process tree remains an additional live
+        # source for tabs without a publication.
+        $directorySuggestions = Get-DevWSDesktopCaptureDirectorySuggestions -TerminalWindows @($terminals.ToArray())
 
-    if (-not $Basic -and $unmanagedTerminals.Count -gt 0) {
-        $directorySuggestions = Get-DevWSDesktopCaptureDirectorySuggestions -TerminalWindows $unmanagedTerminals
-
-        foreach ($terminal in $unmanagedTerminals) {
+        foreach ($terminal in $terminals) {
             $suggestion = $directorySuggestions[[string]$terminal.hwnd]
 
             if ($null -ne $suggestion) {
-                $terminal | Add-Member -NotePropertyName "isOpenCode" -NotePropertyValue ([bool]$suggestion.isOpenCode) -Force
-                $terminal | Add-Member -NotePropertyName "suggestedPath" -NotePropertyValue ([string]$suggestion.suggestedPath) -Force
-                $terminal | Add-Member -NotePropertyName "cwdStatus" -NotePropertyValue ([string]$suggestion.cwdStatus) -Force
-                $terminal | Add-Member -NotePropertyName "cwdCandidates" -NotePropertyValue @($suggestion.cwdCandidates) -Force
+                Set-DevWSDesktopCaptureTerminalSuggestion -Terminal $terminal -Suggestion $suggestion
             }
         }
     }
@@ -1374,193 +1542,221 @@ function Get-DevWSDesktopCaptureProcessCwd {
     }
 }
 
-function Get-DevWSDesktopCaptureTitleScore {
-    param(
-        [string]$Title,
-        [string]$Path
-    )
+function Get-DevWSDesktopCaptureTabKind {
+    # Shell/OpenCode classification is derived from the configured startup
+    # command, never from the window title. Unknown commands are deliberately
+    # unmapped so a live process directory can never be attached to the wrong
+    # tab by guesswork.
+    param([AllowEmptyString()][string]$Command)
 
-    $cleanTitle = $Title -replace '^\s*OC\s*\|\s*', ''
-    $tokens = @($cleanTitle -split '[^A-Za-z0-9]+' |
-        Where-Object { $_.Length -ge 3 } |
-        ForEach-Object { $_.ToLowerInvariant() } |
-        Select-Object -Unique)
-
-    if ($tokens.Count -eq 0 -or [string]::IsNullOrWhiteSpace($Path)) {
-        return 0
+    if ([string]::IsNullOrWhiteSpace($Command)) {
+        return "shell"
     }
 
-    $pathText = $Path.ToLowerInvariant()
-    $score = 0
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($Command.Trim())
 
-    foreach ($token in $tokens) {
-        if ($pathText.IndexOf($token, [StringComparison]::Ordinal) -ge 0) {
-            $score++
-        }
+    if ($name -ieq "opencode") {
+        return "opencode"
     }
 
-    return $score
+    if ($name -in @("pwsh", "powershell", "cmd", "bash", "wsl", "wslhost", "sh")) {
+        return "shell"
+    }
+
+    return "other"
 }
 
-function Get-DevWSDesktopCaptureFolderScore {
-    param(
-        [string]$Title,
-        [string]$Name,
-        [string]$Path
-    )
+function Get-DevWSDesktopCaptureUniqueCandidates {
+    param([AllowEmptyCollection()][object[]]$Candidates = @())
 
-    $cleanTitle = (($Title -replace '^\s*OC\s*\|\s*', '').ToLowerInvariant())
-    $lowerName = $Name.ToLowerInvariant()
+    $seen = @{}
+    $unique = [System.Collections.Generic.List[object]]::new()
 
-    if ([string]::IsNullOrWhiteSpace($cleanTitle) -or [string]::IsNullOrWhiteSpace($lowerName)) {
-        return 0
-    }
+    foreach ($candidate in @($Candidates)) {
+        if ($null -eq $candidate) { continue }
 
-    if ($null -eq $script:DevWSDesktopCaptureFolderStopWords) {
-        $script:DevWSDesktopCaptureFolderStopWords = @(
-            'prototype', 'recovery', 'shell', 'powershell', 'windows', 'desktop', 'documents',
-            'downloads', 'backups', 'tools', 'tool', 'apps', 'app', 'temp', 'tmp', 'test',
-            'tests', 'sandbox', 'src', 'lib', 'docs', 'doc', 'build', 'dist', 'main',
-            'qualification', 'archive', 'archives', 'backup', 'old', 'new'
-        )
-    }
+        $path = [string](Get-DevWSProperty -Object $candidate -Name "path")
+        if ([string]::IsNullOrWhiteSpace($path)) { continue }
 
-    $titleTokens = @($cleanTitle -split '[^a-z0-9]+' |
-        Where-Object { $_.Length -ge 3 } |
-        Select-Object -Unique)
-    $nameTokens = @($lowerName -split '[^a-z0-9]+' |
-        Where-Object { $_.Length -ge 3 } |
-        Select-Object -Unique)
+        $key = $path.TrimEnd('\').ToLowerInvariant()
 
-    if ($titleTokens.Count -eq 0 -or $nameTokens.Count -eq 0) {
-        return 0
-    }
-
-    $meaningfulTokens = @($nameTokens | Where-Object { $script:DevWSDesktopCaptureFolderStopWords -notcontains $_ })
-
-    if ($meaningfulTokens.Count -eq 0) {
-        return 0
-    }
-
-    $score = 0
-
-    foreach ($token in $nameTokens) {
-        if ($titleTokens -contains $token) {
-            $score += 2
+        if (-not $seen.ContainsKey($key)) {
+            $seen[$key] = $true
+            $unique.Add($candidate) | Out-Null
         }
     }
 
-    if ($score -eq 0) {
-        return 0
-    }
-
-    if ($lowerName.Length -ge 5 -and
-        $script:DevWSDesktopCaptureFolderStopWords -notcontains $lowerName -and
-        $cleanTitle.IndexOf($lowerName, [StringComparison]::Ordinal) -ge 0) {
-        $score += 3
-    }
-
-    if ($Path -match '(?i)[\\/](Backups|Temp|\.tmp|node_modules|bin|obj|qualification)([\\/]|$)') {
-        $score -= 3
-    }
-
-    $desktopRoot = Join-Path $env:USERPROFILE 'Desktop'
-    $devRoot = Join-Path $env:USERPROFILE 'dev'
-
-    if ($Path.StartsWith($desktopRoot, [StringComparison]::OrdinalIgnoreCase) -or
-        $Path.StartsWith($devRoot, [StringComparison]::OrdinalIgnoreCase)) {
-        $score += 2
-    }
-
-    return $score
+    return @($unique.ToArray() | Sort-Object -Property @{ Expression = { [string](Get-DevWSProperty -Object $_ -Name "path") } })
 }
 
-function Get-DevWSDesktopCaptureFolderCandidates {
-    param([Parameter(Mandatory)][string]$Title)
+function Get-DevWSDesktopCaptureTabDirectories {
+    # Pure per-tab live-directory selection. Inputs are already-read facts:
+    # tracked per-tab publications, live process candidates and the saved
+    # per-tab fallbacks. No title text participates in path selection.
+    param(
+        [AllowEmptyCollection()][object[]]$Tabs = @(),
+        [AllowEmptyCollection()][object[]]$TrackedCwds = @(),
+        [AllowEmptyCollection()][object[]]$Candidates = @(),
+        [int]$ActiveTab = 0,
+        [switch]$Managed
+    )
 
-    if ($null -eq $script:DevWSDesktopCaptureFolderCache) {
-        $roots = [System.Collections.Generic.List[string]]::new()
+    $tabList = @($Tabs | Where-Object { $null -ne $_ })
+    $openCodeCandidates = @(Get-DevWSDesktopCaptureUniqueCandidates -Candidates @($Candidates | Where-Object { [string]$_.source -eq "OpenCode" }))
+    $shellCandidates = @(Get-DevWSDesktopCaptureUniqueCandidates -Candidates @($Candidates | Where-Object { [string]$_.source -eq "Shell" }))
+    $allCandidates = @(Get-DevWSDesktopCaptureUniqueCandidates -Candidates $Candidates)
 
-        foreach ($candidate in @(
-            (Join-Path $env:USERPROFILE 'dev'),
-            (Join-Path $env:USERPROFILE 'Desktop'),
-            (Join-Path $env:USERPROFILE 'source\repos'),
-            (Join-Path $env:USERPROFILE 'Documents')
-        )) {
-            if (Test-Path -LiteralPath $candidate -PathType Container) {
-                $roots.Add($candidate) | Out-Null
-            }
-        }
-
-        $anchor = (Get-Location).Path
-
-        for ($level = 0; $level -lt 3 -and -not [string]::IsNullOrWhiteSpace($anchor); $level++) {
-            if (Test-Path -LiteralPath $anchor -PathType Container) {
-                $roots.Add($anchor) | Out-Null
-            }
-
-            $anchor = Split-Path -Parent $anchor
-        }
-
-        if (Test-Path -LiteralPath $env:USERPROFILE -PathType Container) {
-            $roots.Add($env:USERPROFILE) | Out-Null
-        }
-
-        $folders = [System.Collections.Generic.List[object]]::new()
-        $seen = @{}
-
-        foreach ($root in @($roots | Select-Object -Unique)) {
-            $depth = if ([string]::Equals($root, $env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase)) { 0 } else { 1 }
-
-            try {
-                $children = @(Get-ChildItem -LiteralPath $root -Directory -Depth $depth -ErrorAction Stop)
-            }
-            catch {
-                continue
-            }
-
-            foreach ($child in $children) {
-                if ($child.Name -match '^(\.|node_modules$|bin$|obj$|AppData$|Windows$|Program Files)') {
-                    continue
-                }
-
-                $key = $child.FullName.ToLowerInvariant()
-
-                if (-not $seen.ContainsKey($key)) {
-                    $seen[$key] = $true
-                    $folders.Add($child) | Out-Null
-
-                    if ($folders.Count -ge 500) {
-                        break
-                    }
-                }
-            }
-
-            if ($folders.Count -ge 500) {
-                break
-            }
-        }
-
-        $script:DevWSDesktopCaptureFolderCache = @($folders.ToArray())
-    }
-
-    $matches = @()
-
-    foreach ($folder in $script:DevWSDesktopCaptureFolderCache) {
-        $score = Get-DevWSDesktopCaptureFolderScore -Title $Title -Name $folder.Name -Path $folder.FullName
-
-        if ($score -ge 2) {
-            $matches += [pscustomobject][ordered]@{
-                path      = [string]$folder.FullName
-                source    = "Folder"
-                processId = 0
-                score     = $score
-            }
+    $trackedByIndex = @{}
+    foreach ($tracked in @($TrackedCwds)) {
+        if ($null -eq $tracked) { continue }
+        if ([string](Get-DevWSProperty -Object $tracked -Name "status") -eq "verified-live" -and
+            -not [string]::IsNullOrWhiteSpace([string](Get-DevWSProperty -Object $tracked -Name "path"))) {
+            $trackedByIndex[[int](Get-DevWSProperty -Object $tracked -Name "index")] = $tracked
         }
     }
 
-    return @($matches | Sort-Object -Property @{ Expression = "score"; Descending = $true } |
-        Select-Object -First 6)
+    $kindCounts = @{}
+    $tabKinds = @{}
+
+    foreach ($tab in $tabList) {
+        $index = [int](Get-DevWSProperty -Object $tab -Name "index")
+        $kind = Get-DevWSDesktopCaptureTabKind -Command ([string](Get-DevWSProperty -Object $tab -Name "command"))
+        $tabKinds[$index] = $kind
+
+        if (-not $kindCounts.ContainsKey($kind)) {
+            $kindCounts[$kind] = 0
+        }
+        $kindCounts[$kind] = [int]$kindCounts[$kind] + 1
+    }
+
+    $results = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($tab in $tabList) {
+        $index = [int](Get-DevWSProperty -Object $tab -Name "index")
+        $kind = [string]$tabKinds[$index]
+        $savedPath = [string](Get-DevWSProperty -Object $tab -Name "savedPath")
+
+        if ([string]::IsNullOrWhiteSpace($savedPath)) {
+            $savedPath = [string](Get-DevWSProperty -Object $tab -Name "path")
+        }
+
+        $path = $savedPath
+        $hasSavedPath = -not [string]::IsNullOrWhiteSpace($savedPath)
+        $status = if ($Managed -and $hasSavedPath) { "saved-fallback" } else { "unavailable" }
+        $reason = if ($Managed -and $hasSavedPath) { "live-unavailable" } else { "unavailable" }
+        $source = if ($Managed -and $hasSavedPath) { "Saved" } else { "" }
+
+        if ($trackedByIndex.ContainsKey($index)) {
+            $tracked = $trackedByIndex[$index]
+            $path = [string]$tracked.path
+            $status = "verified-live"
+            $reason = "tracked"
+            $source = "Tracked"
+        }
+        else {
+            $pool = switch ($kind) {
+                "opencode" { @($openCodeCandidates) }
+                "shell" { @($shellCandidates) }
+                default { @() }
+            }
+
+            if ($pool.Count -eq 1) {
+                # One live directory for this tab kind is safe to attach to
+                # every tab of that kind; the directory is the same for each.
+                $path = [string]$pool[0].path
+                $status = "verified-live"
+                $reason = "process"
+                $source = [string]$pool[0].source
+            }
+            elseif ($pool.Count -gt 1) {
+                $status = "multiple"
+                $reason = "multiple-process-directories"
+                $source = ""
+            }
+            elseif ($tabList.Count -eq 1 -and $allCandidates.Count -eq 1) {
+                $path = [string]$allCandidates[0].path
+                $status = "verified-live"
+                $reason = "process"
+                $source = [string]$allCandidates[0].source
+            }
+        }
+
+        $results.Add([pscustomobject][ordered]@{
+            index     = $index
+            path      = $path
+            savedPath = $savedPath
+            status    = $status
+            reason    = $reason
+            source    = $source
+        }) | Out-Null
+    }
+
+    $preferred = $null
+    $activeResult = @($results | Where-Object { [int]$_.index -eq $ActiveTab }) | Select-Object -First 1
+
+    if ($null -ne $activeResult -and [string]$activeResult.status -eq "verified-live") {
+        $preferred = $activeResult
+    }
+    elseif (-not $Managed) {
+        $preferred = @($results | Where-Object { [string]$_.status -eq "verified-live" }) | Select-Object -First 1
+    }
+
+    $suggestedPath = ""
+    $status = "unavailable"
+    $reason = if ($Managed) { "live-unavailable" } else { "unmanaged" }
+
+    if ($null -ne $preferred) {
+        $suggestedPath = [string]$preferred.path
+        $status = "verified-live"
+        $reason = [string]$preferred.reason
+    }
+    elseif (-not $Managed -and $allCandidates.Count -eq 1) {
+        # No per-tab mapping was possible, but exactly one live directory is a
+        # candidate. Keep it explicitly a suggestion; never present it as a
+        # verified directory or derive it from the title.
+        $suggestedPath = [string]$allCandidates[0].path
+        $status = if ([string]$allCandidates[0].source -eq "OpenCode") { "detected" } else { "suggested" }
+        $reason = "process"
+    }
+    elseif (@($results | Where-Object { [string]$_.status -eq "multiple" }).Count -gt 0 -or
+        (@($results).Count -eq 0 -and $allCandidates.Count -gt 1)) {
+        $status = "multiple"
+        $reason = "multiple-process-directories"
+    }
+    elseif ($Managed -and (@($results | Where-Object {
+        -not [string]::IsNullOrWhiteSpace([string]$_.savedPath)
+    }).Count -gt 0)) {
+        $status = "saved-fallback"
+        $reason = "live-unavailable"
+    }
+
+    $suggestionCandidates = [System.Collections.Generic.List[object]]::new()
+    $seenCandidates = @{}
+
+    foreach ($candidate in @($results | Where-Object { [string]$_.status -eq "verified-live" } | ForEach-Object {
+        [pscustomobject]@{ path = [string]$_.path; source = [string]$_.source; processId = 0 }
+    }) + @($allCandidates)) {
+        if ($null -eq $candidate -or [string]::IsNullOrWhiteSpace([string]$candidate.path)) { continue }
+
+        $key = ([string]$candidate.path).TrimEnd('\').ToLowerInvariant()
+
+        if (-not $seenCandidates.ContainsKey($key)) {
+            $seenCandidates[$key] = $true
+            $suggestionCandidates.Add([pscustomobject][ordered]@{
+                path      = [string]$candidate.path
+                source    = [string]$candidate.source
+                processId = [int](Get-DevWSProperty -Object $candidate -Name "processId")
+            }) | Out-Null
+        }
+    }
+
+    return [pscustomobject][ordered]@{
+        suggestedPath = $suggestedPath
+        cwdStatus     = $status
+        cwdReason     = $reason
+        cwdCandidates = @($suggestionCandidates.ToArray())
+        tabCwd        = @($results.ToArray())
+    }
 }
 
 function Get-DevWSDesktopCaptureDirectorySuggestions {
@@ -1599,11 +1795,15 @@ function Get-DevWSDesktopCaptureDirectorySuggestions {
     }
 
     $candidateCache = @{}
+    $trackedReaderAvailable = ($null -ne (Get-Command Resolve-DevWSTrackedCwd -ErrorAction SilentlyContinue))
 
     foreach ($terminal in $TerminalWindows) {
         $windowPid = [int]$terminal.pid
         $key = [string]$terminal.hwnd
         $isOpenCode = ([string]$terminal.title) -match '^\s*OC\s*\|'
+        $managed = [bool](Get-DevWSProperty -Object $terminal -Name "managed")
+        $tabs = @(Get-DevWSDesktopCapturePropertyList -Object $terminal -Name "tabs")
+        $activeTab = [int](Get-DevWSProperty -Object $terminal -Name "activeTab")
 
         if (-not $candidateCache.ContainsKey($windowPid)) {
             $openCodeCandidates = [System.Collections.Generic.List[object]]::new()
@@ -1653,26 +1853,14 @@ function Get-DevWSDesktopCaptureDirectorySuggestions {
                 }
             }
 
-            $deduped = [System.Collections.Generic.List[object]]::new()
-            $seenPaths = @{}
-
-            foreach ($candidate in @($openCodeCandidates.ToArray()) + @($shellCandidates.ToArray())) {
-                $pathKey = ([string]$candidate.path).TrimEnd('\').ToLowerInvariant()
-
-                if (-not $seenPaths.ContainsKey($pathKey)) {
-                    $seenPaths[$pathKey] = $true
-                    $deduped.Add($candidate) | Out-Null
-                }
-            }
-
             $profileRoot = ([string]$env:USERPROFILE).TrimEnd('\')
             $openCodeCandidates = @($openCodeCandidates |
                 Where-Object { ([string]$_.path).TrimEnd('\') -ine $profileRoot })
 
             $candidateCache[$windowPid] = [pscustomobject][ordered]@{
-                OpenCode = @($openCodeCandidates | Sort-Object -Property path -Unique)
-                Shell    = @($shellCandidates | Sort-Object -Property path -Unique)
-                All      = @($deduped.ToArray())
+                OpenCode = @(Get-DevWSDesktopCaptureUniqueCandidates -Candidates $openCodeCandidates)
+                Shell    = @(Get-DevWSDesktopCaptureUniqueCandidates -Candidates $shellCandidates)
+                All      = @(Get-DevWSDesktopCaptureUniqueCandidates -Candidates (@($openCodeCandidates) + @($shellCandidates)))
             }
         }
 
@@ -1687,63 +1875,68 @@ function Get-DevWSDesktopCaptureDirectorySuggestions {
             @($cache.All)
         }
 
-        if (@($candidates).Count -eq 0) {
-            # Process working directories are unreadable when the terminal
-            # runs at a higher integrity level. Existing folder names that
-            # appear in the window title remain a safe, read-only fallback.
-            $candidates = @(Get-DevWSDesktopCaptureFolderCandidates -Title ([string]$terminal.title))
-        }
+        $trackedCwds = @()
+        $tabModels = @()
+        $tabIndex = 0
 
-        $scored = @($candidates | ForEach-Object {
-            $candidateScore = if (Test-DevWSProperty -Object $_ -Name "score") {
-                [int](Get-DevWSProperty -Object $_ -Name "score")
-            }
-            else {
-                0
+        foreach ($tab in $tabs) {
+            $savedPath = [string](Get-DevWSProperty -Object $tab -Name "savedPath")
+
+            if ([string]::IsNullOrWhiteSpace($savedPath)) {
+                $savedPath = [string](Get-DevWSProperty -Object $tab -Name "path")
             }
 
-            if ($candidateScore -le 0) {
-                $candidateScore = Get-DevWSDesktopCaptureTitleScore -Title ([string]$terminal.title) -Path ([string]$_.path)
+            $tabModels += [pscustomobject][ordered]@{
+                index     = $tabIndex
+                command   = [string](Get-DevWSProperty -Object $tab -Name "command")
+                savedPath = $savedPath
             }
 
-            [pscustomobject][ordered]@{
-                path      = [string]$_.path
-                source    = [string]$_.source
-                processId = [int]$_.processId
-                score     = $candidateScore
+            if ($managed -and $trackedReaderAvailable) {
+                $setId = [string](Get-DevWSProperty -Object $terminal -Name "managedSetId")
+                $terminalId = [string](Get-DevWSProperty -Object $terminal -Name "managedTerminalId")
+
+                if (-not [string]::IsNullOrWhiteSpace($setId) -and -not [string]::IsNullOrWhiteSpace($terminalId)) {
+                    $resolvedCwd = $null
+
+                    try {
+                        $resolvedCwd = Resolve-DevWSTrackedCwd -SetId $setId -TerminalId $terminalId -TabIndex $tabIndex
+                    }
+                    catch {
+                        $resolvedCwd = $null
+                    }
+
+                    if ($null -ne $resolvedCwd -and
+                        [string]$resolvedCwd.Status -eq "available" -and
+                        -not [string]::IsNullOrWhiteSpace([string]$resolvedCwd.Cwd)) {
+                        $trackedCwds += [pscustomobject][ordered]@{
+                            index  = $tabIndex
+                            path   = [string]$resolvedCwd.Cwd
+                            status = "verified-live"
+                            reason = "tracked"
+                            source = "Tracked"
+                        }
+                    }
+                }
             }
-        } | Sort-Object -Property @{ Expression = "score"; Descending = $true })
 
-        $suggestedPath = ""
-        $status = "unavailable"
+            $tabIndex++
+        }
 
-        if ($scored.Count -eq 0) {
-            $status = "unavailable"
-        }
-        elseif ($scored.Count -eq 1) {
-            $suggestedPath = [string]$scored[0].path
-            $status = "suggested"
-        }
-        elseif ([int]$scored[0].score -gt 0 -and
-            @($scored | Where-Object { [int]$_.score -eq [int]$scored[0].score }).Count -eq 1) {
-            $suggestedPath = [string]$scored[0].path
-            $status = if ([string]$scored[0].source -eq "OpenCode") { "detected" } else { "suggested" }
-        }
-        else {
-            $status = "multiple"
-        }
+        $tabSelection = Get-DevWSDesktopCaptureTabDirectories `
+            -Tabs $tabModels `
+            -TrackedCwds $trackedCwds `
+            -Candidates $candidates `
+            -ActiveTab $activeTab `
+            -Managed:$managed
 
         $result[$key] = [pscustomobject][ordered]@{
             isOpenCode    = $isOpenCode
-            suggestedPath = $suggestedPath
-            cwdStatus     = $status
-            cwdCandidates = @($scored | ForEach-Object {
-                [pscustomobject][ordered]@{
-                    path      = [string]$_.path
-                    source    = [string]$_.source
-                    processId = [int]$_.processId
-                }
-            })
+            suggestedPath = [string]$tabSelection.suggestedPath
+            cwdStatus     = [string]$tabSelection.cwdStatus
+            cwdReason     = [string]$tabSelection.cwdReason
+            cwdCandidates = @($tabSelection.cwdCandidates)
+            tabCwd        = @($tabSelection.tabCwd)
         }
     }
 

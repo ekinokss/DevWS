@@ -65,7 +65,17 @@ public sealed class CaptureRunner
             ["hwnd"] = terminal.Hwnd,
             ["pid"] = terminal.Pid,
             ["title"] = terminal.Title,
-            ["isOpenCode"] = terminal.IsOpenCode
+            ["isOpenCode"] = terminal.IsOpenCode,
+            ["managed"] = terminal.Managed,
+            ["managedSetId"] = terminal.ManagedSetId,
+            ["managedTerminalId"] = terminal.ManagedTerminalId,
+            ["activeTab"] = terminal.TabsEditor.ActiveTabIndex,
+            ["tabs"] = terminal.TabsEditor.Tabs.Select((tab, index) => new Dictionary<string, object?>
+            {
+                ["index"] = index,
+                ["command"] = tab.Command,
+                ["savedPath"] = tab.SavedPath
+            }).ToArray()
         }).ToArray();
 
         using var document = await RunWithPayloadAsync(

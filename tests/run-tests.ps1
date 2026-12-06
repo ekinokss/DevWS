@@ -8564,6 +8564,49 @@ public sealed class DevWSPhase61BFakeTabCollection
         Assert-Equal 100 $union.h "union height"
     }
 
+    Test-Case "desktop capture maps live directories per tab without title inference" {
+        $tabs = @(
+            [pscustomobject]@{ index = 0; command = "opencode"; savedPath = "C:\Saved\Project" },
+            [pscustomobject]@{ index = 1; command = ""; savedPath = "C:\Saved\Project" }
+        )
+        $tracked = @(
+            [pscustomobject]@{ index = 0; path = "C:\Live\Project"; status = "verified-live"; reason = "tracked"; source = "Tracked" }
+        )
+        $candidates = @(
+            [pscustomobject]@{ path = "C:\Live\Project"; source = "OpenCode"; processId = 10 },
+            [pscustomobject]@{ path = "C:\Live\Project"; source = "Shell"; processId = 11 }
+        )
+
+        $mapped = Get-DevWSDesktopCaptureTabDirectories -Tabs $tabs -TrackedCwds $tracked -Candidates $candidates -ActiveTab 0 -Managed
+        Assert-Equal "C:\Live\Project" $mapped.suggestedPath "active tracked directory is the common path"
+        Assert-Equal "verified-live" $mapped.cwdStatus "tracked directory is verified live"
+        Assert-Equal "C:\Live\Project" $mapped.tabCwd[0].path "tab 0 uses the tracked live directory"
+        Assert-Equal "C:\Live\Project" $mapped.tabCwd[1].path "tab 1 uses its live shell directory"
+        Assert-Equal "verified-live" $mapped.tabCwd[1].status "tab 1 live status"
+
+        $ambiguous = Get-DevWSDesktopCaptureTabDirectories `
+            -Tabs @(
+                [pscustomobject]@{ index = 0; command = ""; savedPath = "C:\Saved\A" },
+                [pscustomobject]@{ index = 1; command = ""; savedPath = "C:\Saved\B" }
+            ) `
+            -Candidates @(
+                [pscustomobject]@{ path = "C:\Live\One"; source = "Shell"; processId = 20 },
+                [pscustomobject]@{ path = "C:\Live\Two"; source = "Shell"; processId = 21 }
+            ) `
+            -ActiveTab 0 `
+            -Managed
+
+        Assert-Equal "multiple" $ambiguous.cwdStatus "two shell directories stay ambiguous"
+        Assert-Equal "C:\Saved\A" $ambiguous.tabCwd[0].path "ambiguous tab keeps its saved fallback"
+        Assert-Equal "C:\Saved\B" $ambiguous.tabCwd[1].path "ambiguous second tab keeps its saved fallback"
+        Assert-Equal "multiple" $ambiguous.tabCwd[0].status "ambiguous tab is visibly a suggestion"
+        Assert-Equal 0 (@($ambiguous.tabCwd | Where-Object { $_.status -eq "verified-live" }).Count) "title and order never create a verified path"
+
+        Assert-Equal "opencode" (Get-DevWSDesktopCaptureTabKind -Command "C:\Tools\opencode.exe") "opencode command kind"
+        Assert-Equal "shell" (Get-DevWSDesktopCaptureTabKind -Command "pwsh") "shell command kind"
+        Assert-Equal "other" (Get-DevWSDesktopCaptureTabKind -Command "vim") "unknown command kind"
+    }
+
     Test-Case "desktop capture saves an external group and a managed terminal without changing other sets" {
         $dir = Join-Path $TestRoot "desktop-capture-save"
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -11477,7 +11520,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
             "Common", "Command groups", "Workspace sets", "Utilities", "Help",
             "launch [set]", "focus [set]", "status [set]", "save [set]", "list [set]",
             "items", "layout", "hotkeys", "tools",
-            "sets", "help sets", "edit", "doctor",
+            "sets", "help sets", "edit", "editor", "doctor",
             "help <command>", "help <group>", "help all"
         )) {
             Assert-Contains $help.Output $needle "quick help mentions $needle"
@@ -11508,7 +11551,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
             "enable", "disable", "remove",
             "add-terminal", "clone-terminal", "set-path", "set-command",
             "add-app", "clone-app", "set-launch", "set-match", "set-app-args", "set-instance-mode",
-            "rename", "edit",
+            "rename", "edit", "editor",
             "set-geometry", "reset-layout", "layout-profile",
             "sets", "add-set", "clone-set", "rename-set", "remove-set", "set-default",
             "bind", "unbind", "bindings", "sync-hotkeys",
@@ -11594,7 +11637,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
             @{ Name = "sets";    Needles = @("Workspace sets", "ws sets", "ws add-set", "ws clone-set", "ws remove-set", "ws set-default") },
             @{ Name = "layout";  Needles = @("Layout", "ws save-layout", "ws save [set]", "ws show-layout", "ws set-geometry", "ws reset-layout") },
             @{ Name = "hotkeys"; Needles = @("Hotkeys", "ws bind", "ws unbind", "ws bindings", "ws sync-hotkeys") },
-            @{ Name = "tools";   Needles = @("Tools and terminal reset", "ws edit", "ws doctor", "ws detect-app", "ws reset", "ws reset-terminals") }
+            @{ Name = "tools";   Needles = @("Tools and terminal reset", "ws edit", "ws editor", "ws doctor", "ws detect-app", "ws reset", "ws reset-terminals") }
         )
 
         foreach ($topic in $topics) {
@@ -14343,6 +14386,23 @@ function Find-DevWSReversiblyEncodedPrintableContent {
         Assert-Equal 0 @($notepad.Arguments).Count "notepad has no extra arguments"
     }
 
+    Test-Case "graphical editor resolves only from the installation root and reports a missing payload" {
+        $root = Join-Path $TestRoot "graphical-editor-root"
+        $expected = Join-Path $root "app\editor\DevWS.Editor.exe"
+
+        Assert-Equal $expected (Get-DevWSEditorAppPath -InstallRoot $root) "editor path derives from the install root"
+        Assert-Throws {
+            Invoke-DevWSEditorApp -InstallRoot $root
+        } "not installed" "missing editor payload is reported"
+
+        $tools = Get-SourceOf "src\lib\devws-tools.ps1"
+        Assert-Contains $tools 'Get-DevWSEditorAppDesktopShellPath' "elevated launch uses the desktop shell"
+        Assert-Contains $tools "GetFolderPath('Windows')" "desktop shell resolves from the Windows known folder"
+        Assert-Contains $tools 'Assert-DevWSEditorAppMediumIntegrity' "launched editor integrity is verified"
+        Assert-Contains $tools 'Focus-DevWSWindowHwnd' "an existing editor window is focused"
+        Assert-Contains $tools 'Get-DevWSProcessIntegrityLevel -ProcessHandle' "normal-integrity verification inspects the child token"
+    }
+
     Test-Case "editor selection uses DEVWS_EDITOR, falls back to notepad, and waits for exit" {
         $stub = New-EditorStub -Name "select-editor-stub"
 
@@ -16276,7 +16336,7 @@ public static class DevWSAppCandidateTestWindow
             "enable", "disable", "remove",
             "add-terminal", "clone-terminal", "set-path", "set-command",
             "add-app", "clone-app", "set-launch", "set-match", "set-app-args", "set-instance-mode",
-            "rename", "edit",
+            "rename", "edit", "editor",
             "set-geometry", "reset-layout", "layout-profile",
             "sets", "add-set", "clone-set", "rename-set", "remove-set", "set-default",
             "bind", "unbind", "bindings", "sync-hotkeys",

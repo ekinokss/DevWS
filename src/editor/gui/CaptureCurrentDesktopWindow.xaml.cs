@@ -539,22 +539,23 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         _directoryCts = new CancellationTokenSource();
 
         var terminals = Terminals
-            .Where(terminal => !terminal.Managed)
             .OrderByDescending(terminal => ReferenceEquals(terminal, SelectedTerminal))
             .ThenByDescending(terminal => terminal.Include)
             .ToArray();
 
         var needsDirectoryInfo = terminals.Any(terminal =>
-            !terminal.TabsEditor.HasWorkingDirectory &&
-            terminal.TabsEditor.SuggestedDirectories.Count == 0);
+            string.Equals(terminal.CwdStatus, "pending", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(terminal.DefaultPathStatus, "pending", StringComparison.OrdinalIgnoreCase) ||
+            terminal.TabsEditor.Tabs.Any(tab =>
+                string.Equals(tab.LiveStatus, "pending", StringComparison.OrdinalIgnoreCase)));
         var needsTopology = _preview?.TopologyAvailable != true;
 
         if (!needsDirectoryInfo && !needsTopology)
         {
-            var ready = terminals.Count(terminal => terminal.TabsEditor.HasWorkingDirectory);
+            var ready = terminals.Count(terminal => terminal.TabsEditor.IsWorkingDirectoryVerifiedLive);
             StatusText = terminals.Length == 0
                 ? "Review the selection, then save the workspace."
-                : $"Working directories ready for {ready} of {terminals.Length} terminal(s). Review the selection, then save the workspace.";
+                : $"Verified live directories for {ready} of {terminals.Length} terminal(s); saved fallbacks are marked. Review the selection, then save the workspace.";
             NotifySaveState();
             return;
         }
@@ -593,13 +594,13 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                 }
             }
 
-            var ready = terminals.Count(terminal => terminal.TabsEditor.HasWorkingDirectory);
+            var ready = terminals.Count(terminal => terminal.TabsEditor.IsWorkingDirectoryVerifiedLive);
             var topologyNote = _preview?.TopologyAvailable == true
                 ? ""
                 : " Monitor topology is still unavailable; save remains disabled.";
             StatusText = terminals.Count == 0
                 ? $"Review the selection, then save the workspace.{topologyNote}"
-                : $"Working directories ready for {ready} of {terminals.Count} terminal(s). Review the selection, then save the workspace.{topologyNote}";
+                : $"Verified live directories for {ready} of {terminals.Count} terminal(s); saved fallbacks are marked. Review the selection, then save the workspace.{topologyNote}";
             NotifySaveState();
             UpdateNewSetBox();
         }

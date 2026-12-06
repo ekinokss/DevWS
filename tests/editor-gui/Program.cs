@@ -49,6 +49,8 @@ internal static class Program
                 ("external session accessibility text is explicit", ExternalSessionAccessibility),
                 ("capture preview parses applications, groups and terminals", CapturePreviewModel),
                 ("capture terminals load configured tabs and directory suggestions", CaptureTerminalTabs),
+                ("capture managed live directories replace saved fallbacks", CaptureManagedLiveDirectories),
+                ("capture async discovery preserves manual path edits", CaptureAsyncManualEdits),
                 ("terminal tabs editor models an editable tab list", TerminalTabsEditing),
                 ("capture arguments preserve quoted values", CaptureArguments),
                 ("capture preview excludes owner-conflicted applications by default", CaptureOwnerConflict),
@@ -304,6 +306,93 @@ internal static class Program
         True(ambiguous.TabsEditor.SelectedSuggestion is null, "ambiguous candidates require a selection");
         Equal("", ambiguous.TabsEditor.WorkingDirectory, "ambiguous working directory empty");
         True(ambiguous.TabsEditor.DetectionText.Contains("Multiple", StringComparison.Ordinal), "ambiguous detection text");
+        return Task.CompletedTask;
+    }
+
+    private static Task CaptureManagedLiveDirectories()
+    {
+        const string json = """
+        {
+          "baseSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "topologyFingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "topologyAvailable": true,
+          "defaultSet": "main",
+          "sets": [{ "id": "main", "isDefault": true }],
+          "terminals": [
+            {
+              "hwnd": "hwnd:20", "title": "OC | Live project", "pid": 40, "managed": true,
+              "managedSetId": "main", "managedTerminalId": "live",
+              "defaultPath": "C:\\Live\\Project", "savedDefaultPath": "C:\\Saved\\Project",
+              "cwdStatus": "verified-live", "cwdReason": "tracked",
+              "defaultPathStatus": "verified-live", "defaultPathReason": "tracked",
+              "tabCount": 2, "tabs": [
+                { "command": "opencode", "args": [], "savedPath": "C:\\Saved\\Project",
+                  "livePath": "C:\\Live\\Project", "liveStatus": "verified-live", "liveSource": "Tracked" },
+                { "command": "", "args": [], "savedPath": "C:\\Saved\\Project",
+                  "livePath": "", "liveStatus": "saved-fallback", "liveSource": "Saved" }
+              ],
+              "activeTab": 0,
+              "rect": { "x": 0, "y": 0, "w": 500, "h": 400 },
+              "monitorLabel": "Left", "placement": "contained"
+            }
+          ]
+        }
+        """;
+
+        using var document = JsonDocument.Parse(json);
+        var preview = CapturePreviewData.Parse(document.RootElement);
+        var terminal = preview.Terminals[0];
+
+        Equal(@"C:\Live\Project", terminal.TabsEditor.WorkingDirectory, "live default path loaded");
+        Equal("verified-live", terminal.TabsEditor.WorkingDirectoryStatus, "live default status");
+        True(terminal.TabsEditor.IsWorkingDirectoryLiveDifferent, "live default differs from saved");
+        Equal("", terminal.TabsEditor.Tabs[0].PathOverride, "tab inheriting live default has no override");
+        Equal("verified-live", terminal.TabsEditor.Tabs[0].LiveStatus, "first tab live status");
+        True(terminal.TabsEditor.Tabs[0].PathStatusText.Contains("Verified live", StringComparison.Ordinal), "first tab labels verified live");
+        Equal(@"C:\Saved\Project", terminal.TabsEditor.Tabs[1].PathOverride, "saved fallback remains a tab override");
+        Equal("saved-fallback", terminal.TabsEditor.Tabs[1].LiveStatus, "second tab saved fallback status");
+        True(terminal.TabsEditor.Tabs[1].PathStatusText.Contains("Saved fallback", StringComparison.Ordinal), "second tab labels saved fallback");
+        Equal(@"C:\Saved\Project", terminal.TabsEditor.Snapshot()[1].PathOverride, "saved fallback survives snapshot");
+        return Task.CompletedTask;
+    }
+
+    private static Task CaptureAsyncManualEdits()
+    {
+        var editor = new TerminalTabsEditor(true, true, "Saved fallback.");
+        editor.Load(
+            new[]
+            {
+                new TerminalTabValue { SourceIndex = 0, Command = "opencode", SavedPath = @"C:\SavedA" },
+                new TerminalTabValue { SourceIndex = 1, Command = "", SavedPath = @"C:\SavedB" }
+            },
+            @"C:\SavedA",
+            0,
+            @"C:\SavedA",
+            "saved-fallback",
+            "live-unavailable");
+
+        editor.WorkingDirectory = @"C:\ManualCommon";
+        editor.Tabs[0].PathOverride = @"C:\ManualTab";
+
+        editor.ApplyDirectoryInfo(
+            "Verified live directory from the tracked terminal state.",
+            @"C:\LiveCommon",
+            Array.Empty<TerminalDirectorySuggestion>(),
+            "verified-live",
+            "tracked",
+            new[]
+            {
+                new CaptureTabDirectory { Index = 0, Path = @"C:\LiveA", SavedPath = @"C:\SavedA", Status = "verified-live", Source = "Tracked" },
+                new CaptureTabDirectory { Index = 1, Path = @"C:\LiveB", SavedPath = @"C:\SavedB", Status = "verified-live", Source = "Tracked" }
+            });
+
+        Equal(@"C:\ManualCommon", editor.WorkingDirectory, "manual working directory preserved");
+        Equal("manual", editor.WorkingDirectoryStatus, "manual working directory status preserved");
+        Equal(@"C:\ManualTab", editor.Tabs[0].PathOverride, "manual tab path preserved");
+        True(editor.Tabs[0].PathManuallyEdited, "manual tab path is marked");
+        Equal(@"C:\LiveB", editor.Tabs[1].PathOverride, "unmodified tab receives live path");
+        Equal("verified-live", editor.Tabs[1].LiveStatus, "unmodified tab live status applied");
+        True(editor.Tabs[1].PathStatusText.Contains("Verified live", StringComparison.Ordinal), "unmodified tab labels live path");
         return Task.CompletedTask;
     }
 

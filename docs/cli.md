@@ -39,6 +39,7 @@ to avoid surprises.
 | **Configuration + generated hotkeys** | no | yes | `bind`, `unbind`, `sync-hotkeys` |
 | **Layout capture** | reads window geometry | yes | `save-layout`, `save` |
 | **Lifecycle** | **yes** | no | `launch`, `focus` |
+| **Editor tooling** | launches the graphical editor | no | `editor` |
 | **Destructive** | **yes** | no | `reset`, `reset-terminal`, `reset-terminals` |
 
 A configuration-only command never launches, closes, focuses, moves or resizes a window
@@ -500,6 +501,20 @@ Regenerate generated hotkeys from config and reload them.
 
 ## Tools / diagnostics
 
+### `ws editor`
+
+Open the installed graphical workspace editor.
+
+- Launches `%LOCALAPPDATA%\DevWS\app\editor\DevWS.Editor.exe` at normal (Medium) integrity.
+- From an elevated terminal, the editor is handed to the interactive desktop shell; no
+  UAC prompt, helper console or manual privilege switch is used.
+- If the installed editor is already running, its window is brought to the foreground.
+- This is the graphical editor. `ws edit` remains the temporary-copy text editor.
+
+```powershell
+ws editor
+```
+
 ### `ws edit`
 
 Edit the workspace config safely (temporary copy + validation).
@@ -631,7 +646,7 @@ set-management commands.
 | `sets` | — | sets, add-set, clone-set, rename-set, remove-set, set-default |
 | `layout` | `ws layout` | save-layout, save, show-layout, set-geometry, reset-layout, layout-profile |
 | `hotkeys` | `ws hotkeys` | bind, unbind, bindings, sync-hotkeys |
-| `tools` | `ws tools` | edit, doctor, detect-app, monitors, reset, reset-terminals |
+| `tools` | `ws tools` | edit, editor, doctor, detect-app, monitors, reset, reset-terminals |
 
 ---
 

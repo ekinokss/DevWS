@@ -2827,13 +2827,21 @@ function Resolve-DevWSTrustedPowerShellPath {
 }
 
 function Get-DevWSProcessIntegrityLevel {
-    # Current-process token integrity label, read DIRECTLY from the process
-    # token through the native layer (TokenIntegrityLevel -> SID). No external
+    # Process token integrity label, read DIRECTLY from the process token
+    # through the native layer (TokenIntegrityLevel -> SID). No external
     # identity tool or other executable is involved, and there is no PATH,
     # module or command discovery: the helper is safe to call from a High
     # security context. Host-integrity expectations: normal CLI/coordinator =>
     # Medium, broker/workers => High. An unreadable label resolves to Unknown,
     # never a guessed level.
+    #
+    # -ProcessHandle inspects another process while leaving the default
+    # (current process) behavior unchanged. Callers must supply a handle they
+    # already own; this helper never opens a process by id.
+    param(
+        [IntPtr]$ProcessHandle = [IntPtr]::Zero
+    )
+
     $sid = $null
     $name = 'Unknown'
 
@@ -2841,8 +2849,14 @@ function Get-DevWSProcessIntegrityLevel {
         Initialize-DevWSPrivilegeNativeRuntime
 
         $token = [IntPtr]::Zero
+        $targetHandle = if ($ProcessHandle -ne [IntPtr]::Zero) {
+            $ProcessHandle
+        }
+        else {
+            [DevWSPrivilegeNative]::GetCurrentProcess()
+        }
 
-        if ([DevWSPrivilegeNative]::OpenProcessToken([DevWSPrivilegeNative]::GetCurrentProcess(), [uint32]0x0008, [ref]$token)) {
+        if ([DevWSPrivilegeNative]::OpenProcessToken($targetHandle, [uint32]0x0008, [ref]$token)) {
             try {
                 $needed = 0
                 [void][DevWSPrivilegeNative]::GetTokenInformation($token, 25, [IntPtr]::Zero, 0, [ref]$needed)

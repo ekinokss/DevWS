@@ -50,6 +50,8 @@ elseif ($captureFastMode -eq "cwd") {
     . (Join-Path $LibDir "devws-paths.ps1")
     . (Join-Path $LibDir "devws-config.ps1")
     . (Join-Path $LibDir "devws-native.ps1")
+    . (Join-Path $LibDir "devws-cwd-paths.ps1")
+    . (Join-Path $LibDir "devws-cwd.ps1")
     . (Join-Path $LibDir "devws-monitor.ps1")
     . (Join-Path $LibDir "devws-desktop-capture.ps1")
     . (Join-Path $LibDir "devws-help.ps1")
@@ -3741,7 +3743,9 @@ try {
                             isOpenCode    = [bool]$suggestion.isOpenCode
                             suggestedPath = [string]$suggestion.suggestedPath
                             cwdStatus     = [string]$suggestion.cwdStatus
+                            cwdReason     = [string]$suggestion.cwdReason
                             cwdCandidates = @($suggestion.cwdCandidates)
+                            tabCwd        = @($suggestion.tabCwd)
                         }) | Out-Null
                     }
 
@@ -4196,6 +4200,11 @@ try {
         "sync-hotkeys" {
             Assert-DevWSNoExtraArguments -CommandName "ws sync-hotkeys" -Usage "ws sync-hotkeys" -FirstArgument $Arg1 -RemainingArguments @($Remaining)
             Invoke-DevWSSyncHotkeys
+        }
+
+        "editor" {
+            Assert-DevWSNoExtraArguments -CommandName "ws editor" -Usage "ws editor" -FirstArgument $Arg1 -RemainingArguments @($Remaining)
+            Invoke-DevWSEditorApp
         }
 
         "edit" {
