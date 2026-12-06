@@ -370,20 +370,21 @@ public sealed class CaptureTerminalRow : ObservableObject
             _tabsEditor.AddShellTab();
         }
 
-        if (!string.IsNullOrWhiteSpace(SuggestedPath))
+        var initialStatus = string.IsNullOrWhiteSpace(DefaultPathStatus) ? CwdStatus : DefaultPathStatus;
+        var canApplySuggestion = string.Equals(initialStatus, "verified-live", StringComparison.Ordinal) ||
+                                 string.Equals(initialStatus, "detected", StringComparison.Ordinal);
+
+        if (canApplySuggestion && !string.IsNullOrWhiteSpace(SuggestedPath))
         {
             var suggestion = _tabsEditor.SuggestedDirectories.FirstOrDefault(candidate =>
                 string.Equals(candidate.Path, SuggestedPath, StringComparison.OrdinalIgnoreCase));
-            _tabsEditor.SetInitialDirectory(
-                SuggestedPath,
-                string.IsNullOrWhiteSpace(DefaultPathStatus) ? CwdStatus : DefaultPathStatus,
-                suggestion);
+            _tabsEditor.SetInitialDirectory(SuggestedPath, initialStatus, suggestion);
         }
-        else if (_tabsEditor.SuggestedDirectories.Count == 1)
+        else if (canApplySuggestion && _tabsEditor.SuggestedDirectories.Count == 1)
         {
             _tabsEditor.SetInitialDirectory(
                 _tabsEditor.SuggestedDirectories[0].Path,
-                string.IsNullOrWhiteSpace(DefaultPathStatus) ? CwdStatus : DefaultPathStatus,
+                initialStatus,
                 _tabsEditor.SuggestedDirectories[0]);
         }
     }
