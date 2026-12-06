@@ -3584,6 +3584,123 @@ try {
         Assert-True ($null -eq (Get-DevWSAppWindowHandling -Item (New-TerminalDefinition -Id "term"))) "terminals have no window handling"
     }
 
+    Test-Case "managedWindows validates independent child definitions and matching markers" {
+        $app = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $app["managedWindows"] = @(
+            [pscustomobject][ordered]@{
+                id         = "work"
+                name       = "Work"
+                enabled    = $true
+                titleMatch = [pscustomobject][ordered]@{ kind = "contains"; value = "[Work]" }
+                layout     = [pscustomobject][ordered]@{ x = 0; y = 0; w = 900; h = 700 }
+            },
+            [pscustomobject][ordered]@{
+                id     = "docs"
+                name   = "Docs"
+                layout = [pscustomobject][ordered]@{ x = 900; y = 0; w = 900; h = 700 }
+            }
+        )
+        $app["newWindowArgs"] = @("-new-window", "about:blank")
+        $config = ConvertTo-TestConfig -Windows @($app)
+        Assert-DevWSConfig -Config $config -Source "test"
+        Assert-Equal "managedWindows" (Get-DevWSAppWindowHandling -Item $config.sets[0].windows[0]) "policy round-trips"
+        Assert-Equal 2 (@(Get-DevWSManagedWindows -Item $config.sets[0].windows[0]).Count) "children round-trip"
+        Assert-Equal 2 (@(Get-DevWSManagedWindowItems -App $config.sets[0].windows[0]).Count) "children flatten to stable pseudo-items"
+        Assert-Equal "firefox/work" ([string]@(Get-DevWSManagedWindowItems -App $config.sets[0].windows[0])[0].id) "child identity is parent/child"
+
+        $dedicated = New-TestWindowHandlingApp -Id "firefox" -InstanceMode "dedicated" -WindowHandling "managedWindows"
+        $dedicated["managedWindows"] = @($app.managedWindows[0])
+        Assert-Throws {
+            Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($dedicated)) -Source "test"
+        } "requires 'instanceMode' 'shared'" "managed windows require shared mode"
+
+        $noChildren = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        Assert-Throws {
+            Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($noChildren)) -Source "test"
+        } "non-empty 'managedWindows'" "managed windows require children"
+
+        $badRegex = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $badRegex["managedWindows"] = @(
+            [pscustomobject]@{
+                id         = "work"
+                name       = "Work"
+                titleMatch = [pscustomobject]@{ kind = "regex"; value = "[" }
+                layout     = [pscustomobject]@{ x = 0; y = 0; w = 900; h = 700 }
+            }
+        )
+        Assert-Throws {
+            Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($badRegex)) -Source "test"
+        } "valid regular expression" "invalid regular expressions are rejected"
+
+        $singleWithChildren = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "single"
+        $singleWithChildren["managedWindows"] = @($app.managedWindows[0])
+        Assert-Throws {
+            Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($singleWithChildren)) -Source "test"
+        } "windowHandling" "managed children are policy-bound"
+    }
+
+    Test-Case "managedWindows selection is marker-first and fails closed on ambiguity" {
+        $app = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $app["managedWindows"] = @(
+            [pscustomobject]@{ id = "work"; name = "Work"; titleMatch = [pscustomobject]@{ kind = "contains"; value = "[Work]" }; layout = [pscustomobject]@{ x = 0; y = 0; w = 800; h = 600 } },
+            [pscustomobject]@{ id = "docs"; name = "Docs"; titleMatch = [pscustomobject]@{ kind = "contains"; value = "[Docs]" }; layout = [pscustomobject]@{ x = 800; y = 0; w = 800; h = 600 } }
+        )
+        $app = (ConvertTo-TestConfig -Windows @($app)).sets[0].windows[0]
+
+        $work = New-TestGroupWindow -Hwnd 11 -ProcessId 900
+        $work.title = "Mozilla Firefox [Work]"
+        $docs = New-TestGroupWindow -Hwnd 12 -ProcessId 900
+        $docs.title = "Mozilla Firefox [Docs]"
+
+        $selection = Resolve-DevWSManagedWindowSelection -Probed @($work, $docs) -SetId "main" -ItemId "firefox" -App $app
+        Assert-Equal "ok" ([string]$selection.Status) "two marked windows resolve"
+        Assert-Equal 11 ([long]@($selection.Windows | Where-Object { $_.WindowId -eq "work" })[0].Hwnd) "work marker selects exact hwnd"
+        Assert-Equal 12 ([long]@($selection.Windows | Where-Object { $_.WindowId -eq "docs" })[0].Hwnd) "docs marker selects exact hwnd"
+
+        $duplicate = New-TestGroupWindow -Hwnd 13 -ProcessId 900
+        $duplicate.title = "Mozilla Firefox [Work]"
+        $ambiguous = Resolve-DevWSManagedWindowSelection -Probed @($work, $duplicate) -SetId "main" -ItemId "firefox" -App $app
+        Assert-Equal "ambiguous" ([string]$ambiguous.Status) "duplicate marker is ambiguous"
+        Assert-Equal 0 ([int]$ambiguous.PresentCount) "ambiguous selection resolves nothing"
+
+        $unmarkedApp = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $unmarkedApp["managedWindows"] = @(
+            [pscustomobject]@{ id = "one"; name = "One"; layout = [pscustomobject]@{ x = 0; y = 0; w = 800; h = 600 } },
+            [pscustomobject]@{ id = "two"; name = "Two"; layout = [pscustomobject]@{ x = 800; y = 0; w = 800; h = 600 } }
+        )
+        $unmarkedApp = (ConvertTo-TestConfig -Windows @($unmarkedApp)).sets[0].windows[0]
+        $unmarked = Resolve-DevWSManagedWindowSelection -Probed @($work, $docs) -SetId "main" -ItemId "firefox" -App $unmarkedApp
+        Assert-Equal "ambiguous" ([string]$unmarked.Status) "two unmarked windows are never paired by order"
+
+        $oneUnmarked = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $oneUnmarked["managedWindows"] = @(
+            [pscustomobject]@{ id = "only"; name = "Only"; layout = [pscustomobject]@{ x = 0; y = 0; w = 800; h = 600 } }
+        )
+        $oneUnmarked = (ConvertTo-TestConfig -Windows @($oneUnmarked)).sets[0].windows[0]
+        $single = Resolve-DevWSManagedWindowSelection -Probed @($work) -SetId "main" -ItemId "firefox" -App $oneUnmarked
+        Assert-Equal "ok" ([string]$single.Status) "one unmarked definition and one window resolve"
+        Assert-Equal 11 ([long]$single.Windows[0].Hwnd) "single unmarked window identity"
+
+        $owned = New-TestGroupWindow -Hwnd 14 -ProcessId 900 -OwnerKey "main/other"
+        $owned.title = "Mozilla Firefox [Work]"
+        $conflict = Resolve-DevWSManagedWindowSelection -Probed @($owned) -SetId "main" -ItemId "firefox" -App $app
+        Assert-Equal "conflict" ([string]$conflict.Status) "owned window is a conflict"
+    }
+
+    Test-Case "managedWindows expand into independent lifecycle placements" {
+        $app = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $app["managedWindows"] = @(
+            [pscustomobject]@{ id = "work"; name = "Work"; layout = [pscustomobject]@{ x = 0; y = 0; w = 800; h = 600 } },
+            [pscustomobject]@{ id = "docs"; name = "Docs"; layout = [pscustomobject]@{ x = 800; y = 0; w = 800; h = 600 } }
+        )
+        $config = ConvertTo-TestConfig -Windows @($app)
+        $plan = New-DevWSLifecycleLayoutPlan -Config $config -SetId "main"
+        Assert-Equal 2 (@($plan.Items).Count) "two child placements"
+        Assert-Equal "firefox/work" ([string]@($plan.Items)[0].ItemId) "first child placement id"
+        Assert-Equal 800 ([int]@($plan.Items)[1].Layout.w) "second child independent width"
+        Assert-True (@($plan.Items | Where-Object { [string]$_.ItemId -eq "firefox" }).Count -eq 0) "container never gets a rectangle"
+    }
+
     Test-Case "externalSession requires shared and malformed values are rejected before any write" {
         $dedicated = New-TestWindowHandlingApp -InstanceMode "dedicated"
         $message = Get-ThrownMessage { Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($dedicated)) -Source "test" }
@@ -8967,7 +9084,7 @@ public sealed class DevWSPhase61BFakeTabCollection
 
         Assert-Throws {
             Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
-        } "application-managed" "independent multi-window placement is refused"
+        } "managed windows" "independent multi-window placement is refused"
         Assert-Equal $before (Get-DevWSFileSha256 -Path $target) "refused multi-window placement leaves config unchanged"
     }
 
@@ -11550,7 +11667,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
             "launch", "focus", "list", "show", "status", "save", "save-layout", "show-layout", "capture-desktop",
             "enable", "disable", "remove",
             "add-terminal", "clone-terminal", "set-path", "set-command",
-            "add-app", "clone-app", "set-launch", "set-match", "set-app-args", "set-instance-mode",
+            "add-app", "add-window", "set-window", "clone-app", "set-launch", "set-match", "set-app-args", "set-instance-mode",
             "rename", "edit", "editor",
             "set-geometry", "reset-layout", "layout-profile",
             "sets", "add-set", "clone-set", "rename-set", "remove-set", "set-default",
@@ -16335,7 +16452,7 @@ public static class DevWSAppCandidateTestWindow
             "launch", "focus", "list", "show", "status", "save", "save-layout", "show-layout", "capture-desktop",
             "enable", "disable", "remove",
             "add-terminal", "clone-terminal", "set-path", "set-command",
-            "add-app", "clone-app", "set-launch", "set-match", "set-app-args", "set-instance-mode",
+            "add-app", "add-window", "set-window", "clone-app", "set-launch", "set-match", "set-app-args", "set-instance-mode",
             "rename", "edit", "editor",
             "set-geometry", "reset-layout", "layout-profile",
             "sets", "add-set", "clone-set", "rename-set", "remove-set", "set-default",

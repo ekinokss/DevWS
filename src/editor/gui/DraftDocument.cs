@@ -33,6 +33,13 @@ public sealed record RelativeRectValues(double X, double Y, double W, double H);
 
 public sealed record RelativeAnchorInfo(string Identity, string? Instance, string Basis);
 
+public sealed record ManagedWindowState(
+    string WindowId,
+    string Name,
+    bool Enabled,
+    string TitleMatchKind,
+    string TitleMatchValue);
+
 public sealed class DraftDocument
 {
     private JsonObject _root;
@@ -470,6 +477,85 @@ public sealed class DraftDocument
         item["activeTab"] = Math.Clamp(activeTabIndex, 0, newTabs.Count - 1);
     }
 
+    public IReadOnlyList<ManagedWindowState> GetManagedWindows(string appId)
+    {
+        var app = FindItem(_root, _setId, appId);
+        var result = new List<ManagedWindowState>();
+
+        if (app["managedWindows"] is not JsonArray managedWindows)
+        {
+            return result;
+        }
+
+        foreach (var node in managedWindows)
+        {
+            if (node is not JsonObject window)
+            {
+                continue;
+            }
+
+            var titleMatch = window["titleMatch"] as JsonObject;
+            result.Add(new ManagedWindowState(
+                window["id"]?.GetValue<string>() ?? "",
+                window["name"]?.GetValue<string>() ?? "",
+                window["enabled"] is null || window["enabled"]!.GetValue<bool>(),
+                titleMatch?["kind"]?.GetValue<string>() ?? "contains",
+                titleMatch?["value"]?.GetValue<string>() ?? ""));
+        }
+
+        return result;
+    }
+
+    public void SetManagedWindowMetadata(
+        string appId,
+        string windowId,
+        string name,
+        bool enabled,
+        string titleMatchKind,
+        string titleMatchValue)
+    {
+        var app = FindItem(_root, _setId, appId);
+
+        if (app["managedWindows"] is not JsonArray managedWindows)
+        {
+            throw new EditorException("draft-invalid", $"Application '{appId}' has no managed windows.");
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw new EditorException("draft-invalid", "A managed window requires a non-empty name.");
+        }
+
+        foreach (var node in managedWindows)
+        {
+            if (node is not JsonObject window ||
+                !string.Equals(window["id"]?.GetValue<string>(), windowId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            window["name"] = name.Trim();
+            window["enabled"] = enabled;
+
+            if (string.IsNullOrWhiteSpace(titleMatchValue))
+            {
+                window.Remove("titleMatch");
+            }
+            else
+            {
+                window["titleMatch"] = new JsonObject
+                {
+                    ["kind"] = string.IsNullOrWhiteSpace(titleMatchKind) ? "contains" : titleMatchKind.Trim().ToLowerInvariant(),
+                    ["value"] = titleMatchValue.Trim()
+                };
+            }
+
+            return;
+        }
+
+        throw new EditorException("item-not-found", $"Application '{appId}' has no managed window '{windowId}'.");
+    }
+
     public void RevertItem(string itemId)
     {
         var item = FindItem(_root, _setId, itemId);
@@ -479,6 +565,7 @@ public sealed class DraftDocument
         RestoreProperty(item, baselineItem, "layout");
         RestoreProperty(item, baselineItem, "layoutMode");
         RestoreProperty(item, baselineItem, "layoutRelative");
+        RestoreProperty(item, baselineItem, "managedWindows");
 
         if (string.Equals(item["type"]?.GetValue<string>(), "terminal", StringComparison.Ordinal))
         {
@@ -564,6 +651,7 @@ public sealed class DraftDocument
             if (!JsonEquals(item["layout"], baselineItem["layout"]) ||
                 !JsonEquals(item["layoutMode"], baselineItem["layoutMode"]) ||
                 !JsonEquals(item["layoutRelative"], baselineItem["layoutRelative"]) ||
+                !JsonEquals(item["managedWindows"], baselineItem["managedWindows"]) ||
                 !JsonEquals(item["path"], baselineItem["path"]) ||
                 !JsonEquals(item["tabs"], baselineItem["tabs"]) ||
                 !JsonEquals(item["activeTab"], baselineItem["activeTab"]))
@@ -598,6 +686,16 @@ public sealed class DraftDocument
             new Regex($@"^/sets/{targetIndex}/windows/\d+/layoutRelative/monitor/(identity|instance)$", RegexOptions.CultureInvariant),
             new Regex($@"^/sets/{targetIndex}/windows/\d+/layoutRelative/basis$", RegexOptions.CultureInvariant),
             new Regex($@"^/sets/{targetIndex}/windows/\d+/layoutRelative/rect/(x|y|w|h)$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/managedWindows$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/managedWindows/\d+/(name|enabled)$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/managedWindows/\d+/titleMatch( \(presence\))?$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/managedWindows/\d+/titleMatch/(kind|value)( \(presence\))?$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/managedWindows/\d+/layout/(x|y|w|h)$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/managedWindows/\d+/layoutMode( \(presence\))?$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/managedWindows/\d+/layoutRelative( \(presence\))?$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/managedWindows/\d+/layoutRelative/monitor/(identity|instance)$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/managedWindows/\d+/layoutRelative/basis$", RegexOptions.CultureInvariant),
+            new Regex($@"^/sets/{targetIndex}/windows/\d+/managedWindows/\d+/layoutRelative/rect/(x|y|w|h)$", RegexOptions.CultureInvariant),
             new Regex($@"^/sets/{targetIndex}/layoutProfiles/\d+/layouts/[^/]+/(x|y|w|h)$", RegexOptions.CultureInvariant),
             new Regex($@"^/sets/{targetIndex}/windows/\d+/path$", RegexOptions.CultureInvariant),
             new Regex($@"^/sets/{targetIndex}/windows/\d+/activeTab$", RegexOptions.CultureInvariant),
@@ -649,6 +747,21 @@ public sealed class DraftDocument
             return false;
         }
 
+        var itemIds = new List<string> { itemId };
+
+        if (FindItem(_root, _setId, itemId)["managedWindows"] is JsonArray managedWindows)
+        {
+            foreach (var node in managedWindows)
+            {
+                var childId = (node as JsonObject)?["id"]?.GetValue<string>();
+
+                if (!string.IsNullOrWhiteSpace(childId))
+                {
+                    itemIds.Add($"{itemId}/{childId}");
+                }
+            }
+        }
+
         for (var index = 0; index < Math.Min(rootProfiles.Count, baselineProfiles.Count); index++)
         {
             if (rootProfiles[index] is not JsonObject rootProfile ||
@@ -665,17 +778,20 @@ public sealed class DraftDocument
                 continue;
             }
 
-            var rootKey = FindPropertyKey(rootLayouts, itemId);
-            var baselineKey = FindPropertyKey(baselineLayouts, itemId);
-
-            if (rootKey is null || baselineKey is null)
+            foreach (var profileItemId in itemIds)
             {
-                continue;
-            }
+                var rootKey = FindPropertyKey(rootLayouts, profileItemId);
+                var baselineKey = FindPropertyKey(baselineLayouts, profileItemId);
 
-            if (!JsonEquals(rootLayouts[rootKey], baselineLayouts[baselineKey]))
-            {
-                return true;
+                if (rootKey is null || baselineKey is null)
+                {
+                    continue;
+                }
+
+                if (!JsonEquals(rootLayouts[rootKey], baselineLayouts[baselineKey]))
+                {
+                    return true;
+                }
             }
         }
 
@@ -921,12 +1037,17 @@ public sealed class DraftDocument
         var item = FindItem(_root, _setId, itemId);
         var handling = item["windowHandling"]?.GetValue<string>();
 
-        if (string.Equals(handling, "externalSession", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(handling, "externalSession", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(handling, "managedWindows", StringComparison.OrdinalIgnoreCase))
         {
             throw new EditorException(
                 "external-session-geometry",
-                $"Item '{itemId}' is an external-session application; DevWS does not control its window geometry.",
-                details: "External session — window positions are controlled by the application. Stored fallback/profile rectangles are compatibility data only.");
+                string.Equals(handling, "managedWindows", StringComparison.OrdinalIgnoreCase)
+                    ? $"Application '{itemId}' is a managed-windows container; edit one of its child windows instead."
+                    : $"Item '{itemId}' is an external-session application; DevWS does not control its window geometry.",
+                details: string.Equals(handling, "managedWindows", StringComparison.OrdinalIgnoreCase)
+                    ? "Select a managed child window to edit its independent geometry."
+                    : "External session — window positions are controlled by the application. Stored fallback/profile rectangles are compatibility data only.");
         }
     }
 
@@ -945,6 +1066,30 @@ public sealed class DraftDocument
                 string.Equals(item["id"]?.GetValue<string>(), itemId, StringComparison.OrdinalIgnoreCase))
             {
                 return item;
+            }
+        }
+
+        if (TrySplitManagedItemId(itemId, out var parentId, out var childId))
+        {
+            foreach (var node in windows)
+            {
+                if (node is not JsonObject parent ||
+                    !string.Equals(parent["id"]?.GetValue<string>(), parentId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (parent["managedWindows"] is JsonArray managedWindows)
+                {
+                    foreach (var childNode in managedWindows)
+                    {
+                        if (childNode is JsonObject child &&
+                            string.Equals(child["id"]?.GetValue<string>(), childId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return child;
+                        }
+                    }
+                }
             }
         }
 
@@ -987,9 +1132,49 @@ public sealed class DraftDocument
                     return item;
                 }
             }
+
+            if (TrySplitManagedItemId(itemId, out var parentId, out var childId))
+            {
+                foreach (var node in windows)
+                {
+                    if (node is not JsonObject parent ||
+                        !string.Equals(parent["id"]?.GetValue<string>(), parentId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (parent["managedWindows"] is JsonArray managedWindows)
+                    {
+                        foreach (var childNode in managedWindows)
+                        {
+                            if (childNode is JsonObject child &&
+                                string.Equals(child["id"]?.GetValue<string>(), childId, StringComparison.OrdinalIgnoreCase))
+                            {
+                                return child;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         throw new EditorException("item-not-found", $"The set does not contain item '{itemId}'.");
+    }
+
+    private static bool TrySplitManagedItemId(string itemId, out string parentId, out string childId)
+    {
+        var separator = itemId.IndexOf('/');
+
+        if (separator <= 0 || separator >= itemId.Length - 1)
+        {
+            parentId = "";
+            childId = "";
+            return false;
+        }
+
+        parentId = itemId[..separator];
+        childId = itemId[(separator + 1)..];
+        return true;
     }
 
     private static JsonObject? FindProfile(JsonObject set, string profileId)

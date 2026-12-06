@@ -333,6 +333,14 @@ application id). Every application has an explicit instance mode:
 - `dedicated` — the application belongs to one set and DevWS owns its window;
 - `shared` — one eligible window is deliberately reused across sets.
 
+Window handling is chosen separately:
+
+- `single` (default) — DevWS restores one matched window;
+- `externalSession` — the application keeps its own arrangement; DevWS only ensures it is running;
+- `managedWindows` — DevWS defines named child windows for the same shared application. Each child has its own geometry, inclusion flag and optional persistent title marker supplied by the application or an existing browser extension. A missing child is created through the configured new-window arguments; unrelated windows are never closed or rearranged, and ambiguous identity is refused rather than resolved by enumeration order or changing page titles.
+
+Capturing multiple windows of one application defaults to `managedWindows`; the editor exposes each child on the monitor canvas and in the inspector. Existing Firefox definitions keep their current policy until changed explicitly.
+
 DevWS never guesses: an ambiguous match is refused rather than resolved by a heuristic.
 
 ## Capturing layout
@@ -365,6 +373,10 @@ The packaged v0.4.0 setup includes a native WPF layout editor at
 `%LOCALAPPDATA%\DevWS\app\editor\DevWS.Editor.exe`. It is part of the **packaged**
 installation only; an ordinary source-layout installation does not include it, and no Start
 Menu shortcut is created. Run it at normal integrity — the editor refuses to start elevated.
+For a `managedWindows` application, the editor shows the policy container plus each child
+window as its own selectable item. Child names, persistent title markers, inclusion flags,
+geometry, relative intent and profile entries are edited independently; the container itself
+has no draggable rectangle.
 `ws editor` resolves the installed executable, starts it at normal integrity from either a
 normal or an elevated terminal, and focuses the existing window instead of opening a second
 instance.

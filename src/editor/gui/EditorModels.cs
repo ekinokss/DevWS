@@ -233,6 +233,11 @@ public sealed class ProjectedItem
     public int TabCount { get; init; }
     public IReadOnlyList<TerminalTabValue> Tabs { get; init; } = Array.Empty<TerminalTabValue>();
     public int ActiveTabIndex { get; init; }
+    public string ManagedParentId { get; init; } = "";
+    public string ManagedWindowId { get; init; } = "";
+    public string ManagedWindowName { get; init; } = "";
+    public string TitleMatchKind { get; init; } = "";
+    public string TitleMatchValue { get; init; } = "";
 
     public string Display => $"{ItemId}  [{Type}]  {Source}  {(GeometryControlledByApp ? "external session (application-controlled)" : Rect?.Display ?? "no verified rectangle")}";
     public override string ToString() => Display;
@@ -329,7 +334,12 @@ public sealed class ProjectedItem
             Args = JsonText.StringArray(element, "args"),
             TabCount = JsonText.Int(element, "tabCount"),
             Tabs = tabs.ToArray(),
-            ActiveTabIndex = JsonText.Int(element, "activeTab")
+            ActiveTabIndex = JsonText.Int(element, "activeTab"),
+            ManagedParentId = JsonText.String(element, "managedParentId"),
+            ManagedWindowId = JsonText.String(element, "managedWindowId"),
+            ManagedWindowName = JsonText.String(element, "managedWindowName"),
+            TitleMatchKind = JsonText.String(element, "titleMatchKind"),
+            TitleMatchValue = JsonText.String(element, "titleMatchValue")
         };
     }
 }

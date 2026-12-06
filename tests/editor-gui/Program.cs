@@ -40,6 +40,8 @@ internal static class Program
                 ("fake save refusal is structured", FakeSaveRefusal),
                 ("fake graceful shutdown exits child", FakeGracefulShutdown),
                 ("real backend round trip and non-mutation", RealBackendRoundTrip),
+                ("real backend switches an app to managed windows", RealBackendManagedPolicySwitch),
+                ("real backend projects managed window container and children", RealBackendManagedProjection),
                 ("real backend validate and convert are read-only", RealBackendValidateConvert),
                 ("view model loads sets, monitors, items, warnings", ViewModelLoadAndSelection),
                 ("view model terminal inspector edits tabs in the draft", ViewModelTerminalTabs),
@@ -55,6 +57,9 @@ internal static class Program
                 ("capture arguments preserve quoted values", CaptureArguments),
                 ("capture preview excludes owner-conflicted applications by default", CaptureOwnerConflict),
                 ("capture preserves compatible window-management policy", CaptureManagementPolicy),
+                ("capture retains managed-window identity, names and markers", CaptureManagedWindowPolicy),
+                ("draft edits managed child geometry and metadata independently", DraftManagedWindowEditing),
+                ("managed window container and child items expose independent identity", ManagedWindowPresentation),
                 ("editor item cards expose friendly names and terminal launch details", EditorItemPresentation),
                 ("view model rejects revision mismatch", ViewModelRevisionMismatch),
                 ("view model recovers from malformed config", ViewModelMalformedConfigRecovery),
@@ -193,10 +198,13 @@ internal static class Program
         Equal(2, application.Windows.Count, "window count");
         Equal(10, application.Windows[0].Pid, "window pid");
         True(application.Include, "unowned app included by default");
-        True(application.AppManaged, "multi-window app uses application-managed windows");
+        Equal(2, application.ManagedWindows.Count, "managed window rows initialized");
+        Equal("Window 1", application.ManagedWindows[0].Name, "first managed window name");
         application.ApplyTargetPolicy(null);
-        True(application.AppManaged, "new workspace keeps application-managed default");
+        True(application.ManageWindows, "new workspace defaults to managed windows");
+        Equal("managedWindows", application.WindowHandling, "multi-window payload handling");
         True(!application.RestorePositionAvailable, "multi-window restore position is not offered");
+        True(application.ManageWindowsAvailable, "managed-window option remains available");
         True(application.AppManagedAvailable, "application-managed option remains available");
         Equal("Existing in main", application.ExistingText, "existing app display");
         True(application.PlacementText.Contains("Left", StringComparison.Ordinal), "monitor display");
@@ -570,6 +578,159 @@ internal static class Program
         return Task.CompletedTask;
     }
 
+    private static Task CaptureManagedWindowPolicy()
+    {
+        const string json = """
+        {
+          "baseSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "topologyFingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "topologyAvailable": true,
+          "defaultSet": "main",
+          "suggestedSetId": "captured-desktop",
+          "sets": [{ "id": "main", "isDefault": true, "itemCount": 2 }],
+          "applications": [{
+            "candidateId": "app:firefox",
+            "processName": "firefox.exe",
+            "processPath": "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+            "displayName": "firefox",
+            "windows": [
+              { "hwnd": "hwnd:31", "pid": 300, "title": "Mozilla Firefox [Work]",
+                "rect": { "x": 0, "y": 0, "w": 800, "h": 600 },
+                "monitorLabel": "Left", "placement": "contained", "ownerKey": "", "ownerError": "" },
+              { "hwnd": "hwnd:32", "pid": 300, "title": "Mozilla Firefox [Docs]",
+                "rect": { "x": 820, "y": 0, "w": 800, "h": 600 },
+                "monitorLabel": "Left", "placement": "contained", "ownerKey": "", "ownerError": "" }
+            ],
+            "existing": [{
+              "setId": "main", "itemId": "firefox", "windowHandling": "managedWindows", "instanceMode": "shared",
+              "managedWindows": [
+                { "id": "work", "name": "Work", "enabled": true, "titleMatch": { "kind": "contains", "value": "[Work]" } },
+                { "id": "docs", "name": "Docs", "enabled": true, "titleMatch": { "kind": "contains", "value": "[Docs]" } }
+              ]
+            }]
+          }],
+          "terminals": []
+        }
+        """;
+
+        using var document = JsonDocument.Parse(json);
+        var preview = CapturePreviewData.Parse(document.RootElement);
+        var application = preview.Applications[0];
+        application.ApplyTargetPolicy("main");
+
+        True(application.ManageWindows, "existing managed-window policy is retained");
+        Equal("managedWindows", application.WindowHandling, "managed payload handling");
+        True(application.ManageWindowsAvailable, "managed windows remain selectable");
+        True(!application.RestorePositionAvailable, "single-window policy is locked out");
+        Equal(2, application.ManagedWindows.Count, "managed rows loaded");
+        Equal("work", application.ManagedWindows[0].ExistingWindowId, "existing child identity retained");
+        Equal("Work", application.ManagedWindows[0].Name, "existing child name retained");
+        Equal("[Work]", application.ManagedWindows[0].TitleMatchValue, "title marker retained");
+        Equal("Docs", application.ManagedWindows[1].Name, "second child name retained");
+
+        foreach (var window in application.ManagedWindows)
+        {
+            window.Included = false;
+        }
+
+        True(!application.CanSaveRow, "at least one managed window is required");
+
+        application.ManagedWindows[0].Included = true;
+        True(application.CanSaveRow, "one included managed window is enough");
+
+        application.ManagedWindows[0].Name = "";
+        True(!application.CanSaveRow, "included managed windows require names");
+        return Task.CompletedTask;
+    }
+
+    private static Task DraftManagedWindowEditing()
+    {
+        const string json = """
+        {
+          "version": 3,
+          "defaultSet": "main",
+          "bindings": [],
+          "sets": [{
+            "id": "main",
+            "windows": [{
+              "id": "firefox", "type": "app", "enabled": true,
+              "instanceMode": "shared", "windowHandling": "managedWindows",
+              "match": { "kind": "exe", "value": "firefox.exe" },
+              "launch": { "kind": "exe", "value": "C:\\firefox.exe", "args": [] },
+              "layout": { "x": 0, "y": 0, "w": 800, "h": 600 },
+              "managedWindows": [
+                { "id": "work", "name": "Work", "enabled": true,
+                  "titleMatch": { "kind": "contains", "value": "[Work]" },
+                  "layout": { "x": 0, "y": 0, "w": 800, "h": 600 } },
+                { "id": "docs", "name": "Docs", "enabled": true,
+                  "layout": { "x": 800, "y": 0, "w": 800, "h": 600 } }
+              ]
+            }]
+          }]
+        }
+        """;
+
+        using var document = JsonDocument.Parse(json);
+        var draft = DraftDocument.Create(document.RootElement, new string('a', 64), null, "main");
+        Equal(new RectInfo(0, 0, 800, 600), draft.GetAbsoluteLayout("firefox/work"), "child absolute layout");
+        Equal(2, draft.GetManagedWindows("firefox").Count, "managed window list");
+
+        draft.SetAbsoluteLayout("firefox/work", new RectInfo(10, 20, 900, 700));
+        draft.SetManagedWindowMetadata("firefox", "docs", "Docs 2", false, "regex", "\\[Docs\\]");
+        Equal(new RectInfo(10, 20, 900, 700), draft.GetAbsoluteLayout("firefox/work"), "child geometry edited");
+        var docs = draft.GetManagedWindows("firefox").Single(window => window.WindowId == "docs");
+        Equal("Docs 2", docs.Name, "child name edited");
+        True(!docs.Enabled, "child inclusion edited");
+        Equal("regex", docs.TitleMatchKind, "child marker kind edited");
+        var violations = draft.ValidateMutationScope();
+        Equal(0, violations.Count, "managed child edits stay scoped: " + string.Join(" | ", violations));
+        True(draft.IsDirty, "managed child edits dirty the draft");
+
+        draft.RevertItem("firefox");
+        Equal(new RectInfo(0, 0, 800, 600), draft.GetAbsoluteLayout("firefox/work"), "revert restores child geometry");
+        Equal("Docs", draft.GetManagedWindows("firefox").Single(window => window.WindowId == "docs").Name, "revert restores child metadata");
+        True(!draft.IsDirty, "revert restores clean state");
+        return Task.CompletedTask;
+    }
+
+    private static Task ManagedWindowPresentation()
+    {
+        const string containerJson = """
+        {
+          "itemId": "firefox", "type": "app", "enabled": true,
+          "windowHandling": "managedWindows", "geometryControlledByApp": true,
+          "editableGeometry": false, "source": "managed-windows", "layoutMode": "managed"
+        }
+        """;
+        const string childJson = """
+        {
+          "itemId": "firefox/work", "type": "app-window", "enabled": true,
+          "windowHandling": "managedWindow", "geometryControlledByApp": false,
+          "editableGeometry": true, "source": "fallback", "layoutMode": "absolute",
+          "rect": { "x": 0, "y": 0, "w": 800, "h": 600 },
+          "managedParentId": "firefox", "managedWindowId": "work",
+          "managedWindowName": "Work", "titleMatchKind": "contains", "titleMatchValue": "[Work]"
+        }
+        """;
+
+        using var containerDocument = JsonDocument.Parse(containerJson);
+        var container = new ItemOption(ProjectedItem.Parse(containerDocument.RootElement));
+        True(container.IsManagedWindows, "managed-windows container classification");
+        True(container.CanAdminister, "managed-windows container remains administrable");
+        Equal("Managed windows", container.BehaviorText, "container behavior text");
+
+        using var childDocument = JsonDocument.Parse(childJson);
+        var child = new ItemOption(ProjectedItem.Parse(childDocument.RootElement));
+        True(child.IsManagedWindow, "managed child classification");
+        True(!child.CanAdminister, "managed child is not a top-level admin target");
+        Equal("Work", child.FriendlyName, "managed child uses its user-facing name");
+        Equal("Managed window", child.BehaviorText, "child behavior text");
+        Equal("contains", child.Item.TitleMatchKind, "title marker kind parsed");
+        Equal("[Work]", child.Item.TitleMatchValue, "title marker value parsed");
+        Equal(new RectInfo(0, 0, 800, 600), child.Item.Rect, "child geometry parsed");
+        return Task.CompletedTask;
+    }
+
     private static Task EditorItemPresentation()
     {
         const string appJson = """
@@ -802,6 +963,140 @@ internal static class Program
         var afterFiles = Directory.GetFiles(Path.GetDirectoryName(configPath)!).OrderBy(path => path).ToArray();
         Equal(string.Join("|", initialFiles), string.Join("|", afterFiles), "no unexpected config files");
         True(client.HasExited, "real backend exited");
+    }
+
+    private static async Task RealBackendManagedPolicySwitch()
+    {
+        var configPath = NewPath("real-managed-switch.json");
+        File.WriteAllText(
+            configPath,
+            JsonSerializer.Serialize(RealConfig()),
+            new System.Text.UTF8Encoding(false));
+        var before = Hash(configPath);
+        var options = new BackendLaunchOptions(
+            _pwsh,
+            _realBackend,
+            configPath,
+            TimeSpan.FromSeconds(20),
+            TimeSpan.FromSeconds(30));
+        using var client = new BackendClient(options);
+        await client.ConnectAsync();
+        using var session = new EditorSession(client);
+
+        var result = await session.SaveAppSettingsAsync(
+            "main",
+            "demo-app",
+            "exe",
+            @"C:\Windows\System32\notepad.exe",
+            Array.Empty<string>(),
+            "exe",
+            "notepad.exe",
+            "shared",
+            "managedWindows",
+            before);
+        True(result.Saved, "managed policy switch saved");
+
+        var project = await client.SendAsync("project");
+        var items = JsonText.ArrayElements(JsonText.Object(project.Result, "set"), "items").ToArray();
+        var container = items.Single(item => JsonText.String(item, "itemId") == "demo-app");
+        var child = items.Single(item => JsonText.String(item, "itemId") == "demo-app/window-1");
+        Equal("managedWindows", JsonText.String(container, "windowHandling"), "switched container policy");
+        Equal("app-window", JsonText.String(child, "type"), "default child projected");
+        Equal("Window 1", JsonText.String(child, "managedWindowName"), "default child name");
+        True(JsonText.Bool(child, "enabled"), "default child enabled");
+        True(Hash(configPath) != before, "managed policy wrote the config");
+    }
+
+    private static async Task RealBackendManagedProjection()
+    {
+        var configPath = NewPath("real-managed-config.json");
+        var config = new Dictionary<string, object?>
+        {
+            ["version"] = 3,
+            ["defaultSet"] = "main",
+            ["bindings"] = Array.Empty<object?>(),
+            ["sets"] = new object?[]
+            {
+                new Dictionary<string, object?>
+                {
+                    ["id"] = "main",
+                    ["windows"] = new object?[]
+                    {
+                        new Dictionary<string, object?>
+                        {
+                            ["id"] = "firefox",
+                            ["type"] = "app",
+                            ["enabled"] = true,
+                            ["instanceMode"] = "shared",
+                            ["windowHandling"] = "managedWindows",
+                            ["match"] = new Dictionary<string, object?> { ["kind"] = "exe", ["value"] = "firefox.exe" },
+                            ["launch"] = new Dictionary<string, object?>
+                            {
+                                ["kind"] = "exe",
+                                ["value"] = @"C:\Program Files\Mozilla Firefox\firefox.exe",
+                                ["args"] = Array.Empty<object?>()
+                            },
+                            ["newWindowArgs"] = new object?[] { "-new-window", "about:blank" },
+                            ["layout"] = Rect(0, 0, 800, 600),
+                            ["managedWindows"] = new object?[]
+                            {
+                                new Dictionary<string, object?>
+                                {
+                                    ["id"] = "work",
+                                    ["name"] = "Work",
+                                    ["enabled"] = true,
+                                    ["titleMatch"] = new Dictionary<string, object?> { ["kind"] = "contains", ["value"] = "[Work]" },
+                                    ["layout"] = Rect(0, 0, 900, 700)
+                                },
+                                new Dictionary<string, object?>
+                                {
+                                    ["id"] = "docs",
+                                    ["name"] = "Docs",
+                                    ["enabled"] = false,
+                                    ["layout"] = Rect(900, 0, 900, 700)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        File.WriteAllText(configPath, JsonSerializer.Serialize(config), new System.Text.UTF8Encoding(false));
+        var before = Hash(configPath);
+        var options = new BackendLaunchOptions(
+            _pwsh,
+            _realBackend,
+            configPath,
+            TimeSpan.FromSeconds(20),
+            TimeSpan.FromSeconds(30));
+        using var client = new BackendClient(options);
+        await client.ConnectAsync();
+
+        var project = await client.SendAsync("project");
+        var projectSet = JsonText.Object(project.Result, "set");
+        Equal(3, ReadArrayLength(projectSet, "items"), "managed container plus two children project");
+
+        var items = JsonText.ArrayElements(projectSet, "items").ToArray();
+        var container = items.Single(item => JsonText.String(item, "itemId") == "firefox");
+        var work = items.Single(item => JsonText.String(item, "itemId") == "firefox/work");
+        var docs = items.Single(item => JsonText.String(item, "itemId") == "firefox/docs");
+
+        Equal("managedWindows", JsonText.String(container, "windowHandling"), "container policy");
+        True(JsonText.Bool(container, "geometryControlledByApp"), "container has no geometry");
+        Equal("app-window", JsonText.String(work, "type"), "child type");
+        Equal("firefox", JsonText.String(work, "managedParentId"), "child parent identity");
+        Equal("work", JsonText.String(work, "managedWindowId"), "child stable identity");
+        Equal("Work", JsonText.String(work, "managedWindowName"), "child display name");
+        Equal("[Work]", JsonText.String(work, "titleMatchValue"), "child marker");
+        True(JsonText.Bool(work, "enabled"), "included child enabled");
+        True(!JsonText.Bool(docs, "enabled"), "excluded child disabled");
+
+        var workRect = JsonText.Rect(work, "rect");
+        Equal(new RectInfo(0, 0, 900, 700), workRect, "child effective rectangle");
+        Equal(before, Hash(configPath), "projection is read-only");
+        client.Dispose();
+        True(client.HasExited, "managed projection backend exited");
     }
 
     private static async Task DraftCreation()

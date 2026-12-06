@@ -2,8 +2,9 @@
 
 **Status:** R1 CONTRACT (unchanged). The R2-A/B configuration contract and classifier, the
 R2-C1 status/geometry-capture integration, the R2-C2 launch/focus integration and the R2-C3
-visual-editor integration are implemented on this branch; current-desktop-capture work
-remains NOT IMPLEMENTED / NOT TESTED.
+visual-editor integration are implemented on this branch. Current-desktop capture and the
+hybrid `managedWindows` policy are implemented on this branch as the R5 work described below;
+the R2 external-session contract remains unchanged.
 **No deployment is authorized by this branch.**
 **Branch:** `design/app-window-groups-r1` (from main `7bed8d3f0f1e44c57f0f26406d18a7c2ada093c0`)
 **User goal:** Make two Firefox windows and multiple OpenCode terminals on a three-monitor desktop easy to capture as a default workspace; retain the user's existing `Alt+Shift+T` owner-managed shortcut.
@@ -37,6 +38,34 @@ Proposed optional app property: `windowHandling: "single" | "externalSession"`.
 - `ws show-layout` and the visual editor annotate `external session â€” positions controlled by application`, not a fabricated resolved rectangle. Editor must not expose draggable geometry for such a group.
 - No URL/tab/history capture or guarantee of Firefox session recovery. Firefox's own startup setting controls that behavior.
 - Avoid new schema migration unless independently justified: optional property may be additive within schema v3 only after strict validator, editor DTO, package manifests and downgrade behavior are audited.
+
+### R5: Managed application windows (hybrid policy, implemented)
+
+`windowHandling: "managedWindows"` is an additive shared-app policy for applications whose
+windows are independently useful but not independently launched by DevWS. It is deliberately
+separate from both the single-window ownership model and the external-session no-op model.
+
+- `managedWindows` is an array of child definitions. Each child has a stable `id`, user-facing
+  `name`, `layout`, optional `layoutMode`/`layoutRelative`, optional `enabled`, and an optional
+  `titleMatch` (`kind: contains|regex`) persistent marker.
+- A shared app's `newWindowArgs` supplies the application-supported new-window invocation used
+  only for a genuinely missing child. Firefox capture defaults this to
+  `["-new-window", "about:blank"]`; other applications configure their own arguments.
+- Selection is marker-first. A definition without a marker may claim the sole unclaimed live
+  window only when it is the only such definition. Duplicate markers, multiple unclaimed
+  windows, ownership tags or unreadable ownership fail closed; enumeration order and changing
+  page titles are never identity inputs.
+- Existing windows are reused. Missing windows are created at most once per child after a
+  bounded session-restore settle period; unrelated windows are never closed, focused or moved.
+- Geometry and profiles are flattened to stable `app/window` child identities so the existing
+  profile/relative resolver, capture, save and editor code work per child. The app item remains
+  a policy container and receives no effective rectangle.
+- Capture defaults multi-window applications to this policy, keeps another policy when a
+  compatible existing definition already uses it, and refuses to overwrite an incompatible
+  existing definition. The editor exposes child selection, naming, markers, inclusion and
+  independent geometry.
+- Existing production Firefox definitions are unchanged unless the owner explicitly selects
+  `managedWindows` in the editor or creates such a definition through the CLI/capture.
 
 ### R3: Current-desktop capture (separate future feature)
 

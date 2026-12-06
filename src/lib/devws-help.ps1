@@ -278,16 +278,51 @@ function Get-DevWSHelpCommandInfo {
 
         [pscustomobject]@{
             Name     = "add-app"
-            Usage    = "ws add-app <id> <launch-kind> <launch-value> <match-kind> <match-value> <instance-mode>"
-            Summary  = "Add an app with an explicit dedicated/shared mode (config only)."
+            Usage    = "ws add-app <id> <launch-kind> <launch-value> <match-kind> <match-value> <instance-mode> [single|externalSession|managedWindows] [new-window args...]"
+            Summary  = "Add an app with an explicit dedicated/shared mode and window policy (config only)."
             Section  = "Item configuration"
             Aliases  = @()
             Details  = @(
                 "Launch kinds: exe, appId. Match kinds: exe, processPathContains.",
                 "The instance-mode argument is required; same-id apps across sets share one mode.",
+                "Managed windows require shared mode and begin with one default child definition.",
+                "New-window args are used only when restoring a missing managed child.",
                 "Copies the last app layout; the app is not launched."
             )
-            Examples = @('ws add-app notes exe "C:\Program Files\Notes\Notes.exe" exe Notes.exe dedicated')
+            Examples = @(
+                'ws add-app notes exe "C:\Program Files\Notes\Notes.exe" exe Notes.exe dedicated',
+                'ws add-app firefox exe "C:\Program Files\Mozilla Firefox\firefox.exe" exe firefox.exe shared managedWindows'
+            )
+            Warning  = $null
+        }
+
+        [pscustomobject]@{
+            Name     = "add-window"
+            Usage    = "ws add-window <app-ref> <window-id> <name> [persistent-title-marker]"
+            Summary  = "Add one managed-window definition to an app (config only)."
+            Section  = "Item configuration"
+            Aliases  = @()
+            Details  = @(
+                "The app must already use windowHandling managedWindows.",
+                "An optional title marker is matched as a case-insensitive contains rule and is never inferred from page titles.",
+                "No live window is created, moved, closed or focused."
+            )
+            Examples = @('ws add-window firefox work "Work" "[Work]"')
+            Warning  = $null
+        }
+
+        [pscustomobject]@{
+            Name     = "set-window"
+            Usage    = "ws set-window <app-ref> <window-id> <name> [persistent-title-marker] [x y width height]"
+            Summary  = "Update one managed-window definition (config only)."
+            Section  = "Item configuration"
+            Aliases  = @()
+            Details  = @(
+                "Pass an empty persistent-title-marker to remove it.",
+                "Geometry values are optional but must be supplied together.",
+                "No live window is changed; the next restore applies the saved geometry."
+            )
+            Examples = @('ws set-window firefox work "Work" "[Work]" 0 0 1280 900')
             Warning  = $null
         }
 
@@ -694,7 +729,7 @@ function Get-DevWSHelpCommandInfo {
             Aliases  = @()
             Details  = @(
                 "Discovery is read-only and reports visible top-level application and terminal windows with monitor placement.",
-                "Multiple windows of one executable are saved as one application-managed external group; individual window rectangles are not saved.",
+                "Multiple windows of one executable default to managed windows: each selected window can be named, matched by an optional persistent title marker, included or excluded, and saved with its own rectangle. Application-managed external groups and single-window policies remain available.",
                 "Unmanaged Windows Terminal windows become new managed definitions only when the user supplies a working directory and optional startup command.",
                 "Working directories are discovered per tab. Managed tabs use their verified tracked publication first; readable shell/OpenCode process directories are an additional live source, elevated terminals are discovered where access allows, and the saved directory remains an explicit fallback when live discovery fails.",
                 "Verified live directories are populated and highlighted against saved definitions. Ambiguous candidates stay suggestions, manual path edits are never overwritten by late discovery, and window titles never produce a filesystem path.",
@@ -737,7 +772,7 @@ function Get-DevWSHelpTopicInfo {
             ShortcutSummary = "Item configuration"
             Commands        = @(
                 "enable", "disable", "remove", "add-terminal", "set-path", "set-command",
-                "add-app", "set-instance-mode", "set-launch", "set-match", "set-app-args",
+                "add-app", "add-window", "set-window", "set-instance-mode", "set-launch", "set-match", "set-app-args",
                 "rename", "clone-terminal", "clone-app"
             )
         }

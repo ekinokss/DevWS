@@ -1542,14 +1542,51 @@ function Invoke-EditorOperation {
                     }
 
                     $app | Add-Member -NotePropertyName "windowHandling" -NotePropertyValue "externalSession" -Force
+
+                    if ($null -ne $app.PSObject.Properties['managedWindows']) {
+                        $app.PSObject.Properties.Remove('managedWindows')
+                    }
+
+                    if ($null -ne $app.PSObject.Properties['newWindowArgs']) {
+                        $app.PSObject.Properties.Remove('newWindowArgs')
+                    }
+                }
+                elseif ($handling -eq "managedWindows") {
+                    if ($canonicalMode -ne "shared") {
+                        throw "Managed application windows require shared instance mode."
+                    }
+
+                    $app | Add-Member -NotePropertyName "windowHandling" -NotePropertyValue "managedWindows" -Force
+
+                    $managed = @(Get-DevWSManagedWindows -Item $app)
+
+                    if ($managed.Count -eq 0) {
+                        $layout = Get-DevWSProperty -Object $app -Name "layout"
+                        $app | Add-Member -NotePropertyName "managedWindows" -NotePropertyValue @(
+                            [pscustomobject][ordered]@{
+                                id      = "window-1"
+                                name    = "Window 1"
+                                enabled = $true
+                                layout  = [pscustomobject][ordered]@{
+                                    x = [int]$layout.x
+                                    y = [int]$layout.y
+                                    w = [int]$layout.w
+                                    h = [int]$layout.h
+                                }
+                            }
+                        ) -Force
+                    }
+
                 }
                 else {
                     if ($handling -ne "single") {
-                        throw "windowHandling must be 'single' or 'externalSession'."
+                        throw "windowHandling must be 'single', 'externalSession' or 'managedWindows'."
                     }
 
-                    if ($null -ne $app.PSObject.Properties['windowHandling']) {
-                        $app.PSObject.Properties.Remove('windowHandling')
+                    foreach ($propertyName in @('windowHandling', 'managedWindows', 'newWindowArgs')) {
+                        if ($null -ne $app.PSObject.Properties[$propertyName]) {
+                            $app.PSObject.Properties.Remove($propertyName)
+                        }
                     }
                 }
 

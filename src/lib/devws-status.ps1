@@ -42,9 +42,68 @@ function Get-DevWSAppStatusObservation {
         [Parameter(Mandatory)]
         [ValidateSet("dedicated", "shared")]
         [string]$Mode,
-        [ValidateSet("single", "externalSession")]
-        [string]$WindowHandling = "single"
+        [ValidateSet("single", "externalSession", "managedWindows")]
+        [string]$WindowHandling = "single",
+        $App = $null
     )
+
+    if ($WindowHandling -eq "managedWindows") {
+        if ($null -eq $App) {
+            return [pscustomobject][ordered]@{
+                State          = "error"
+                Reason         = "managed-window-definition-missing"
+                Hwnd           = [long]0
+                CandidateHwnds = @()
+                OwnerKey       = $null
+                Diagnostic     = "Managed-window status requires the canonical application definition."
+                WindowHandling = "managedWindows"
+                WindowCount    = 0
+            }
+        }
+
+        $managedSelection = Resolve-DevWSManagedWindowSelection -Probed $Probed -SetId $SetId -ItemId $ItemId -App $App
+        $observation = [ordered]@{
+            State          = "error"
+            Reason         = "managed-window-observation-error"
+            Hwnd           = [long]0
+            CandidateHwnds = @()
+            OwnerKey       = $null
+            Diagnostic     = [string]$managedSelection.Message
+            WindowHandling = "managedWindows"
+            WindowCount    = [int]$managedSelection.PresentCount
+        }
+
+        switch ([string]$managedSelection.Status) {
+            "ok" {
+                $observation.State = "present"
+                $observation.Reason = $null
+                $observation.CandidateHwnds = @($managedSelection.Windows | Where-Object { $_.Status -eq "resolved" } | ForEach-Object { [long]$_.Hwnd })
+            }
+
+            "partial" {
+                $observation.State = "present"
+                $observation.Reason = "managed-windows-partial"
+                $observation.CandidateHwnds = @($managedSelection.Windows | Where-Object { $_.Status -eq "resolved" } | ForEach-Object { [long]$_.Hwnd })
+            }
+
+            "missing" {
+                $observation.State = "missing"
+                $observation.Reason = $null
+            }
+
+            "conflict" {
+                $observation.State = "conflict"
+                $observation.Reason = "ownership-conflict"
+            }
+
+            "ambiguous" {
+                $observation.State = "ambiguous"
+                $observation.Reason = "managed-window-ambiguous"
+            }
+        }
+
+        return [pscustomobject]$observation
+    }
 
     if ($WindowHandling -eq "externalSession") {
         $group = Resolve-DevWSAppWindowGroup `
@@ -306,7 +365,7 @@ function Get-DevWSStatusModel {
         $mode = Get-DevWSAppInstanceMode -Item $item
         $windowHandling = Get-DevWSAppWindowHandling -Item $item
 
-        if ($mode -notin @("dedicated", "shared") -or $windowHandling -notin @("single", "externalSession")) {
+        if ($mode -notin @("dedicated", "shared") -or $windowHandling -notin @("single", "externalSession", "managedWindows")) {
             $apps.Add([pscustomobject]@{
                 ItemId         = [string]$item.id
                 ScopedId       = $scopedId
@@ -326,7 +385,7 @@ function Get-DevWSStatusModel {
             continue
         }
 
-        $observation = Get-DevWSAppStatusObservation -Probed $probe -SetId $target.SetId -ItemId ([string]$item.id) -Match $item.match -Mode $mode -WindowHandling $windowHandling
+        $observation = Get-DevWSAppStatusObservation -Probed $probe -SetId $target.SetId -ItemId ([string]$item.id) -Match $item.match -Mode $mode -WindowHandling $windowHandling -App $item
 
         $apps.Add([pscustomobject]@{
             ItemId         = [string]$item.id

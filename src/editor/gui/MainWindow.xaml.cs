@@ -1287,9 +1287,9 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (windowHandling == "externalSession" && instanceMode != "shared")
+        if ((windowHandling == "externalSession" || windowHandling == "managedWindows") && instanceMode != "shared")
         {
-            EditorDialog.ShowError(this, "Application settings", "Application-managed external sessions require shared instance mode.");
+            EditorDialog.ShowError(this, "Application settings", "Application-managed and managed windows require shared instance mode.");
             return;
         }
 
@@ -1318,6 +1318,8 @@ public partial class MainWindow : Window
     {
         var item = _viewModel.SelectedItem;
 
+        PopulateManagedWindowFields();
+
         if (item is null || !item.IsApplication)
         {
             return;
@@ -1331,6 +1333,51 @@ public partial class MainWindow : Window
         SelectTag(AppInstanceModeCombo, string.IsNullOrWhiteSpace(item.Item.InstanceMode) ? "dedicated" : item.Item.InstanceMode);
         SelectTag(AppWindowHandlingCombo, string.IsNullOrWhiteSpace(item.Item.WindowHandling) ? "single" : item.Item.WindowHandling);
         AppBrowseButton.IsEnabled = SelectedTag(AppLaunchKindCombo) == "exe";
+    }
+
+    private void PopulateManagedWindowFields()
+    {
+        var state = _viewModel.GetSelectedManagedWindow();
+        var item = _viewModel.SelectedItem;
+
+        if (state is null || item is null)
+        {
+            return;
+        }
+
+        ManagedWindowNameBox.Text = state.Name;
+        SelectTag(ManagedWindowMatchKindCombo, string.IsNullOrWhiteSpace(state.TitleMatchKind) ? "contains" : state.TitleMatchKind);
+        ManagedWindowMatchValueBox.Text = state.TitleMatchValue;
+        ManagedWindowEnabledCheck.IsChecked = state.Enabled;
+    }
+
+    private void ApplyManagedWindowSettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        var item = _viewModel.SelectedItem;
+        var state = _viewModel.GetSelectedManagedWindow();
+
+        if (item is null || state is null ||
+            string.IsNullOrWhiteSpace(item.Item.ManagedParentId) ||
+            string.IsNullOrWhiteSpace(item.Item.ManagedWindowId))
+        {
+            return;
+        }
+
+        var applied = _viewModel.ApplyManagedWindowSettings(
+            item.Item.ManagedParentId,
+            item.Item.ManagedWindowId,
+            ManagedWindowNameBox.Text,
+            ManagedWindowEnabledCheck.IsChecked == true,
+            SelectedTag(ManagedWindowMatchKindCombo) ?? "contains",
+            ManagedWindowMatchValueBox.Text);
+
+        if (!applied)
+        {
+            EditorDialog.ShowError(this, "Managed window settings failed", _viewModel.ErrorText);
+            return;
+        }
+
+        UpdateStatus();
     }
 
     private static string? SelectedTag(ComboBox combo)

@@ -79,16 +79,26 @@ public sealed class ItemOption
     public ImageSource? Icon { get; }
     public bool HasIcon => Icon is not null;
     public bool IsApplication => string.Equals(Item.Type, "app", StringComparison.OrdinalIgnoreCase);
+    public bool IsApplicationWindow => string.Equals(Item.Type, "app-window", StringComparison.OrdinalIgnoreCase);
     public bool IsTerminal => string.Equals(Item.Type, "terminal", StringComparison.OrdinalIgnoreCase);
-    public bool IsApplicationManaged => Item.GeometryControlledByApp;
+    public bool IsExternalSession => string.Equals(Item.WindowHandling, "externalSession", StringComparison.OrdinalIgnoreCase);
+    public bool IsManagedWindows => string.Equals(Item.WindowHandling, "managedWindows", StringComparison.OrdinalIgnoreCase);
+    public bool IsManagedWindow => IsApplicationWindow && !string.IsNullOrWhiteSpace(Item.ManagedWindowId);
+    public bool IsApplicationManaged => IsExternalSession;
     public bool IsDisabled => !Item.Enabled;
+    public bool CanAdminister => !IsApplicationWindow;
 
     public string FriendlyName
     {
         get
         {
+            if (IsManagedWindow && !string.IsNullOrWhiteSpace(Item.ManagedWindowName))
+            {
+                return Item.ManagedWindowName;
+            }
+
             var text = string.IsNullOrWhiteSpace(Item.ItemId) ? "Item" : Item.ItemId;
-            text = text.Replace("---", " | ").Replace("--", " - ").Replace('-', ' ').Replace('_', ' ');
+            text = text.Replace("---", " | ").Replace("--", " - ").Replace('-', ' ').Replace('_', ' ').Replace('/', ' ');
             var words = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
 
             for (var index = 0; index < words.Length; index++)
@@ -100,17 +110,23 @@ public sealed class ItemOption
         }
     }
 
-    public string TypeLabel => IsApplication ? "Application" : "Terminal";
+    public string TypeLabel => IsApplication ? "Application" : IsApplicationWindow ? "Window" : "Terminal";
 
-    public string BehaviorText => IsApplication
-        ? (IsApplicationManaged ? "Application-managed" : "Restore position")
-        : "Managed terminal";
+    public string BehaviorText => IsApplicationWindow
+        ? "Managed window"
+        : IsApplication
+            ? (IsExternalSession ? "Application-managed" : IsManagedWindows ? "Managed windows" : "Restore position")
+            : "Managed terminal";
 
-    public string BehaviorDetail => IsApplication
-        ? (IsApplicationManaged
-            ? "The app keeps its own window arrangement."
-            : "DevWS restores this window's position and size.")
-        : "DevWS recreates this terminal from its saved definition.";
+    public string BehaviorDetail => IsApplicationWindow
+        ? "DevWS restores this window's position and size independently."
+        : IsApplication
+            ? (IsExternalSession
+                ? "The app keeps its own window arrangement."
+                : IsManagedWindows
+                    ? "DevWS restores each configured application window independently."
+                    : "DevWS restores this window's position and size.")
+            : "DevWS recreates this terminal from its saved definition.";
 
     public string Subtitle => BehaviorText;
 
@@ -133,9 +149,11 @@ public sealed class ItemOption
     public string ArgumentsText => Item.Args.Count == 0 ? "None" : string.Join(" ", Item.Args);
     public string TabsText => Item.TabCount <= 1 ? "1 tab" : $"{Item.TabCount} tabs";
 
-    public string Display => Item.GeometryControlledByApp
+    public string Display => IsExternalSession
         ? $"{Item.ItemId}  [{Item.Type}]  external session (application-controlled)"
-        : $"{Item.ItemId}  [{Item.Type}]  {Item.Source}";
+        : IsManagedWindows
+            ? $"{Item.ItemId}  [{Item.Type}]  managed windows"
+            : $"{Item.ItemId}  [{Item.Type}]  {Item.Source}";
     public override string ToString() => $"{FriendlyName} — {Subtitle}";
 }
 
@@ -1366,6 +1384,51 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         {
             SetEditError(ex.Message);
         }
+    }
+
+    public bool ApplyManagedWindowSettings(
+        string appId,
+        string windowId,
+        string name,
+        bool enabled,
+        string titleMatchKind,
+        string titleMatchValue)
+    {
+        if (_draft is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            _draft.SetManagedWindowMetadata(appId, windowId, name, enabled, titleMatchKind, titleMatchValue);
+            ClearEditError();
+            RebuildDetails();
+            RefreshDraftUi();
+            return true;
+        }
+        catch (EditorException ex)
+        {
+            SetEditError(ex.Message);
+            return false;
+        }
+    }
+
+    public ManagedWindowState? GetSelectedManagedWindow()
+    {
+        var item = SelectedItem?.Item;
+
+        if (item is null ||
+            !string.Equals(item.Type, "app-window", StringComparison.OrdinalIgnoreCase) ||
+            _draft is null ||
+            string.IsNullOrWhiteSpace(item.ManagedParentId) ||
+            string.IsNullOrWhiteSpace(item.ManagedWindowId))
+        {
+            return null;
+        }
+
+        return _draft.GetManagedWindows(item.ManagedParentId)
+            .FirstOrDefault(window => string.Equals(window.WindowId, item.ManagedWindowId, StringComparison.OrdinalIgnoreCase));
     }
 
     public void SelectItemAt(int index)

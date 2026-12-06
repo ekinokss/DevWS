@@ -25,6 +25,16 @@ function Get-DevWSListLines {
         }
         else {
             $lines += ("  {0,-14} {1,-9} {2,-9} {3}  {4}" -f $item.id, $item.type, $state, (Get-DevWSAppLaunchSummary -App $item), (Get-DevWSAppMatchSummary -App $item))
+
+            if ((Get-DevWSAppWindowHandling -Item $item) -eq "managedWindows") {
+                foreach ($managedWindow in @(Get-DevWSManagedWindows -Item $item)) {
+                    $childState = if (Get-DevWSManagedWindowEnabled -Window $managedWindow) { "enabled" } else { "disabled" }
+                    $marker = Get-DevWSManagedWindowTitleMatch -Window $managedWindow
+                    $markerText = if ($null -ne $marker) { "$($marker.kind) '$($marker.value)'" } else { "(no marker)" }
+                    $lines += ("    {0,-12} {1,-9} {2}  marker: {3}" -f `
+                        [string]$managedWindow.id, $childState, [string]$managedWindow.name, $markerText)
+                }
+            }
         }
     }
 
@@ -53,6 +63,18 @@ function Get-DevWSLayoutLines {
             # position of an application-managed group.
             $lines += ("  {0,-14} {1,-9} external session — positions controlled by the application{2}" -f `
                 $item.id, $item.type, $suffix)
+            continue
+        }
+
+        if ($item.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $item) -eq "managedWindows") {
+            $lines += ("  {0,-14} {1,-9} managed windows{2}" -f $item.id, $item.type, $suffix)
+
+            foreach ($managedItem in @(Get-DevWSManagedWindowItems -App $item | Where-Object { [bool]$_.enabled })) {
+                $managedRect = $managedItem.layout
+                $lines += ("    {0,-12} x={1,5} y={2,5} w={3,5} h={4,5}" -f `
+                    $managedItem.managedWindowId, $managedRect.x, $managedRect.y, $managedRect.w, $managedRect.h)
+            }
+
             continue
         }
 
@@ -193,6 +215,27 @@ function Get-DevWSStatusLines {
 
     foreach ($a in @($Model.Apps)) {
         $detail = ""
+
+        if ([string]$a.WindowHandling -eq "managedWindows") {
+            $windowCount = if (Test-DevWSProperty -Object $a -Name "WindowCount") { [int]$a.WindowCount } else { 0 }
+            $detail = "managed windows · $windowCount resolved"
+
+            if ([string]$a.State -eq "error") {
+                $detail = "managed windows · $([string]$a.Reason)"
+            }
+            elseif ([string]$a.State -eq "conflict") {
+                $detail = "managed windows · ownership conflict"
+            }
+            elseif ([string]$a.State -eq "ambiguous") {
+                $detail = "managed windows · ambiguous identity"
+            }
+            elseif ([string]$a.State -eq "missing") {
+                $detail = "managed windows · none present"
+            }
+
+            $lines += ("  {0,-10}{1,-15}{2,-11}{3}" -f "app", [string]$a.ItemId, [string]$a.State, $detail)
+            continue
+        }
 
         if ([string]$a.WindowHandling -eq "externalSession") {
             $windowCount = if (Test-DevWSProperty -Object $a -Name "WindowCount") { [int]$a.WindowCount } else { 0 }
@@ -615,6 +658,12 @@ function Get-DevWSEffectiveLayoutLines {
 
         if ([string]$item.WindowHandling -eq "externalSession") {
             $lines += ("  {0,-14} {1,-9} external session — positions controlled by the application{2}" -f `
+                $item.ItemId, $item.Type, $suffix)
+            continue
+        }
+
+        if ([string]$item.WindowHandling -eq "managedWindows") {
+            $lines += ("  {0,-14} {1,-9} managed windows — each child window is positioned independently{2}" -f `
                 $item.ItemId, $item.Type, $suffix)
             continue
         }

@@ -529,7 +529,213 @@ function Get-DevWSEffectiveLayout {
                 VisibleRatio              = $null
                 VisibleWidth              = $null
                 VisibleHeight             = $null
+                ConfigItem                = $item
+                ManagedParentId           = $null
+                ManagedWindowId           = $null
+                ManagedWindowName         = $null
+                TitleMatch                = $null
             }) | Out-Null
+            continue
+        }
+
+        if ($windowHandling -eq "managedWindows") {
+            # The application item is a policy container, not a single window.
+            # Each child definition is projected as a stable pseudo-item so the
+            # ordinary geometry/profile resolver applies independently.
+            $items.Add([pscustomobject]@{
+                ItemId                    = $itemId
+                Type                      = [string]$item.type
+                Enabled                   = [bool]$item.enabled
+                WindowHandling            = "managedWindows"
+                LayoutMode                = "managed"
+                Rect                      = $null
+                Source                    = "managed-windows"
+                ProfileId                 = $null
+                ProfileMatched            = $false
+                ProfileOverridesRelative  = $false
+                RelativeLayout            = $null
+                RelativeStatus            = "not-applicable"
+                RelativeReason            = $null
+                RelativeMessage           = $null
+                RelativeRect              = $null
+                RelativeReachable         = $null
+                FallbackRect              = $item.layout
+                FallbackReachable         = $null
+                FallbackUsed              = $false
+                ApplyGeometry             = $false
+                PlacementStatus           = "managed-windows"
+                PlacementReason           = "container"
+                Reachable                 = $null
+                VisibleRatio              = $null
+                VisibleWidth              = $null
+                VisibleHeight             = $null
+                ConfigItem                = $item
+                ManagedParentId           = $null
+                ManagedWindowId           = $null
+                ManagedWindowName         = $null
+                TitleMatch                = $null
+            }) | Out-Null
+
+            foreach ($child in @(Get-DevWSManagedWindows -Item $item)) {
+                if ($null -eq $child) { continue }
+
+                $childId = [string](Get-DevWSProperty -Object $child -Name "id")
+                $childItemId = "$itemId/$childId"
+                $childEnabled = [bool]$item.enabled -and (Get-DevWSManagedWindowEnabled -Window $child)
+                $childLayoutMode = if ((Get-DevWSProperty -Object $child -Name "layoutMode") -ceq "relative") { "relative" } else { "absolute" }
+                $childRelativeLayout = $null
+                $childProfileEntry = $null
+                $childProfileId = $null
+                $childEffective = (Get-DevWSProperty -Object $child -Name "layout")
+                $childSource = "fallback"
+                $childProfileMatched = ($selection.Status -eq "matched")
+
+                if ($childLayoutMode -eq "relative") {
+                    $hasRelativeItems = $true
+                    $childRelativeLayout = Get-DevWSProperty -Object $child -Name "layoutRelative"
+                }
+
+                if ($childProfileMatched) {
+                    $childProfileEntry = Get-DevWSLayoutProfileEntry -Profile $selection.Profile -ItemId $childItemId
+
+                    if ($null -ne $childProfileEntry) {
+                        $childEffective = $childProfileEntry
+                        $childSource = "profile"
+                        $childProfileId = $selection.ProfileId
+                    }
+                }
+
+                $childOverridesRelative = ($childLayoutMode -eq "relative" -and $null -ne $childProfileEntry)
+                $childRelativeStatus = "not-applicable"
+                $childRelativeReason = $null
+                $childRelativeMessage = $null
+                $childRelativeRect = $null
+                $childRelativeReachable = $null
+                $childFallbackReachable = $null
+                $childFallbackUsed = $false
+                $childRelativeDecision = $null
+
+                if ($childLayoutMode -eq "relative") {
+                    $childRelativeDecision = Resolve-DevWSRelativePlacement `
+                        -RelativeLayout $childRelativeLayout `
+                        -Topology $Topology `
+                        -MonitorRects $monitorRects `
+                        -FallbackRect $child.layout
+
+                    $childRelativeStatus = [string]$childRelativeDecision.Status
+                    $childRelativeReason = [string]$childRelativeDecision.Reason
+                    $childRelativeMessage = [string]$childRelativeDecision.Message
+                    $childRelativeRect = $childRelativeDecision.RelativeRect
+                    $childRelativeReachable = $childRelativeDecision.RelativeReachable
+                    $childFallbackReachable = $childRelativeDecision.FallbackReachable
+
+                    if (-not $childOverridesRelative) {
+                        $childEffective = $childRelativeDecision.EffectiveRect
+                        $childSource = [string]$childRelativeDecision.Source
+                        $childFallbackUsed = [bool]$childRelativeDecision.FallbackUsed
+                    }
+                }
+
+                $childReachable = $null
+                $childVisibleRatio = $null
+                $childVisibleWidth = $null
+                $childVisibleHeight = $null
+                $childApplyGeometry = $true
+                $childPlacementStatus = "absolute"
+                $childPlacementReason = "absolute"
+
+                if ($null -ne $childProfileEntry) {
+                    $childMetrics = & $measureReachability $childEffective
+
+                    if ($null -ne $childMetrics) {
+                        $childReachable = [bool]$childMetrics.Reachable
+                        $childVisibleRatio = [double]$childMetrics.VisibleRatio
+                        $childVisibleWidth = [int]$childMetrics.VisibleWidth
+                        $childVisibleHeight = [int]$childMetrics.VisibleHeight
+                        $childApplyGeometry = $childReachable
+                        $childPlacementStatus = if ($childApplyGeometry) { "profile" } else { "profile-unreachable" }
+                        $childPlacementReason = $childPlacementStatus
+                    }
+                    else {
+                        $childApplyGeometry = $false
+                        $childPlacementStatus = "profile-unreachable"
+                        $childPlacementReason = "profile-no-reachability"
+                    }
+
+                    if ($childEnabled -and -not $childApplyGeometry) {
+                        $profileEntryUnreachable = $true
+                    }
+                }
+                elseif ($childLayoutMode -eq "relative") {
+                    $childReachable = $childRelativeDecision.EffectiveReachable
+                    $childApplyGeometry = [bool]$childRelativeDecision.ApplyGeometry
+                    $childPlacementStatus = [string]$childRelativeDecision.Status
+                    $childPlacementReason = [string]$childRelativeDecision.Reason
+
+                    if ($null -ne $childEffective) {
+                        $childMetrics = & $measureReachability $childEffective
+
+                        if ($null -ne $childMetrics) {
+                            $childVisibleRatio = [double]$childMetrics.VisibleRatio
+                            $childVisibleWidth = [int]$childMetrics.VisibleWidth
+                            $childVisibleHeight = [int]$childMetrics.VisibleHeight
+                        }
+                    }
+                }
+                elseif ($profileAware) {
+                    $childMetrics = & $measureReachability $childEffective
+
+                    if ($null -ne $childMetrics) {
+                        $childReachable = [bool]$childMetrics.Reachable
+                        $childVisibleRatio = [double]$childMetrics.VisibleRatio
+                        $childVisibleWidth = [int]$childMetrics.VisibleWidth
+                        $childVisibleHeight = [int]$childMetrics.VisibleHeight
+                        $childApplyGeometry = $childReachable
+                    }
+                    else {
+                        $childApplyGeometry = $false
+                    }
+
+                    $childPlacementStatus = if ($childApplyGeometry) { "fallback" } else { "fallback-unreachable" }
+                    $childPlacementReason = $childPlacementStatus
+                }
+
+                $items.Add([pscustomobject]@{
+                    ItemId                    = $childItemId
+                    Type                      = "app-window"
+                    Enabled                   = $childEnabled
+                    WindowHandling            = "managedWindow"
+                    LayoutMode                = $childLayoutMode
+                    Rect                      = $childEffective
+                    Source                    = $childSource
+                    ProfileId                 = $childProfileId
+                    ProfileMatched            = $childProfileMatched
+                    ProfileOverridesRelative  = $childOverridesRelative
+                    RelativeLayout            = $childRelativeLayout
+                    RelativeStatus            = $childRelativeStatus
+                    RelativeReason            = $childRelativeReason
+                    RelativeMessage           = $childRelativeMessage
+                    RelativeRect              = $childRelativeRect
+                    RelativeReachable         = $childRelativeReachable
+                    FallbackRect              = $child.layout
+                    FallbackReachable         = $childFallbackReachable
+                    FallbackUsed              = $childFallbackUsed
+                    ApplyGeometry             = $childApplyGeometry
+                    PlacementStatus           = $childPlacementStatus
+                    PlacementReason           = $childPlacementReason
+                    Reachable                 = $childReachable
+                    VisibleRatio              = $childVisibleRatio
+                    VisibleWidth              = $childVisibleWidth
+                    VisibleHeight             = $childVisibleHeight
+                    ConfigItem                = $child
+                    ManagedParent             = $item
+                    ManagedParentId           = $itemId
+                    ManagedWindowId           = $childId
+                    ManagedWindowName         = [string](Get-DevWSProperty -Object $child -Name "name")
+                    TitleMatch                = (Get-DevWSManagedWindowTitleMatch -Window $child)
+                }) | Out-Null
+            }
+
             continue
         }
 
@@ -685,6 +891,11 @@ function Get-DevWSEffectiveLayout {
             VisibleRatio              = $visibleRatio
             VisibleWidth              = $visibleWidth
             VisibleHeight             = $visibleHeight
+            ConfigItem                = $item
+            ManagedParentId           = $null
+            ManagedWindowId           = $null
+            ManagedWindowName         = $null
+            TitleMatch                = $null
         }) | Out-Null
     }
 

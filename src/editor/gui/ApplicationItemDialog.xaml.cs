@@ -178,9 +178,9 @@ public partial class ApplicationItemDialog : Window
             return;
         }
 
-        if (windowHandling == "externalSession" && instanceMode != "shared")
+        if ((windowHandling == "externalSession" || windowHandling == "managedWindows") && instanceMode != "shared")
         {
-            ShowError("Application-managed external sessions require shared instance mode.");
+            ShowError("Application-managed and managed windows require shared instance mode.");
             return;
         }
 

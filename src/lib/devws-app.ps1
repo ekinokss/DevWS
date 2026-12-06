@@ -87,6 +87,35 @@ function Get-DevWSAppLaunchCommandLine {
     }
 }
 
+function Invoke-DevWSManagedWindowLaunchCommand {
+    param(
+        [Parameter(Mandatory)]
+        $App
+    )
+
+    # Create one additional application window through the application's
+    # supported command-line mechanism. The configured launch definition stays
+    # the normal application start; newWindowArgs is used only for managed
+    # child creation. Applications that cannot express new-window creation
+    # remain fully supported for reuse of already-open windows.
+    $newWindowArgs = @(Get-DevWSAppNewWindowArguments -Item $App)
+
+    if ($newWindowArgs.Count -eq 0) {
+        Invoke-DevWSAppLaunchCommand -App $App
+        return
+    }
+
+    $null = Get-DevWSAppLaunchCommandLine -App $App
+
+    if ([string]$App.launch.kind -eq "appId") {
+        throw "App '$([string]$App.id)' uses an application-id launch and cannot receive new-window arguments. Configure an executable launch or open the missing window manually."
+    }
+
+    $value = [string]$App.launch.value
+    $argumentString = (@($newWindowArgs | ForEach-Object { ConvertTo-DevWSWindowsArgument ([string]$_) }) -join " ")
+    Start-Process -FilePath $value -ArgumentList $argumentString | Out-Null
+}
+
 function Invoke-DevWSAppLaunchCommand {
     param(
         [Parameter(Mandatory)]

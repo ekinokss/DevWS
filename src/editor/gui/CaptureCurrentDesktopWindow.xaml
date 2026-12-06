@@ -178,9 +178,67 @@
                                                                  IsEnabled="{Binding AppManagedAvailable}"
                                                                  Visibility="{Binding AppManagedAvailable, Converter={StaticResource BoolToVisibility}}"
                                                                  ToolTip="DevWS ensures the application is running and leaves its window arrangement alone." />
+                                                    <RadioButton Content="Manage each window"
+                                                                 IsChecked="{Binding ManageWindows, Mode=TwoWay}"
+                                                                 IsEnabled="{Binding ManageWindowsAvailable}"
+                                                                 Visibility="{Binding ManageWindowsAvailable, Converter={StaticResource BoolToVisibility}}"
+                                                                 ToolTip="DevWS restores each selected window independently without closing or rearranging unrelated windows." />
                                                 </StackPanel>
                                                 <TextBlock Text="{Binding PolicyNote}" Style="{StaticResource MutedText}"
                                                            TextWrapping="Wrap" Margin="0,5,0,0" />
+                                                <ItemsControl ItemsSource="{Binding ManagedWindows}" Margin="0,7,0,0">
+                                                    <ItemsControl.Style>
+                                                        <Style TargetType="ItemsControl">
+                                                            <Setter Property="Visibility" Value="Collapsed" />
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding ManageWindows}" Value="True">
+                                                                    <Setter Property="Visibility" Value="Visible" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </ItemsControl.Style>
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate DataType="{x:Type local:CaptureManagedWindowRow}">
+                                                            <Border Background="{StaticResource PanelAltBrush}" BorderBrush="{StaticResource BorderBrush}"
+                                                                    BorderThickness="1" CornerRadius="4" Padding="7" Margin="0,0,0,5">
+                                                                <Grid>
+                                                                    <Grid.RowDefinitions>
+                                                                        <RowDefinition Height="Auto" />
+                                                                        <RowDefinition Height="Auto" />
+                                                                        <RowDefinition Height="Auto" />
+                                                                    </Grid.RowDefinitions>
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                        <ColumnDefinition Width="*" />
+                                                                    </Grid.ColumnDefinitions>
+                                                                    <CheckBox IsChecked="{Binding Included, Mode=TwoWay}" VerticalAlignment="Center"
+                                                                              ToolTip="Include this window definition." />
+                                                                    <TextBox Grid.Column="1" Margin="7,0,0,0" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}"
+                                                                             AutomationProperties.Name="Managed window name"
+                                                                             ToolTip="User-defined name for this window." />
+                                                                    <Grid Grid.Row="1" Grid.Column="1" Margin="7,5,0,0">
+                                                                        <Grid.ColumnDefinitions>
+                                                                            <ColumnDefinition Width="100" />
+                                                                            <ColumnDefinition Width="*" />
+                                                                        </Grid.ColumnDefinitions>
+                                                                        <ComboBox SelectedValue="{Binding TitleMatchKind, Mode=TwoWay}" SelectedValuePath="Tag"
+                                                                                  AutomationProperties.Name="Title marker kind">
+                                                                            <ComboBoxItem Content="Contains" Tag="contains" />
+                                                                            <ComboBoxItem Content="Regex" Tag="regex" />
+                                                                        </ComboBox>
+                                                                        <TextBox Grid.Column="1" Margin="5,0,0,0"
+                                                                                 Text="{Binding TitleMatchValue, UpdateSourceTrigger=PropertyChanged}"
+                                                                                 AutomationProperties.Name="Persistent title marker"
+                                                                                 ToolTip="Optional durable title marker supplied by the application or an existing browser extension." />
+                                                                    </Grid>
+                                                                    <TextBlock Grid.Row="2" Grid.Column="1" Margin="7,4,0,0"
+                                                                               Text="{Binding Info}" Style="{StaticResource MutedText}"
+                                                                               TextTrimming="CharacterEllipsis" />
+                                                                </Grid>
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
                                             </StackPanel>
 
                                             <TextBlock Grid.Row="2" Grid.Column="2" Grid.ColumnSpan="2"

@@ -792,6 +792,21 @@ function Get-DevWSDesktopCapturePreview {
                         itemId = [string]$app.id
                         windowHandling = (Get-DevWSAppWindowHandling -Item $app)
                         instanceMode = (Get-DevWSAppInstanceMode -Item $app)
+                        managedWindows = @(
+                            foreach ($managedWindow in @(Get-DevWSManagedWindows -Item $app)) {
+                                [pscustomobject][ordered]@{
+                                    id      = [string](Get-DevWSProperty -Object $managedWindow -Name "id")
+                                    name    = [string](Get-DevWSProperty -Object $managedWindow -Name "name")
+                                    enabled = (Get-DevWSManagedWindowEnabled -Window $managedWindow)
+                                    titleMatch = $(if (Test-DevWSProperty -Object $managedWindow -Name "titleMatch") {
+                                        [pscustomobject][ordered]@{
+                                            kind  = [string](Get-DevWSProperty -Object (Get-DevWSManagedWindowTitleMatch -Window $managedWindow) -Name "kind")
+                                            value = [string](Get-DevWSProperty -Object (Get-DevWSManagedWindowTitleMatch -Window $managedWindow) -Name "value")
+                                        }
+                                    } else { $null })
+                                }
+                            }
+                        )
                     }) | Out-Null
                 }
             }
@@ -1077,6 +1092,164 @@ function Set-DevWSDesktopCaptureTerminalTabs {
     $Item | Add-Member -NotePropertyName "activeTab" -NotePropertyValue ([Math]::Min([Math]::Max($ActiveTab, 0), $newTabs.Count - 1)) -Force
 }
 
+function Set-DevWSDesktopCaptureManagedWindows {
+    param(
+        [Parameter(Mandatory)]$App,
+        [AllowEmptyCollection()][object[]]$Selections = @(),
+        [Parameter(Mandatory)]$SelectedByHwnd,
+        [Parameter(Mandatory)]$Topology,
+        [Parameter(Mandatory)][string]$ProcessName,
+        [switch]$PreserveUnselected
+    )
+
+    if ($Selections.Count -eq 0) {
+        throw "Managed-window capture requires at least one included window."
+    }
+
+    $existingChildren = @(Get-DevWSManagedWindows -Item $App)
+    $usedChildIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $usedHwnds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $result = [System.Collections.Generic.List[object]]::new()
+    $suffix = 1
+
+    foreach ($selection in $Selections) {
+        if ($null -eq $selection) { continue }
+
+        $hwnd = [string](Get-DevWSProperty -Object $selection -Name "hwnd")
+        if ([string]::IsNullOrWhiteSpace($hwnd)) {
+            throw "A managed-window capture entry has no reviewed window identity. Capture again."
+        }
+
+        if (-not $usedHwnds.Add($hwnd)) {
+            throw "Managed-window capture lists window '$hwnd' more than once. Capture again."
+        }
+
+        if (-not $SelectedByHwnd.ContainsKey($hwnd)) {
+            throw "Managed-window capture window '$hwnd' is no longer available. Capture again."
+        }
+
+        $window = $SelectedByHwnd[$hwnd]
+        $name = [string](Get-DevWSProperty -Object $selection -Name "name")
+
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            throw "Managed window '$hwnd' needs a non-empty name."
+        }
+
+        $windowId = [string](Get-DevWSProperty -Object $selection -Name "windowId")
+        $child = $null
+
+        if (-not [string]::IsNullOrWhiteSpace($windowId)) {
+            $child = @($existingChildren | Where-Object { [string]$_.id -ieq $windowId }) | Select-Object -First 1
+        }
+
+        $titleKind = [string](Get-DevWSProperty -Object $selection -Name "titleMatchKind")
+        $titleValue = [string](Get-DevWSProperty -Object $selection -Name "titleMatchValue")
+
+        if ($null -eq $child -and -not [string]::IsNullOrWhiteSpace($titleValue)) {
+            $rule = [pscustomobject]@{ kind = $(if ([string]::IsNullOrWhiteSpace($titleKind)) { "contains" } else { $titleKind }); value = $titleValue }
+            $titleMatches = @($existingChildren | Where-Object {
+                $existingRule = Get-DevWSManagedWindowTitleMatch -Window $_
+                $null -ne $existingRule -and
+                ([string]$existingRule.kind -ieq [string]$rule.kind) -and
+                ([string]$existingRule.value -ceq [string]$rule.value)
+            })
+
+            if ($titleMatches.Count -eq 1) {
+                $child = $titleMatches[0]
+            }
+        }
+
+        if ($null -eq $child -or $usedChildIds.Contains([string]$child.id)) {
+            $child = $null
+
+            while ($true) {
+                $candidateId = if (-not [string]::IsNullOrWhiteSpace($windowId) -and $suffix -eq 1) { $windowId } else { "window-$suffix" }
+                $candidateId = ($candidateId.ToLowerInvariant() -replace '[^a-z0-9._-]', '-').Trim('-')
+
+                if ([string]::IsNullOrWhiteSpace($candidateId)) {
+                    $candidateId = "window-$suffix"
+                }
+
+                if (-not $usedChildIds.Contains($candidateId) -and
+                    @($existingChildren | Where-Object { [string]$_.id -ieq $candidateId }).Count -eq 0) {
+                    $windowId = $candidateId
+                    break
+                }
+
+                $suffix++
+            }
+        }
+        else {
+            $windowId = [string]$child.id
+        }
+
+        if ($null -ne $child -and $usedChildIds.Contains([string]$child.id)) {
+            $child = $null
+        }
+
+        $target = if ($null -ne $child) {
+            $child | Select-Object -Property *
+        }
+        else {
+            [pscustomobject][ordered]@{
+                layout = [pscustomobject][ordered]@{
+                    x = [int]$window.rect.x
+                    y = [int]$window.rect.y
+                    w = [int]$window.rect.w
+                    h = [int]$window.rect.h
+                }
+            }
+        }
+
+        $target | Add-Member -NotePropertyName "id" -NotePropertyValue $windowId -Force
+        $target | Add-Member -NotePropertyName "name" -NotePropertyValue $name.Trim() -Force
+        $target | Add-Member -NotePropertyName "enabled" -NotePropertyValue $true -Force
+
+        if ([string]::IsNullOrWhiteSpace($titleValue)) {
+            if ($null -ne $target.PSObject.Properties['titleMatch']) {
+                $target.PSObject.Properties.Remove('titleMatch')
+            }
+        }
+        else {
+            $target | Add-Member -NotePropertyName "titleMatch" -NotePropertyValue ([pscustomobject][ordered]@{
+                kind  = $(if ([string]::IsNullOrWhiteSpace($titleKind)) { "contains" } else { $titleKind.ToLowerInvariant() })
+                value = $titleValue.Trim()
+            }) -Force
+        }
+
+        if (Test-DevWSItemRelativeMode -Item $target) {
+            Set-DevWSDesktopCaptureExistingLayout -Item $target -Rect $window.rect -Topology $Topology
+        }
+        else {
+            Set-DevWSLayout -Item $target -Rect $window.rect
+        }
+
+        $usedChildIds.Add($windowId) | Out-Null
+        $result.Add($target) | Out-Null
+    }
+
+    if ($result.Count -eq 0) {
+        throw "Managed-window capture requires at least one included window."
+    }
+
+    # A capture updates the windows the user reviewed. Existing definitions that
+    # were not part of the reviewed selection are preserved rather than silently
+    # deleted; explicit removal stays an editor/configuration action.
+    if ($PreserveUnselected) {
+        foreach ($existingChild in $existingChildren) {
+            if ($null -eq $existingChild) {
+                continue
+            }
+
+            if (-not $usedChildIds.Contains([string]$existingChild.id)) {
+                $result.Add($existingChild) | Out-Null
+            }
+        }
+    }
+
+    $App | Add-Member -NotePropertyName "managedWindows" -NotePropertyValue @($result.ToArray()) -Force
+}
+
 function Invoke-DevWSDesktopCaptureSave {
     param(
         [Parameter(Mandatory)]$Context,
@@ -1179,29 +1352,44 @@ function Invoke-DevWSDesktopCaptureSave {
 
         $requestedHandling = [string](Get-DevWSProperty -Object $selection -Name "windowHandling")
         if (-not [string]::IsNullOrWhiteSpace($requestedHandling) -and
-            $requestedHandling -cne "single" -and $requestedHandling -cne "externalSession") {
+            $requestedHandling -cne "single" -and
+            $requestedHandling -cne "externalSession" -and
+            $requestedHandling -cne "managedWindows") {
             throw "The selected application has an unsupported window handling '$requestedHandling'."
         }
 
         $external = if ($requestedHandling -ceq "externalSession") {
             $true
         }
-        elseif ($requestedHandling -ceq "single") {
+        elseif ($requestedHandling -ceq "single" -or $requestedHandling -ceq "managedWindows") {
             $false
         }
         else {
             [bool](Get-DevWSProperty -Object $selection -Name "externalSession")
         }
 
-        if ($selected.Count -gt 1 -and -not $external) {
-            throw "Application '$processName' has $($selected.Count) selected windows. Choose application-managed window handling or select one window."
+        $managed = ($requestedHandling -ceq "managedWindows")
+        $handling = if ($managed) { "managedWindows" } elseif ($external) { "externalSession" } else { "single" }
+
+        if ($selected.Count -gt 1 -and -not $external -and -not $managed) {
+            throw "Application '$processName' has $($selected.Count) selected windows. Choose managed windows or select one window."
         }
 
         $rects = @($selected | ForEach-Object { $_.rect })
-        $layout = if ($external) { Get-DevWSDesktopCaptureUnionRect -Rects $rects } else { $selected[0].rect }
+        $layout = if ($external -or $managed) { Get-DevWSDesktopCaptureUnionRect -Rects $rects } else { $selected[0].rect }
         if ($null -eq $layout) { throw "The selected application has no valid geometry." }
 
-        $handling = if ($external) { "externalSession" } else { "single" }
+        $selectedByHwnd = @{}
+        foreach ($window in $selected) {
+            $selectedByHwnd[[string]$window.hwnd] = $window
+        }
+
+        $managedSelections = if ($managed) {
+            @(Get-DevWSDesktopCapturePropertyList -Object $selection -Name "managedWindows")
+        }
+        else {
+            @()
+        }
         $existingItems = @(@($targetSet.windows) | Where-Object {
             [string]$_.type -eq "app" -and
             (Test-DevWSDesktopCaptureAppMatch -App $_ -ProcessName $processName -ProcessPath $processPath)
@@ -1210,8 +1398,8 @@ function Invoke-DevWSDesktopCaptureSave {
         foreach ($window in $selected) {
             $ownerKey = [string]$window.ownerKey
             if ([string]::IsNullOrWhiteSpace($ownerKey)) { continue }
-            if ($external) {
-                throw "The selected external-session window '$($window.hwnd)' carries DevWS ownership '$ownerKey'; an external group cannot own windows."
+            if ($external -or $managed) {
+                throw "The selected application window '$($window.hwnd)' carries DevWS ownership '$ownerKey'; a shared managed-window application cannot own individual windows."
             }
             $allowedOwner = if ($existingItems.Count -eq 1) {
                 "$([string]$targetSet.id)/$([string]$existingItems[0].id)"
@@ -1235,7 +1423,18 @@ function Invoke-DevWSDesktopCaptureSave {
                 throw "Workspace '$([string]$targetSet.id)' already has '$($existing.id)' as a dedicated app; capture only reuses shared apps."
             }
 
-            if ($existingHandling -cne "externalSession") {
+            if ($existingHandling -eq "managedWindows") {
+                Set-DevWSDesktopCaptureManagedWindows `
+                    -App $existing `
+                    -Selections $managedSelections `
+                    -SelectedByHwnd $selectedByHwnd `
+                    -Topology $topology `
+                    -ProcessName $processName `
+                    -PreserveUnselected
+
+                Set-DevWSDesktopCaptureExistingLayout -Item $existing -Rect $layout -Topology $topology
+            }
+            elseif ($existingHandling -cne "externalSession") {
                 Set-DevWSDesktopCaptureExistingLayout -Item $existing -Rect $layout -Topology $topology
             }
             # An external-session group's layout, relative layout and any
@@ -1259,6 +1458,16 @@ function Invoke-DevWSDesktopCaptureSave {
                 -WindowHandling $handling `
                 -Set $targetSet
             Set-DevWSLayout -Item $item -Rect $layout
+
+            if ($managed) {
+                Set-DevWSDesktopCaptureManagedWindows `
+                    -App $item `
+                    -Selections $managedSelections `
+                    -SelectedByHwnd $selectedByHwnd `
+                    -Topology $topology `
+                    -ProcessName $processName
+            }
+
             $created.Add([pscustomobject]@{ setId = [string]$targetSet.id; itemId = [string]$item.id; type = "app" }) | Out-Null
         }
     }

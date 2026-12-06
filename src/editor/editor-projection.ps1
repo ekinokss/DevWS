@@ -709,10 +709,19 @@ function Get-EditorProjection {
             $windowHandling = 'single'
         }
 
-        $geometryControlledByApp = ($windowHandling -ceq 'externalSession')
-        $geometryNote = if ($geometryControlledByApp) {
+        $isManagedContainer = ($windowHandling -ceq 'managedWindows')
+        $isManagedChild = ($windowHandling -ceq 'managedWindow')
+        $geometryControlledByApp = ($windowHandling -ceq 'externalSession' -or $isManagedContainer)
+        $geometryNote = if ($windowHandling -ceq 'externalSession') {
             'External session — window positions are controlled by the application.'
-        } else {
+        }
+        elseif ($isManagedContainer) {
+            'Managed windows — each child window is positioned independently. Select a child window to edit its geometry.'
+        }
+        elseif ($isManagedChild) {
+            $null
+        }
+        else {
             $null
         }
 
@@ -729,11 +738,30 @@ function Get-EditorProjection {
             }
         }
 
-        $configItem = @($Set.windows | Where-Object { [string]$_.id -eq [string]$item.ItemId }) | Select-Object -First 1
-        $launch = Get-DevWSProperty -Object $configItem -Name "launch"
-        $match = Get-DevWSProperty -Object $configItem -Name "match"
-        $tabs = if (Test-DevWSProperty -Object $configItem -Name "tabs") { @($configItem.tabs) } else { @() }
-        $activeTab = [int](Get-DevWSProperty -Object $configItem -Name "activeTab")
+        $configItem = Get-DevWSProperty -Object $item -Name "ConfigItem"
+
+        if ($null -eq $configItem) {
+            $configItem = @($Set.windows | Where-Object { [string]$_.id -eq [string]$item.ItemId }) | Select-Object -First 1
+        }
+
+        $managedParentId = [string](Get-DevWSProperty -Object $item -Name "ManagedParentId")
+        $managedWindowId = [string](Get-DevWSProperty -Object $item -Name "ManagedWindowId")
+        $managedWindowName = [string](Get-DevWSProperty -Object $item -Name "ManagedWindowName")
+        $titleMatch = Get-DevWSProperty -Object $item -Name "TitleMatch"
+        $appConfigItem = $configItem
+
+        if (-not [string]::IsNullOrWhiteSpace($managedParentId)) {
+            $appConfigItem = Get-DevWSProperty -Object $item -Name "ManagedParent"
+
+            if ($null -eq $appConfigItem) {
+                $appConfigItem = @($Set.windows | Where-Object { [string]$_.id -eq $managedParentId }) | Select-Object -First 1
+            }
+        }
+
+        $launch = Get-DevWSProperty -Object $appConfigItem -Name "launch"
+        $match = Get-DevWSProperty -Object $appConfigItem -Name "match"
+        $tabs = if (Test-DevWSProperty -Object $appConfigItem -Name "tabs") { @($appConfigItem.tabs) } else { @() }
+        $activeTab = [int](Get-DevWSProperty -Object $appConfigItem -Name "activeTab")
         if ($activeTab -lt 0 -or $activeTab -ge $tabs.Count) { $activeTab = 0 }
         $activeTabInfo = if ($tabs.Count -gt 0) { $tabs[$activeTab] } else { $null }
 
@@ -741,11 +769,11 @@ function Get-EditorProjection {
         $launchValue = [string](Get-DevWSProperty -Object $launch -Name "value")
         $matchKind = [string](Get-DevWSProperty -Object $match -Name "kind")
         $matchValue = [string](Get-DevWSProperty -Object $match -Name "value")
-        $instanceMode = [string](Get-DevWSProperty -Object $configItem -Name "instanceMode")
+        $instanceMode = [string](Get-DevWSProperty -Object $appConfigItem -Name "instanceMode")
         $terminalPath = [string](Get-DevWSProperty -Object $configItem -Name "path")
         $terminalCommand = [string](Get-DevWSProperty -Object $activeTabInfo -Name "command")
         $terminalArgs = if (Test-DevWSProperty -Object $activeTabInfo -Name "args") { @($activeTabInfo.args) } else { @() }
-        $configTabs = if (Test-DevWSProperty -Object $configItem -Name "tabs") { @($configItem.tabs) } else { @() }
+        $configTabs = if (Test-DevWSProperty -Object $appConfigItem -Name "tabs") { @($appConfigItem.tabs) } else { @() }
         $projectedTabs = @()
 
         foreach ($configTab in $configTabs) {
@@ -815,6 +843,11 @@ function Get-EditorProjection {
             tabCount                  = [int]$tabs.Count
             tabs                      = @($projectedTabs)
             activeTab                 = [int](Get-DevWSProperty -Object $configItem -Name "activeTab")
+            managedParentId           = $managedParentId
+            managedWindowId           = $managedWindowId
+            managedWindowName         = $managedWindowName
+            titleMatchKind            = [string](Get-DevWSProperty -Object $titleMatch -Name "kind")
+            titleMatchValue           = [string](Get-DevWSProperty -Object $titleMatch -Name "value")
         }) | Out-Null
     }
 
@@ -1062,6 +1095,12 @@ function Get-EditorNormalizedPreviewConfig {
             if ($null -eq $item.PSObject.Properties['layoutMode']) {
                 $item | Add-Member -NotePropertyName 'layoutMode' -NotePropertyValue 'absolute' -Force
             }
+
+            foreach ($child in @(Get-DevWSManagedWindows -Item $item)) {
+                if ($null -ne $child -and $null -eq $child.PSObject.Properties['layoutMode']) {
+                    $child | Add-Member -NotePropertyName 'layoutMode' -NotePropertyValue 'absolute' -Force
+                }
+            }
         }
     }
 
@@ -1082,6 +1121,16 @@ function Test-EditorAllowedMutationPath {
         "^$prefix/windows/\d+/layoutRelative/monitor/(identity|instance)$",
         "^$prefix/windows/\d+/layoutRelative/basis$",
         "^$prefix/windows/\d+/layoutRelative/rect/(x|y|w|h)$",
+        "^$prefix/windows/\d+/managedWindows$",
+        "^$prefix/windows/\d+/managedWindows/\d+/(name|enabled)$",
+        "^$prefix/windows/\d+/managedWindows/\d+/titleMatch$",
+        "^$prefix/windows/\d+/managedWindows/\d+/titleMatch/(kind|value)$",
+        "^$prefix/windows/\d+/managedWindows/\d+/layout/(x|y|w|h)$",
+        "^$prefix/windows/\d+/managedWindows/\d+/layoutMode$",
+        "^$prefix/windows/\d+/managedWindows/\d+/layoutRelative$",
+        "^$prefix/windows/\d+/managedWindows/\d+/layoutRelative/monitor/(identity|instance)$",
+        "^$prefix/windows/\d+/managedWindows/\d+/layoutRelative/basis$",
+        "^$prefix/windows/\d+/managedWindows/\d+/layoutRelative/rect/(x|y|w|h)$",
         "^$prefix/layoutProfiles/\d+/layouts/[^/]+/(x|y|w|h)$",
         "^$prefix/windows/\d+/path$",
         "^$prefix/windows/\d+/activeTab$",
@@ -1137,7 +1186,9 @@ function Get-EditorExternalSessionGeometryTarget {
         return $null
     }
 
-    if ((Get-DevWSAppWindowHandling -Item $item) -eq 'externalSession') {
+    $handling = Get-DevWSAppWindowHandling -Item $item
+
+    if ($handling -eq 'externalSession' -or $handling -eq 'managedWindows') {
         return $item
     }
 

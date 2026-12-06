@@ -14,8 +14,11 @@
 #   - pure external-session GROUP classification (windowHandling
 #     'externalSession'): exact eligible visible-window collection and count,
 #     never a primary HWND, fail-closed on ownership conflict/corruption;
-#   - ownership tagging for adopted/created dedicated windows only (shared
-#     windows and external-session groups never receive a DevWS ownership
+#   - pure managed-window assignment (windowHandling 'managedWindows'):
+#     marker-first per-child identity, never enumeration order, fail-closed on
+#     ambiguity/ownership conflict;
+#   - ownership tagging for adopted/created dedicated windows only (shared,
+#     external-session and managed-window apps never receive a DevWS ownership
 #     property).
 #
 # Required libraries (dot-source first): devws-config.ps1 (config helpers),
@@ -712,6 +715,255 @@ function Resolve-DevWSAppWindowGroup {
     $result.Status      = "present"
     $result.WindowCount = $eligible.Count
     $result.Hwnds       = @($eligible | ForEach-Object { [long]$_.hwnd })
+
+    return [pscustomobject]$result
+}
+
+function Test-DevWSManagedWindowTitleMatch {
+    param(
+        [AllowEmptyString()]
+        [string]$Title,
+        $Rule
+    )
+
+    # Persistent title markers are display-plus-identity evidence supplied by
+    # the application or an existing browser extension. Matching is deliberately
+    # narrow: an explicit contains/regex rule, never a heuristic over changing
+    # page titles.
+    if ($null -eq $Rule) {
+        return $false
+    }
+
+    $kind  = [string](Get-DevWSProperty -Object $Rule -Name "kind")
+    $value = [string](Get-DevWSProperty -Object $Rule -Name "value")
+
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        return $false
+    }
+
+    switch ($kind) {
+        "contains" {
+            return ($Title.IndexOf($value, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+        }
+
+        "regex" {
+            try {
+                return [regex]::IsMatch($Title, $value, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            }
+            catch {
+                return $false
+            }
+        }
+
+        default {
+            return $false
+        }
+    }
+}
+
+function Resolve-DevWSManagedWindowSelection {
+    param(
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [object[]]$Probed,
+        [Parameter(Mandatory)]
+        [string]$SetId,
+        [Parameter(Mandatory)]
+        [string]$ItemId,
+        [Parameter(Mandatory)]
+        $App
+    )
+
+    # Pure, fail-closed assignment of live windows to configured managed-window
+    # definitions.
+    #
+    # Identity rules:
+    #   - an explicit titleMatch rule may claim exactly one eligible window;
+    #   - a definition without a rule may claim exactly one still-unclaimed
+    #     window only when it is the sole such definition;
+    #   - enumeration order is never used, changing page titles never create a
+    #     match, and any collision is reported as ambiguous;
+    #   - a matching window carrying DevWS ownership is a conflict because a
+    #     managed-windows application is shared and must never own individual
+    #     windows.
+    $targetKey = "$SetId/$ItemId"
+    $definitions = @(Get-DevWSManagedWindows -Item $App | Where-Object { Get-DevWSManagedWindowEnabled -Window $_ })
+    $result = [ordered]@{
+        TargetKey      = $targetKey
+        Status         = "ok"
+        Windows        = @()
+        PresentCount   = 0
+        MissingCount   = 0
+        AmbiguousCount = 0
+        Message        = $null
+    }
+
+    if ($definitions.Count -eq 0) {
+        $result.Status = "error"
+        $result.Message = "App '$targetKey' has no enabled managed-window definitions."
+        return [pscustomobject]$result
+    }
+
+    $matching = [System.Collections.Generic.List[object]]::new()
+    $ownerErrors = [System.Collections.Generic.List[string]]::new()
+    $conflicts = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($candidate in @($Probed)) {
+        if ($null -eq $candidate) {
+            $result.Status = "error"
+            $result.Message = "App '$targetKey' managed-window selection received a null candidate."
+            return [pscustomobject]$result
+        }
+
+        if (-not (Test-DevWSAppWindowMatch -Candidate $candidate -Match $App.match)) {
+            continue
+        }
+
+        $ownerError = [string](Get-DevWSProperty -Object $candidate -Name "ownerError")
+
+        if (-not [string]::IsNullOrWhiteSpace($ownerError)) {
+            $ownerErrors.Add("HWND $($candidate.hwnd): $ownerError") | Out-Null
+            continue
+        }
+
+        $ownerKey = [string](Get-DevWSProperty -Object $candidate -Name "ownerKey")
+
+        if (-not [string]::IsNullOrWhiteSpace($ownerKey)) {
+            $conflicts.Add("HWND $($candidate.hwnd) carries '$ownerKey'") | Out-Null
+            continue
+        }
+
+        $matching.Add($candidate) | Out-Null
+    }
+
+    if ($ownerErrors.Count -gt 0) {
+        $result.Status = "error"
+        $result.Message = "App '$targetKey' managed windows cannot be resolved because ownership is unreadable ($(@($ownerErrors) -join '; '))."
+        return [pscustomobject]$result
+    }
+
+    if ($conflicts.Count -gt 0) {
+        $result.Status = "conflict"
+        $result.Message = "App '$targetKey' managed windows cannot own live windows, but $(@($conflicts) -join '; '). Remove the stale DevWS ownership or close the conflicting window. No window was changed."
+        return [pscustomobject]$result
+    }
+
+    $records = [System.Collections.Generic.List[object]]::new()
+    $claimed = [System.Collections.Generic.Dictionary[long, string]]::new()
+    $ambiguousIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $missingIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($definition in $definitions) {
+        $windowId = [string]$definition.id
+        $name = [string]$definition.name
+        $rule = Get-DevWSManagedWindowTitleMatch -Window $definition
+        $record = [pscustomobject][ordered]@{
+            WindowId   = $windowId
+            Name       = $name
+            Status     = "missing"
+            Hwnd       = [long]0
+            Title      = ""
+            TitleMatch = $rule
+            Message    = $null
+        }
+
+        if ($null -ne $rule) {
+            $titleMatches = @($matching | Where-Object {
+                Test-DevWSManagedWindowTitleMatch -Title ([string]$_.title) -Rule $rule
+            })
+
+            if ($titleMatches.Count -gt 1) {
+                $record.Status = "ambiguous"
+                $record.Message = "Title marker matched $($titleMatches.Count) windows ($(@($titleMatches | ForEach-Object { $_.hwnd }) -join ', ')); no window was chosen."
+                $ambiguousIds.Add($windowId) | Out-Null
+            }
+            elseif ($titleMatches.Count -eq 1) {
+                $hwnd = [long]$titleMatches[0].hwnd
+
+                if ($claimed.ContainsKey($hwnd)) {
+                    $record.Status = "ambiguous"
+                    $record.Message = "Window $hwnd is already claimed by managed window '$($claimed[$hwnd])'."
+                    $ambiguousIds.Add($windowId) | Out-Null
+                    $ambiguousIds.Add([string]$claimed[$hwnd]) | Out-Null
+                }
+                else {
+                    $record.Status = "resolved"
+                    $record.Hwnd = $hwnd
+                    $record.Title = [string]$titleMatches[0].title
+                    $claimed[$hwnd] = $windowId
+                }
+            }
+            else {
+                $missingIds.Add($windowId) | Out-Null
+            }
+        }
+
+        $records.Add($record) | Out-Null
+    }
+
+    # Definitions without a durable marker can only be assigned when the live
+    # and configured remainders are both exactly one. Two unlabelled windows
+    # are inherently ambiguous and are never paired by enumeration order.
+    $unmarked = @($definitions | Where-Object {
+        $null -eq (Get-DevWSManagedWindowTitleMatch -Window $_)
+    })
+
+    if ($unmarked.Count -gt 0) {
+        $unclaimed = @($matching | Where-Object { -not $claimed.ContainsKey([long]$_.hwnd) })
+
+        if ($unmarked.Count -eq 1 -and $unclaimed.Count -eq 1) {
+            $windowId = [string]$unmarked[0].id
+            $record = @($records | Where-Object { [string]$_.WindowId -ieq $windowId }) | Select-Object -First 1
+
+            if ($null -ne $record -and $record.Status -eq "missing") {
+                $record.Status = "resolved"
+                $record.Hwnd = [long]$unclaimed[0].hwnd
+                $record.Title = [string]$unclaimed[0].title
+                $claimed[[long]$unclaimed[0].hwnd] = $windowId
+                $missingIds.Remove($windowId) | Out-Null
+            }
+        }
+        else {
+            foreach ($definition in $unmarked) {
+                $windowId = [string]$definition.id
+                $record = @($records | Where-Object { [string]$_.WindowId -ieq $windowId }) | Select-Object -First 1
+
+                if ($null -eq $record -or $record.Status -ne "missing") {
+                    continue
+                }
+
+                if ($unclaimed.Count -eq 0) {
+                    $missingIds.Add($windowId) | Out-Null
+                }
+                else {
+                    $record.Status = "ambiguous"
+                    $record.Message = "$($unclaimed.Count) unclaimed matching windows exist and this definition has no persistent title marker; no window was chosen."
+                    $ambiguousIds.Add($windowId) | Out-Null
+                }
+            }
+        }
+    }
+
+    $result.Windows = @($records.ToArray())
+    $result.PresentCount = @($records | Where-Object { $_.Status -eq "resolved" }).Count
+    $result.MissingCount = @($records | Where-Object { $_.Status -eq "missing" }).Count
+    $result.AmbiguousCount = @($records | Where-Object { $_.Status -eq "ambiguous" }).Count
+
+    if ($result.AmbiguousCount -gt 0) {
+        $details = @($records | Where-Object { $_.Status -eq "ambiguous" } | ForEach-Object { "'$($_.WindowId)': $($_.Message)" }) -join " "
+        $result.Status = "ambiguous"
+        $result.Message = "App '$targetKey' has ambiguous managed windows. $details"
+    }
+    elseif ($result.PresentCount -eq 0) {
+        $result.Status = "missing"
+    }
+    elseif ($result.MissingCount -gt 0) {
+        $result.Status = "partial"
+    }
+    else {
+        $result.Status = "ok"
+    }
 
     return [pscustomobject]$result
 }

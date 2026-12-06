@@ -254,7 +254,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             var terminals = Terminals.Where(row => row.Include).ToArray();
 
             return (apps.Length > 0 || terminals.Length > 0) &&
-                   apps.All(row => row.CanInclude) &&
+                   apps.All(row => row.CanSaveRow) &&
                    terminals.All(row => !row.HasPathProblem &&
                                         row.TabsEditor.Tabs.Count > 0);
         }
@@ -488,6 +488,13 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             {
                 application.PropertyChanged -= Row_PropertyChanged;
                 application.PropertyChanged += Row_PropertyChanged;
+
+                foreach (var managedWindow in application.ManagedWindows)
+                {
+                    managedWindow.PropertyChanged -= Row_PropertyChanged;
+                    managedWindow.PropertyChanged += Row_PropertyChanged;
+                }
+
                 Applications.Add(application);
             }
 
@@ -670,7 +677,13 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
         NotifySaveState();
 
-        if (e.PropertyName is nameof(CaptureApplicationRow.Include) or nameof(CaptureTerminalRow.Include))
+        if (e.PropertyName is nameof(CaptureApplicationRow.Include)
+            or nameof(CaptureTerminalRow.Include)
+            or nameof(CaptureApplicationRow.ManageWindows)
+            or nameof(CaptureApplicationRow.AppManaged)
+            or nameof(CaptureApplicationRow.RestorePosition)
+            or nameof(CaptureManagedWindowRow.Included)
+            or nameof(CaptureManagedWindowRow.Name))
         {
             RefreshPreviewCanvas();
         }
@@ -720,6 +733,10 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                 continue;
             }
 
+            var includedHwnds = application.ManageWindows
+                ? application.ManagedWindows.Where(row => row.Included).Select(row => row.Hwnd).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                : null;
+
             foreach (var window in application.Windows)
             {
                 if (window.Rect is null)
@@ -727,11 +744,22 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                     continue;
                 }
 
+                if (includedHwnds is not null && !includedHwnds.Contains(window.Hwnd))
+                {
+                    continue;
+                }
+
+                var managedRow = application.ManageWindows
+                    ? application.ManagedWindows.FirstOrDefault(row => string.Equals(row.Hwnd, window.Hwnd, StringComparison.OrdinalIgnoreCase))
+                    : null;
+
                 items.Add(new ProjectedItem
                 {
                     ItemId = window.Hwnd,
-                    Label = string.IsNullOrWhiteSpace(application.DisplayName) ? application.ProcessName : application.DisplayName,
-                    Type = "app",
+                    Label = managedRow is not null && !string.IsNullOrWhiteSpace(managedRow.Name)
+                        ? managedRow.Name
+                        : string.IsNullOrWhiteSpace(application.DisplayName) ? application.ProcessName : application.DisplayName,
+                    Type = application.ManageWindows ? "app-window" : "app",
                     Enabled = application.Include,
                     WindowHandling = application.WindowHandling,
                     Rect = window.Rect,
@@ -1066,16 +1094,43 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             ["setId"] = SelectedTarget.IsNew ? null : SelectedTarget.Id,
             ["newSetId"] = SelectedTarget.IsNew ? newSetId : null,
             ["makeDefault"] = MakeDefault,
-            ["applications"] = applications.Select(application => new Dictionary<string, object?>
+            ["applications"] = applications.Select(application =>
             {
-                ["candidateId"] = application.CandidateId,
-                ["windows"] = application.Windows.Select(window => new Dictionary<string, object?>
+                var selectedWindows = application.Windows.AsEnumerable();
+
+                if (application.ManageWindows)
                 {
-                    ["hwnd"] = window.Hwnd,
-                    ["pid"] = window.Pid
-                }).ToArray(),
-                ["windowHandling"] = application.WindowHandling,
-                ["externalSession"] = application.AppManaged
+                    var included = application.ManagedWindows
+                        .Where(window => window.Included)
+                        .Select(window => window.Hwnd)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    selectedWindows = selectedWindows.Where(window => included.Contains(window.Hwnd));
+                }
+
+                return new Dictionary<string, object?>
+                {
+                    ["candidateId"] = application.CandidateId,
+                    ["windows"] = selectedWindows.Select(window => new Dictionary<string, object?>
+                    {
+                        ["hwnd"] = window.Hwnd,
+                        ["pid"] = window.Pid
+                    }).ToArray(),
+                    ["windowHandling"] = application.WindowHandling,
+                    ["externalSession"] = application.AppManaged,
+                    ["managedWindows"] = application.ManageWindows
+                        ? application.ManagedWindows
+                            .Where(window => window.Included)
+                            .Select(window => new Dictionary<string, object?>
+                            {
+                                ["hwnd"] = window.Hwnd,
+                                ["windowId"] = window.ExistingWindowId,
+                                ["name"] = window.Name.Trim(),
+                                ["titleMatchKind"] = window.TitleMatchKind,
+                                ["titleMatchValue"] = window.TitleMatchValue.Trim()
+                            })
+                            .ToArray()
+                        : null
+                };
             }).ToArray(),
             ["terminals"] = terminals.Select(terminal => new Dictionary<string, object?>
             {

@@ -37,23 +37,76 @@ public sealed class CaptureWindowFact
     }
 }
 
+public sealed class CaptureExistingManagedWindow
+{
+    public string WindowId { get; init; } = "";
+    public string Name { get; init; } = "";
+    public bool Enabled { get; init; } = true;
+    public string TitleMatchKind { get; init; } = "";
+    public string TitleMatchValue { get; init; } = "";
+}
+
 public sealed class CaptureExistingItem
 {
     public string SetId { get; init; } = "";
     public string ItemId { get; init; } = "";
     public string WindowHandling { get; init; } = "single";
     public string InstanceMode { get; init; } = "";
+    public IReadOnlyList<CaptureExistingManagedWindow> ManagedWindows { get; init; } =
+        Array.Empty<CaptureExistingManagedWindow>();
 
     public string Display => $"{SetId}/{ItemId}";
+}
+
+public sealed class CaptureManagedWindowRow : ObservableObject
+{
+    private bool _included = true;
+    private string _name = "";
+    private string _titleMatchKind = "contains";
+    private string _titleMatchValue = "";
+
+    public string Hwnd { get; init; } = "";
+    public string LiveTitle { get; init; } = "";
+    public string MonitorLabel { get; init; } = "";
+    public string ExistingWindowId { get; init; } = "";
+
+    public bool Included
+    {
+        get => _included;
+        set => Set(ref _included, value);
+    }
+
+    public string Name
+    {
+        get => _name;
+        set => Set(ref _name, value);
+    }
+
+    public string TitleMatchKind
+    {
+        get => _titleMatchKind;
+        set => Set(ref _titleMatchKind, value);
+    }
+
+    public string TitleMatchValue
+    {
+        get => _titleMatchValue;
+        set => Set(ref _titleMatchValue, value);
+    }
+
+    public string Info => string.IsNullOrWhiteSpace(MonitorLabel)
+        ? LiveTitle
+        : $"{MonitorLabel} · {LiveTitle}";
 }
 
 public sealed class CaptureApplicationRow : ObservableObject
 {
     private bool _include;
-    private bool _appManaged;
+    private string _windowHandling;
     private bool _canInclude = true;
     private bool _restorePositionAvailable = true;
     private bool _appManagedAvailable = true;
+    private bool _manageWindowsAvailable = true;
     private string _targetNote = "";
 
     public string CandidateId { get; init; } = "";
@@ -64,11 +117,72 @@ public sealed class CaptureApplicationRow : ObservableObject
     public IReadOnlyList<CaptureExistingItem> Existing { get; init; } = Array.Empty<CaptureExistingItem>();
     public ImageSource? Icon { get; init; }
     public bool HasIcon => Icon is not null;
+    public ObservableCollection<CaptureManagedWindowRow> ManagedWindows { get; } = new();
 
     public CaptureApplicationRow(bool include, bool appManaged)
+        : this(include, appManaged ? "externalSession" : "single")
+    {
+    }
+
+    public CaptureApplicationRow(bool include, string windowHandling)
     {
         _include = include;
-        _appManaged = appManaged;
+        _windowHandling = string.IsNullOrWhiteSpace(windowHandling) ? "single" : windowHandling;
+    }
+
+    public void InitializeManagedWindows()
+    {
+        ManagedWindows.Clear();
+        var index = 1;
+
+        foreach (var window in Windows)
+        {
+            var existing = MatchExistingManagedWindow(window.Title);
+            var row = new CaptureManagedWindowRow
+            {
+                Hwnd = window.Hwnd,
+                LiveTitle = window.Title,
+                MonitorLabel = window.MonitorLabel,
+                ExistingWindowId = existing?.WindowId ?? "",
+                Name = existing is not null && !string.IsNullOrWhiteSpace(existing.Name)
+                    ? existing.Name
+                    : $"Window {index}",
+                TitleMatchKind = existing is not null && !string.IsNullOrWhiteSpace(existing.TitleMatchKind)
+                    ? existing.TitleMatchKind
+                    : "contains",
+                TitleMatchValue = existing?.TitleMatchValue ?? "",
+                Included = true
+            };
+            row.PropertyChanged += (_, _) => OnPropertyChanged(nameof(CanSaveRow));
+            ManagedWindows.Add(row);
+            index++;
+        }
+    }
+
+    private CaptureExistingManagedWindow? MatchExistingManagedWindow(string title)
+    {
+        var matches = Existing
+            .SelectMany(item => item.ManagedWindows)
+            .Where(window =>
+                !string.IsNullOrWhiteSpace(window.TitleMatchValue) &&
+                (!string.Equals(window.TitleMatchKind, "regex", StringComparison.OrdinalIgnoreCase)
+                    ? title.Contains(window.TitleMatchValue, StringComparison.OrdinalIgnoreCase)
+                    : IsRegexMatch(title, window.TitleMatchValue)))
+            .ToArray();
+
+        return matches.Length == 1 ? matches[0] : null;
+    }
+
+    private static bool IsRegexMatch(string title, string pattern)
+    {
+        try
+        {
+            return Regex.IsMatch(title, pattern, RegexOptions.IgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public bool Include
@@ -83,7 +197,10 @@ public sealed class CaptureApplicationRow : ObservableObject
         }
     }
 
-    public bool CanSaveRow => !Include || CanInclude;
+    public bool CanSaveRow => !Include || (CanInclude &&
+        (!ManageWindows ||
+         (ManagedWindows.Any(window => window.Included) &&
+          ManagedWindows.Where(window => window.Included).All(window => !string.IsNullOrWhiteSpace(window.Name)))));
 
     public bool CanInclude
     {
@@ -116,32 +233,58 @@ public sealed class CaptureApplicationRow : ObservableObject
 
     public bool AppManaged
     {
-        get => _appManaged;
+        get => string.Equals(_windowHandling, "externalSession", StringComparison.Ordinal);
         set
         {
-            if (Set(ref _appManaged, value))
+            if (value)
             {
-                OnPropertyChanged(nameof(RestorePosition));
-                OnPropertyChanged(nameof(ManagementSummary));
-                OnPropertyChanged(nameof(PolicyNote));
-                OnPropertyChanged(nameof(WindowHandling));
+                SetWindowHandling("externalSession");
             }
         }
     }
 
     public bool RestorePosition
     {
-        get => !AppManaged;
+        get => string.Equals(_windowHandling, "single", StringComparison.Ordinal);
         set
         {
             if (value)
             {
-                AppManaged = false;
+                SetWindowHandling("single");
             }
         }
     }
 
-    public string WindowHandling => AppManaged ? "externalSession" : "single";
+    public bool ManageWindows
+    {
+        get => string.Equals(_windowHandling, "managedWindows", StringComparison.Ordinal);
+        set
+        {
+            if (value)
+            {
+                SetWindowHandling("managedWindows");
+            }
+        }
+    }
+
+    private void SetWindowHandling(string handling)
+    {
+        if (string.Equals(_windowHandling, handling, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _windowHandling = handling;
+        OnPropertyChanged(nameof(AppManaged));
+        OnPropertyChanged(nameof(RestorePosition));
+        OnPropertyChanged(nameof(ManageWindows));
+        OnPropertyChanged(nameof(ManagementSummary));
+        OnPropertyChanged(nameof(PolicyNote));
+        OnPropertyChanged(nameof(WindowHandling));
+        OnPropertyChanged(nameof(CanSaveRow));
+    }
+
+    public string WindowHandling => _windowHandling;
     public string FirstWindowId => Windows.Count > 0 ? Windows[0].Hwnd : "";
 
     public bool IsMultiWindow => Windows.Count > 1;
@@ -202,15 +345,21 @@ public sealed class CaptureApplicationRow : ObservableObject
         }
     }
 
-    public string ManagementSummary => AppManaged ? "Application-managed" : "Restore position";
+    public string ManagementSummary => ManageWindows
+        ? "Managed windows"
+        : AppManaged
+            ? "Application-managed"
+            : "Restore position";
 
     public override string ToString() => DisplayName;
 
-    public string PolicyNote => AppManaged
-        ? (IsMultiWindow
-            ? "The application keeps its own window arrangement."
-            : "DevWS ensures the app is running and leaves its window arrangement alone.")
-        : "DevWS restores this application's position and size.";
+    public string PolicyNote => ManageWindows
+        ? "DevWS restores each selected window independently, creates missing windows, and never closes or rearranges unrelated windows."
+        : AppManaged
+            ? (IsMultiWindow
+                ? "The application keeps its own window arrangement."
+                : "DevWS ensures the app is running and leaves its window arrangement alone.")
+            : "DevWS restores this application's position and size.";
 
     public void ApplyTargetPolicy(string? targetSetId)
     {
@@ -220,12 +369,12 @@ public sealed class CaptureApplicationRow : ObservableObject
 
         CanInclude = true;
         TargetNote = "";
-        SetManagementAvailability(Windows.Count == 1, true);
+        SetManagementAvailability(Windows.Count == 1, true, IsMultiWindow);
 
         if (targetItems.Length > 1)
         {
             CanInclude = false;
-            SetManagementAvailability(false, false);
+            SetManagementAvailability(false, false, false);
             TargetNote = "This workspace has multiple definitions for this application. Resolve the duplicate first.";
         }
         else if (targetItems.Length == 1)
@@ -235,29 +384,35 @@ public sealed class CaptureApplicationRow : ObservableObject
             if (!string.Equals(item.InstanceMode, "shared", StringComparison.OrdinalIgnoreCase))
             {
                 CanInclude = false;
-                SetManagementAvailability(false, false);
+                SetManagementAvailability(false, false, false);
                 TargetNote = "This workspace has a dedicated app definition that capture cannot reuse. Choose a new workspace.";
             }
             else if (string.Equals(item.WindowHandling, "externalSession", StringComparison.OrdinalIgnoreCase))
             {
-                SetManagementAvailability(false, true);
+                SetManagementAvailability(false, true, false);
                 AppManaged = true;
+            }
+            else if (string.Equals(item.WindowHandling, "managedWindows", StringComparison.OrdinalIgnoreCase))
+            {
+                SetManagementAvailability(false, false, true);
+                ManageWindows = true;
             }
             else if (IsMultiWindow)
             {
                 CanInclude = false;
-                SetManagementAvailability(false, false);
-                TargetNote = "This workspace has a single-window definition. Choose a new workspace to manage these windows as a group.";
+                SetManagementAvailability(false, false, false);
+                TargetNote = "This workspace has a single-window definition. Choose a new workspace to manage these windows individually.";
             }
             else
             {
-                SetManagementAvailability(true, false);
-                AppManaged = false;
+                SetManagementAvailability(true, false, false);
+                RestorePosition = true;
             }
         }
         else if (IsMultiWindow)
         {
-            AppManaged = true;
+            SetManagementAvailability(false, true, true);
+            ManageWindows = true;
         }
 
         if (!CanInclude)
@@ -266,7 +421,7 @@ public sealed class CaptureApplicationRow : ObservableObject
         }
     }
 
-    private void SetManagementAvailability(bool restorePosition, bool appManaged)
+    private void SetManagementAvailability(bool restorePosition, bool appManaged, bool manageWindows)
     {
         if (_restorePositionAvailable != restorePosition)
         {
@@ -279,7 +434,15 @@ public sealed class CaptureApplicationRow : ObservableObject
             _appManagedAvailable = appManaged;
             OnPropertyChanged(nameof(AppManagedAvailable));
         }
+
+        if (_manageWindowsAvailable != manageWindows)
+        {
+            _manageWindowsAvailable = manageWindows;
+            OnPropertyChanged(nameof(ManageWindowsAvailable));
+        }
     }
+
+    public bool ManageWindowsAvailable => _manageWindowsAvailable;
 }
 
 public sealed class CaptureTerminalRow : ObservableObject
@@ -668,7 +831,17 @@ public sealed class CapturePreviewData
                             SetId = JsonText.String(item, "setId"),
                             ItemId = JsonText.String(item, "itemId"),
                             WindowHandling = JsonText.String(item, "windowHandling"),
-                            InstanceMode = JsonText.String(item, "instanceMode")
+                            InstanceMode = JsonText.String(item, "instanceMode"),
+                            ManagedWindows = JsonText.ArrayElements(item, "managedWindows")
+                                .Select(window => new CaptureExistingManagedWindow
+                                {
+                                    WindowId = JsonText.String(window, "id"),
+                                    Name = JsonText.String(window, "name"),
+                                    Enabled = !window.TryGetProperty("enabled", out _) || JsonText.Bool(window, "enabled"),
+                                    TitleMatchKind = JsonText.String(JsonText.Object(window, "titleMatch"), "kind"),
+                                    TitleMatchValue = JsonText.String(JsonText.Object(window, "titleMatch"), "value")
+                                })
+                                .ToArray()
                         });
                     }
                 }
@@ -679,26 +852,28 @@ public sealed class CapturePreviewData
                               windowsArray.All(window => string.IsNullOrWhiteSpace(window.OwnerKey) &&
                                                          string.IsNullOrWhiteSpace(window.OwnerError));
 
-                // Default to the application's own window management when the
-                // executable has multiple windows, or when every compatible
-                // existing definition already uses application-managed windows.
-                var appManaged = windowsArray.Length > 1;
-                if (windowsArray.Length <= 1 && existingArray.Length > 0)
+                // Multiple live windows default to independent managed windows.
+                // A compatible existing definition keeps its established policy.
+                var windowHandling = windowsArray.Length > 1 ? "managedWindows" : "single";
+                if (existingArray.Length > 0)
                 {
                     if (existingArray.All(item => string.Equals(item.WindowHandling, "externalSession", StringComparison.OrdinalIgnoreCase)))
                     {
-                        appManaged = true;
+                        windowHandling = "externalSession";
+                    }
+                    else if (existingArray.All(item => string.Equals(item.WindowHandling, "managedWindows", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        windowHandling = "managedWindows";
                     }
                     else if (existingArray.All(item => string.Equals(item.WindowHandling, "single", StringComparison.OrdinalIgnoreCase)))
                     {
-                        appManaged = false;
+                        windowHandling = "single";
                     }
                 }
 
                 var displayName = PrettyDisplayName(JsonText.String(app, "displayName"));
                 var processPath = JsonText.String(app, "processPath");
-
-                applications.Add(new CaptureApplicationRow(include, appManaged)
+                var applicationRow = new CaptureApplicationRow(include, windowHandling)
                 {
                     CandidateId = JsonText.String(app, "candidateId"),
                     ProcessName = JsonText.String(app, "processName"),
@@ -707,7 +882,9 @@ public sealed class CapturePreviewData
                     Windows = windowsArray,
                     Existing = existingArray,
                     Icon = CaptureIconLoader.Load(processPath)
-                });
+                };
+                applicationRow.InitializeManagedWindows();
+                applications.Add(applicationRow);
             }
         }
 

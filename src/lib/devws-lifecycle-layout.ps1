@@ -155,6 +155,27 @@ function New-DevWSLifecycleLayoutPlan {
         }
     }
 
+    # Managed-window applications are policy containers. Their enabled child
+    # definitions participate in placement as stable parent/child pseudo-items;
+    # the container itself never receives a rectangle.
+    $expandedTargets = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($window in @($targetItems)) {
+        if ($null -ne $window -and
+            [string]$window.type -eq "app" -and
+            (Get-DevWSAppWindowHandling -Item $window) -eq "managedWindows" -and
+            [bool]$window.enabled) {
+            foreach ($managedItem in @(Get-DevWSManagedWindowItems -App $window | Where-Object { [bool]$_.enabled })) {
+                $expandedTargets.Add($managedItem) | Out-Null
+            }
+            continue
+        }
+
+        $expandedTargets.Add($window) | Out-Null
+    }
+
+    $targetItems = $expandedTargets
+
     $profileAware  = Test-DevWSSetHasLayoutProfiles -Set $setValue
     $relativeTarget = $false
     $externalTargetCount = 0
@@ -562,7 +583,18 @@ function Assert-DevWSLifecycleLayoutPlan {
         $wanted = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
         foreach ($target in @($Items)) {
-            if ($null -ne $target) { $wanted.Add([string]$target.id) | Out-Null }
+            if ($null -eq $target) { continue }
+
+            if ([string]$target.type -eq "app" -and
+                (Get-DevWSAppWindowHandling -Item $target) -eq "managedWindows" -and
+                [bool]$target.enabled) {
+                foreach ($managedItem in @(Get-DevWSManagedWindowItems -App $target | Where-Object { [bool]$_.enabled })) {
+                    $wanted.Add([string]$managedItem.id) | Out-Null
+                }
+                continue
+            }
+
+            $wanted.Add([string]$target.id) | Out-Null
         }
 
         foreach ($itemId in $seen) {

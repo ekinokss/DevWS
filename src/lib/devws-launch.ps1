@@ -52,6 +52,38 @@ function Get-DevWSAppLaunchClassification {
 
     $handling = Get-DevWSAppWindowHandling -Item $App
 
+    if ($handling -eq "managedWindows") {
+        $selection = Resolve-DevWSManagedWindowSelection `
+            -Probed $Probed `
+            -SetId $SetId `
+            -ItemId ([string]$App.id) `
+            -App $App
+
+        if ($selection.Status -in @("ok", "partial", "missing")) {
+            return [pscustomobject]@{
+                Status         = if ($selection.Status -eq "missing") { "missing" } else { "present" }
+                Kind           = if ($selection.Status -eq "missing") { "missing" } else { "managed-windows" }
+                Hwnd           = [long]0
+                Hwnds          = @($selection.Windows | Where-Object { $_.Status -eq "resolved" } | ForEach-Object { [long]$_.Hwnd })
+                WindowCount    = [int]$selection.PresentCount
+                WindowHandling = "managedWindows"
+                Windows        = @($selection.Windows)
+                Message        = [string]$selection.Message
+            }
+        }
+
+        return [pscustomobject]@{
+            Status         = "error"
+            Kind           = [string]$selection.Status
+            Hwnd           = [long]0
+            Hwnds          = @()
+            WindowCount    = 0
+            WindowHandling = "managedWindows"
+            Windows        = @($selection.Windows)
+            Message        = [string]$selection.Message
+        }
+    }
+
     if ($handling -eq "externalSession") {
         $group = Resolve-DevWSAppWindowGroup `
             -Probed $Probed `
@@ -69,6 +101,7 @@ function Get-DevWSAppLaunchClassification {
                     Hwnds          = @($group.Hwnds)
                     WindowCount    = [int]$group.WindowCount
                     WindowHandling = "externalSession"
+                    Windows        = @()
                     Message        = $null
                 }
             }
@@ -81,6 +114,7 @@ function Get-DevWSAppLaunchClassification {
                     Hwnds          = @()
                     WindowCount    = 0
                     WindowHandling = "externalSession"
+                    Windows        = @()
                     Message        = $null
                 }
             }
@@ -93,6 +127,7 @@ function Get-DevWSAppLaunchClassification {
                     Hwnds          = @()
                     WindowCount    = 0
                     WindowHandling = "externalSession"
+                    Windows        = @()
                     Message        = [string]$group.Message
                 }
             }
@@ -115,6 +150,7 @@ function Get-DevWSAppLaunchClassification {
             Hwnds          = @()
             WindowCount    = 0
             WindowHandling = "single"
+            Windows        = @()
             Message        = [string]$_.Exception.Message
         }
     }
@@ -127,6 +163,7 @@ function Get-DevWSAppLaunchClassification {
             Hwnds          = @()
             WindowCount    = 1
             WindowHandling = "single"
+            Windows        = @()
             Message        = $null
         }
     }
@@ -138,6 +175,7 @@ function Get-DevWSAppLaunchClassification {
         Hwnds          = @()
         WindowCount    = 0
         WindowHandling = "single"
+        Windows        = @()
         Message        = $null
     }
 }
@@ -200,6 +238,7 @@ function New-DevWSAppLaunchPlan {
                     Hwnds          = @($classification.Hwnds)
                     WindowCount    = [int]$classification.WindowCount
                     WindowHandling = [string]$classification.WindowHandling
+                    Windows        = @($classification.Windows)
                 }) | Out-Null
             }
 
@@ -241,6 +280,7 @@ function New-DevWSAppLaunchPlan {
                         Hwnds          = @($classification.Hwnds)
                         WindowCount    = [int]$classification.WindowCount
                         WindowHandling = [string]$classification.WindowHandling
+                        Windows        = @($classification.Windows)
                     }) | Out-Null
                 }
 
@@ -324,6 +364,7 @@ function Update-DevWSAppLaunchPlan {
                         Hwnds          = @($classification.Hwnds)
                         WindowCount    = [int]$classification.WindowCount
                         WindowHandling = [string]$classification.WindowHandling
+                        Windows        = @($classification.Windows)
                     }) | Out-Null
                 }
 
@@ -382,6 +423,31 @@ function Get-DevWSAppLaunchPlacement {
     }
 }
 
+function Get-DevWSManagedWindowLaunchPlacement {
+    # Frozen per-child placement lookup for a managed-windows application.
+    param(
+        $Plan,
+        [Parameter(Mandatory)]
+        $App,
+        [Parameter(Mandatory)]
+        [string]$WindowId
+    )
+
+    $placements = Get-DevWSProperty -Object $Plan -Name "Placements"
+    $key = "$([string]$App.id)/$WindowId"
+
+    if ($null -ne $placements -and $placements.Contains($key)) {
+        return $placements[$key]
+    }
+
+    $window = @(Get-DevWSManagedWindows -Item $App | Where-Object { [string]$_.id -ieq $WindowId }) | Select-Object -First 1
+
+    return [pscustomobject]@{
+        ApplyGeometry = $true
+        Layout        = if ($null -ne $window) { $window.layout } else { $App.layout }
+    }
+}
+
 function Start-DevWSAppLaunchPlan {
     # App KICK: move every present single-window app, then invoke every
     # genuinely missing app's launch command back-to-back. One app's launch
@@ -408,10 +474,16 @@ function Start-DevWSAppLaunchPlan {
 
     $presentSingles = [System.Collections.Generic.List[object]]::new()
     $presentGroups  = [System.Collections.Generic.List[object]]::new()
+    $presentManaged = [System.Collections.Generic.List[object]]::new()
 
     foreach ($entry in @($Plan.Present)) {
-        if ([string](Get-DevWSAppWindowHandling -Item $entry.App) -eq "externalSession") {
+        $entryHandling = [string](Get-DevWSAppWindowHandling -Item $entry.App)
+
+        if ($entryHandling -eq "externalSession") {
             $presentGroups.Add($entry) | Out-Null
+        }
+        elseif ($entryHandling -eq "managedWindows") {
+            $presentManaged.Add($entry) | Out-Null
         }
         else {
             $presentSingles.Add($entry) | Out-Null
@@ -440,15 +512,145 @@ function Start-DevWSAppLaunchPlan {
         }
     }
 
+    # Managed-window applications: move every already-resolved child now and
+    # leave genuinely missing children to the bounded finalization loop, which
+    # creates at most one new window per observation and never duplicates a
+    # session-restored window.
+    foreach ($entry in $presentManaged) {
+        $movedChildren = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+        foreach ($child in @($entry.Windows)) {
+            if ([string]$child.Status -eq "resolved") {
+                $placement = Get-DevWSManagedWindowLaunchPlacement -Plan $Plan -App $entry.App -WindowId ([string]$child.WindowId)
+
+                try {
+                    if ([bool]$placement.ApplyGeometry) {
+                        Move-DevWSWindowHwnd -Hwnd ([long]$child.Hwnd) -Layout $placement.Layout -Context "app '$($entry.Ref)' window '$($child.WindowId)'"
+                        $moved.Add("$($entry.Ref)/$($child.WindowId)") | Out-Null
+                        $movedChildren.Add("$([string]$child.WindowId)|$([long]$child.Hwnd)") | Out-Null
+                    }
+                    else {
+                        $skipped.Add("$($entry.Ref)/$($child.WindowId)") | Out-Null
+                    }
+                }
+                catch {
+                    $failures.Add([pscustomobject]@{ Ref = "$($entry.Ref)/$($child.WindowId)"; Kind = "move"; Message = $_.Exception.Message }) | Out-Null
+                }
+            }
+        }
+
+        # Even a fully resolved managed app is rechecked in FINALIZE: a window
+        # may disappear while the broker prepares, and the bounded creation path
+        # must be able to restore it instead of only reporting a stale move.
+        $kicks.Add([pscustomobject]@{
+            Ref                  = [string]$entry.Ref
+            App                  = $entry.App
+            WindowHandling       = "managedWindows"
+            PreLaunchHwnds       = @($Plan.ProbeHwnds)
+            Deadline             = $null
+            LaunchTimeoutSeconds = $LaunchTimeoutSeconds
+            AppLaunched          = $false
+            SettledUntil         = (Get-Date).AddMilliseconds(1500)
+            Attempts             = @{}
+            Moved                = $movedChildren
+        }) | Out-Null
+    }
+
     $missingApps = @($Plan.Missing)
     $missingGroups = [System.Collections.Generic.List[object]]::new()
+    $missingManaged = [System.Collections.Generic.List[object]]::new()
 
     foreach ($app in $missingApps) {
-        if ([string](Get-DevWSAppWindowHandling -Item $app) -eq "externalSession") {
+        $handling = [string](Get-DevWSAppWindowHandling -Item $app)
+
+        if ($handling -eq "externalSession") {
             $missingGroups.Add([pscustomobject]@{
                 Ref = "$($Plan.SetId)/$([string]$app.id)"
                 App = $app
             }) | Out-Null
+        }
+        elseif ($handling -eq "managedWindows") {
+            $missingManaged.Add([pscustomobject]@{
+                Ref = "$($Plan.SetId)/$([string]$app.id)"
+                App = $app
+            }) | Out-Null
+        }
+    }
+
+    $managedProbe = $null
+
+    if ($missingManaged.Count -gt 0 -and $null -ne $Config) {
+        try {
+            $managedProbe = @(Get-DevWSAppWindowProbe -Config $Config)
+        }
+        catch {
+            foreach ($entry in $missingManaged) {
+                $failures.Add([pscustomobject]@{
+                    Ref     = [string]$entry.Ref
+                    Kind    = "managed-window-observation-error"
+                    Message = "Managed-window app '$($entry.Ref)' could not be rechecked immediately before launch ($($_.Exception.Message)). It was not launched."
+                }) | Out-Null
+            }
+        }
+    }
+
+    foreach ($entry in $missingManaged) {
+        if ($null -ne $Config -and $null -eq $managedProbe) {
+            continue
+        }
+
+        $fresh = $null
+
+        if ($null -ne $managedProbe) {
+            $fresh = Get-DevWSAppLaunchClassification -Config $Config -SetId $Plan.SetId -App $entry.App -Probed $managedProbe
+
+            if ([string]$fresh.Status -ne "missing") {
+                if ([string]$fresh.Status -eq "present") {
+                    $kicks.Add([pscustomobject]@{
+                        Ref                  = [string]$entry.Ref
+                        App                  = $entry.App
+                        WindowHandling       = "managedWindows"
+                        PreLaunchHwnds       = @($Plan.ProbeHwnds)
+                        Deadline             = $null
+                        LaunchTimeoutSeconds = $LaunchTimeoutSeconds
+                        AppLaunched          = $false
+                        SettledUntil         = (Get-Date).AddMilliseconds(1500)
+                        Attempts             = @{}
+                    }) | Out-Null
+                }
+                else {
+                    $failures.Add([pscustomobject]@{
+                        Ref     = [string]$entry.Ref
+                        Kind    = [string]$fresh.Kind
+                        Message = [string]$fresh.Message
+                    }) | Out-Null
+                }
+
+                continue
+            }
+        }
+
+        try {
+            Invoke-DevWSAppLaunchCommand -App $entry.App
+            $kicks.Add([pscustomobject]@{
+                Ref                  = [string]$entry.Ref
+                App                  = $entry.App
+                WindowHandling       = "managedWindows"
+                PreLaunchHwnds       = @($Plan.ProbeHwnds)
+                Deadline             = (Get-Date).AddSeconds($LaunchTimeoutSeconds)
+                LaunchTimeoutSeconds = $LaunchTimeoutSeconds
+                AppLaunched          = $true
+                SettledUntil         = (Get-Date).AddSeconds(8)
+                Attempts             = @{}
+            }) | Out-Null
+
+            Write-DevWSLaunchTrace -Event "managed-windows-app-kickoff" -Data ([ordered]@{
+                set = $Plan.SetId
+                app = [string]$entry.App.id
+            })
+        }
+        catch {
+            $failures.Add([pscustomobject]@{ Ref = [string]$entry.Ref; Kind = "launch"; Message = $_.Exception.Message }) | Out-Null
         }
     }
 
@@ -565,7 +767,13 @@ function Start-DevWSAppLaunchPlan {
     }
 
     $missingIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($app in $missingApps) { $missingIds.Add([string]$app.id) | Out-Null }
+    foreach ($app in $missingApps) {
+        if ([string](Get-DevWSAppWindowHandling -Item $app) -eq "managedWindows") {
+            continue
+        }
+
+        $missingIds.Add([string]$app.id) | Out-Null
+    }
 
     $planApps = @($Plan.Apps)
 
@@ -646,6 +854,174 @@ function Complete-DevWSAppLaunchPlan {
             }
             else {
                 $LaunchTimeoutSeconds
+            }
+
+            if ([string](Get-DevWSAppWindowHandling -Item $record.App) -eq "managedWindows") {
+                $recordTimeout = if (Test-DevWSProperty -Object $record -Name "LaunchTimeoutSeconds") {
+                    [int]$record.LaunchTimeoutSeconds
+                }
+                else {
+                    $LaunchTimeoutSeconds
+                }
+
+                $selection = Resolve-DevWSManagedWindowSelection `
+                    -Probed $postProbe `
+                    -SetId $Plan.SetId `
+                    -ItemId ([string]$record.App.id) `
+                    -App $record.App
+
+                if ($selection.Status -in @("ambiguous", "conflict", "error")) {
+                    $failures.Add([pscustomobject]@{
+                        Ref     = [string]$record.Ref
+                        Kind    = [string]$selection.Status
+                        Message = [string]$selection.Message
+                    }) | Out-Null
+                    continue
+                }
+
+                if (-not (Test-DevWSProperty -Object $record -Name "Moved")) {
+                    $record | Add-Member -NotePropertyName Moved -NotePropertyValue ([System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)) -Force
+                }
+
+                if (-not (Test-DevWSProperty -Object $record -Name "Failed")) {
+                    $record | Add-Member -NotePropertyName Failed -NotePropertyValue ([System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)) -Force
+                }
+
+                if (-not (Test-DevWSProperty -Object $record -Name "Attempts")) {
+                    $record | Add-Member -NotePropertyName Attempts -NotePropertyValue @{} -Force
+                }
+
+                foreach ($child in @($selection.Windows)) {
+                    $windowId = [string]$child.WindowId
+
+                    if ([string]$child.Status -ne "resolved" -or
+                        $record.Moved.Contains("$windowId|$([long]$child.Hwnd)")) {
+                        continue
+                    }
+
+                    $placement = Get-DevWSManagedWindowLaunchPlacement -Plan $Plan -App $record.App -WindowId $windowId
+
+                    try {
+                        if ([bool]$placement.ApplyGeometry) {
+                            Move-DevWSWindowHwnd `
+                                -Hwnd ([long]$child.Hwnd) `
+                                -Layout $placement.Layout `
+                                -Context "app '$($record.Ref)' window '$windowId'"
+                        }
+
+                        $record.Moved.Add("$windowId|$([long]$child.Hwnd)") | Out-Null
+                    }
+                    catch {
+                        $failures.Add([pscustomobject]@{
+                            Ref     = "$($record.Ref)/$windowId"
+                            Kind    = "move"
+                            Message = $_.Exception.Message
+                        }) | Out-Null
+                    }
+                }
+
+                $now = Get-Date
+                $settledUntil = if ((Test-DevWSProperty -Object $record -Name "SettledUntil") -and $null -ne $record.SettledUntil) {
+                    [datetime]$record.SettledUntil
+                }
+                else {
+                    $now
+                }
+
+                $unresolved = @(
+                    $selection.Windows |
+                        Where-Object {
+                            [string]$_.Status -ne "resolved" -and
+                            -not $record.Failed.Contains([string]$_.WindowId)
+                        }
+                )
+
+                foreach ($child in @($unresolved)) {
+                    $windowId = [string]$child.WindowId
+
+                    if (-not $record.Attempts.ContainsKey($windowId)) {
+                        continue
+                    }
+
+                    $attempt = $record.Attempts[$windowId]
+
+                    if ($now -ge [datetime]$attempt.Deadline) {
+                        $record.Attempts.Remove($windowId)
+                        $record.Failed.Add($windowId) | Out-Null
+                        $failures.Add([pscustomobject]@{
+                            Ref     = "$($record.Ref)/$windowId"
+                            Kind    = "managed-window-timeout"
+                            Message = "Managed window '$windowId' did not appear within $recordTimeout seconds after one new-window launch. The application was not launched again automatically."
+                        }) | Out-Null
+                    }
+                }
+
+                $unresolved = @(
+                    $selection.Windows |
+                        Where-Object {
+                            [string]$_.Status -ne "resolved" -and
+                            -not $record.Failed.Contains([string]$_.WindowId)
+                        }
+                )
+
+                $launchCandidate = $null
+
+                if ($now -ge $settledUntil) {
+                    $launchCandidate = @($unresolved | Where-Object {
+                        -not $record.Attempts.ContainsKey([string]$_.WindowId)
+                    }) | Select-Object -First 1
+                }
+
+                if ($null -ne $launchCandidate) {
+                    $windowId = [string]$launchCandidate.WindowId
+                    $preCreateHwnds = @($postProbe | ForEach-Object { [long]$_.hwnd })
+
+                    try {
+                        Invoke-DevWSManagedWindowLaunchCommand -App $record.App
+                        $record.Attempts[$windowId] = [pscustomobject]@{
+                            Deadline  = $now.AddSeconds($recordTimeout)
+                            PreHwnds  = @($preCreateHwnds)
+                            StartedAt = $now
+                        }
+
+                        Write-DevWSLaunchTrace -Event "managed-window-create" -Data ([ordered]@{
+                            set    = [string]$Plan.SetId
+                            app    = [string]$record.App.id
+                            window = $windowId
+                        })
+                    }
+                    catch {
+                        $record.Failed.Add($windowId) | Out-Null
+                        $failures.Add([pscustomobject]@{
+                            Ref     = "$($record.Ref)/$windowId"
+                            Kind    = "managed-window-create"
+                            Message = $_.Exception.Message
+                        }) | Out-Null
+                    }
+                }
+
+                $unresolved = @(
+                    $selection.Windows |
+                        Where-Object {
+                            [string]$_.Status -ne "resolved" -and
+                            -not $record.Failed.Contains([string]$_.WindowId)
+                        }
+                )
+
+                if ($unresolved.Count -eq 0) {
+                    $finalized.Add([string]$record.Ref) | Out-Null
+
+                    Write-DevWSLaunchTrace -Event "managed-windows-finalized" -Data ([ordered]@{
+                        set     = [string]$Plan.SetId
+                        app     = [string]$record.App.id
+                        windows = @($selection.Windows | ForEach-Object { [string]$_.WindowId })
+                    })
+                }
+                else {
+                    $remaining.Add($record) | Out-Null
+                }
+
+                continue
             }
 
             if ([string](Get-DevWSAppWindowHandling -Item $record.App) -eq "externalSession") {
@@ -906,7 +1282,7 @@ function Invoke-DevWSLaunchTransaction {
     $appPlacements = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
 
     foreach ($planItem in @($frozenPlan.Items)) {
-        if ([string]$planItem.Type -ine "app") { continue }
+        if ([string]$planItem.Type -ine "app" -and [string]$planItem.Type -ine "app-window") { continue }
 
         $appPlacements[[string]$planItem.ItemId] = [pscustomobject]@{
             ApplyGeometry = [bool]$planItem.ApplyGeometry

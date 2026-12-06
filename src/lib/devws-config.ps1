@@ -678,9 +678,9 @@ function Get-DevWSAppWindowHandling {
     # Optional app window-handling policy. Absent means the legacy 'single'
     # behavior, which is why this helper returns 'single' instead of $null:
     # 'single' is a real default, not a transitional unknown. An explicit value
-    # is validated as exactly 'single' or 'externalSession'; a non-string value
-    # returns $null so callers refuse instead of guessing. Terminals never carry
-    # a window-handling policy.
+    # is validated as exactly 'single', 'externalSession' or 'managedWindows';
+    # a non-string value returns $null so callers refuse instead of guessing.
+    # Terminals never carry a window-handling policy.
     if ((Get-DevWSProperty -Object $Item -Name "type") -ne "app") {
         return $null
     }
@@ -696,6 +696,131 @@ function Get-DevWSAppWindowHandling {
     }
 
     return $value
+}
+
+function Get-DevWSManagedWindows {
+    param(
+        [Parameter(Mandatory)]
+        $Item
+    )
+
+    # Managed-window child definitions. Only an app with the managedWindows
+    # policy may carry them; structural validation enforces that relationship.
+    # Returns an empty array for every other item so callers can iterate
+    # unconditionally.
+    if ((Get-DevWSProperty -Object $Item -Name "type") -ne "app") {
+        return @()
+    }
+
+    if (-not (Test-DevWSProperty -Object $Item -Name "managedWindows")) {
+        return @()
+    }
+
+    $windows = Get-DevWSProperty -Object $Item -Name "managedWindows"
+
+    if ($windows -isnot [array]) {
+        return @()
+    }
+
+    return @($windows)
+}
+
+function Get-DevWSManagedWindowEnabled {
+    param(
+        [Parameter(Mandatory)]
+        $Window
+    )
+
+    # Absent enabled means included, so a hand-written minimal definition still
+    # has a deterministic meaning. Validation rejects non-boolean values.
+    if (-not (Test-DevWSProperty -Object $Window -Name "enabled")) {
+        return $true
+    }
+
+    return [bool]$Window.enabled
+}
+
+function Get-DevWSManagedWindowTitleMatch {
+    param(
+        [Parameter(Mandatory)]
+        $Window
+    )
+
+    if (-not (Test-DevWSProperty -Object $Window -Name "titleMatch")) {
+        return $null
+    }
+
+    $rule = Get-DevWSProperty -Object $Window -Name "titleMatch"
+
+    if ($null -eq $rule -or $rule -isnot [System.Management.Automation.PSCustomObject]) {
+        return $null
+    }
+
+    return $rule
+}
+
+function Get-DevWSAppNewWindowArguments {
+    param(
+        [Parameter(Mandatory)]
+        $Item
+    )
+
+    if (-not (Test-DevWSProperty -Object $Item -Name "newWindowArgs")) {
+        return @()
+    }
+
+    $arguments = Get-DevWSProperty -Object $Item -Name "newWindowArgs"
+
+    if ($arguments -isnot [array]) {
+        return @()
+    }
+
+    return @($arguments)
+}
+
+function Get-DevWSManagedWindowItems {
+    param(
+        [Parameter(Mandatory)]
+        $App
+    )
+
+    # Flatten enabled managed-window children into stable pseudo-items that the
+    # existing geometry/profile machinery can resolve without special-casing
+    # every consumer. The 'parent/child' id is unambiguous because configured
+    # top-level ids may not contain '/'. A disabled parent disables every child.
+    $items = [System.Collections.Generic.List[object]]::new()
+    $parentEnabled = [bool](Get-DevWSProperty -Object $App -Name "enabled")
+    $parentId = [string](Get-DevWSProperty -Object $App -Name "id")
+
+    foreach ($window in @(Get-DevWSManagedWindows -Item $App)) {
+        if ($null -eq $window) {
+            continue
+        }
+
+        $childId = [string](Get-DevWSProperty -Object $window -Name "id")
+        $enabled = $parentEnabled -and (Get-DevWSManagedWindowEnabled -Window $window)
+
+        $items.Add([pscustomobject][ordered]@{
+            id                  = "$parentId/$childId"
+            type                = "app-window"
+            enabled             = $enabled
+            managedParentId     = $parentId
+            managedWindowId     = $childId
+            managedWindowName   = [string](Get-DevWSProperty -Object $window -Name "name")
+            managedWindow       = $window
+            managedParent       = $App
+            match               = (Get-DevWSProperty -Object $App -Name "match")
+            launch              = (Get-DevWSProperty -Object $App -Name "launch")
+            instanceMode        = (Get-DevWSProperty -Object $App -Name "instanceMode")
+            windowHandling      = "managedWindow"
+            titleMatch          = (Get-DevWSManagedWindowTitleMatch -Window $window)
+            layout              = (Get-DevWSProperty -Object $window -Name "layout")
+            layoutMode          = (Get-DevWSProperty -Object $window -Name "layoutMode")
+            layoutRelative      = (Get-DevWSProperty -Object $window -Name "layoutRelative")
+        }) | Out-Null
+    }
+
+    return @($items.ToArray())
 }
 
 function Resolve-DevWSInstanceModeValue {
@@ -768,6 +893,20 @@ function Get-DevWSSharedAppDefinitionDifference {
 
     if ([string]$leftHandling -cne [string]$rightHandling) {
         return "windowHandling"
+    }
+
+    $leftManaged  = ConvertTo-Json -InputObject @(Get-DevWSManagedWindows -Item $First)  -Depth 20 -Compress
+    $rightManaged = ConvertTo-Json -InputObject @(Get-DevWSManagedWindows -Item $Second) -Depth 20 -Compress
+
+    if ($leftManaged -cne $rightManaged) {
+        return "managedWindows"
+    }
+
+    $leftNewWindowArgs  = ConvertTo-Json -InputObject @(Get-DevWSAppNewWindowArguments -Item $First)  -Depth 5 -Compress
+    $rightNewWindowArgs = ConvertTo-Json -InputObject @(Get-DevWSAppNewWindowArguments -Item $Second) -Depth 5 -Compress
+
+    if ($leftNewWindowArgs -cne $rightNewWindowArgs) {
+        return "newWindowArgs"
     }
 
     return $null
@@ -1280,6 +1419,14 @@ function Add-DevWSWindowValidationErrors {
                 $Errors.Add("$label is a terminal and must not define 'windowHandling'; app window handling applies to apps only.")
             }
 
+            if ($RuleSet -eq "v3" -and (Test-DevWSProperty -Object $item -Name "managedWindows")) {
+                $Errors.Add("$label is a terminal and must not define 'managedWindows'; managed application windows apply to apps only.")
+            }
+
+            if ($RuleSet -eq "v3" -and (Test-DevWSProperty -Object $item -Name "newWindowArgs")) {
+                $Errors.Add("$label is a terminal and must not define 'newWindowArgs'; managed application windows apply to apps only.")
+            }
+
             $tabs = Get-DevWSProperty -Object $item -Name "tabs"
 
             if (-not (Test-DevWSProperty -Object $item -Name "tabs") -or $tabs -isnot [array] -or @($tabs).Count -lt 1) {
@@ -1459,26 +1606,26 @@ function Add-DevWSWindowValidationErrors {
                 }
 
                 # Optional window-handling policy. Omitted means 'single'; an
-                # explicit value is strictly validated and externalSession is
-                # only meaningful when the app is shared, because an owned
-                # dedicated window can never be a multi-window external group.
+                # explicit value is strictly validated. externalSession and
+                # managedWindows are only meaningful when the app is shared,
+                # because a dedicated app owns exactly one window.
                 $windowHandling = $null
 
                 if (Test-DevWSProperty -Object $item -Name "windowHandling") {
                     $rawHandling = Get-DevWSProperty -Object $item -Name "windowHandling"
 
                     if ($rawHandling -isnot [string]) {
-                        $Errors.Add("$label 'windowHandling' must be the string 'single' or 'externalSession' (got a non-string value).")
+                        $Errors.Add("$label 'windowHandling' must be the string 'single', 'externalSession' or 'managedWindows' (got a non-string value).")
                     }
-                    elseif ($rawHandling -cne "single" -and $rawHandling -cne "externalSession") {
-                        $Errors.Add("$label 'windowHandling' must be exactly 'single' or 'externalSession' (got '$rawHandling'). Use lower case, or omit the property for 'single'.")
+                    elseif ($rawHandling -cne "single" -and $rawHandling -cne "externalSession" -and $rawHandling -cne "managedWindows") {
+                        $Errors.Add("$label 'windowHandling' must be exactly 'single', 'externalSession' or 'managedWindows' (got '$rawHandling'). Use lower case, or omit the property for 'single'.")
                     }
                     else {
                         $windowHandling = $rawHandling
                     }
                 }
 
-                if ($windowHandling -ceq "externalSession") {
+                if ($windowHandling -ceq "externalSession" -or $windowHandling -ceq "managedWindows") {
                     $explicitMode = $null
 
                     if (Test-DevWSProperty -Object $item -Name "instanceMode") {
@@ -1486,10 +1633,147 @@ function Add-DevWSWindowValidationErrors {
                     }
 
                     if ([string]::IsNullOrEmpty($explicitMode)) {
-                        $Errors.Add("$label 'windowHandling' 'externalSession' requires an explicit 'instanceMode' of 'shared'.")
+                        $Errors.Add("$label 'windowHandling' '$windowHandling' requires an explicit 'instanceMode' of 'shared'.")
                     }
                     elseif ($explicitMode -cne "shared") {
-                        $Errors.Add("$label 'windowHandling' 'externalSession' requires 'instanceMode' 'shared' (got '$explicitMode').")
+                        $Errors.Add("$label 'windowHandling' '$windowHandling' requires 'instanceMode' 'shared' (got '$explicitMode').")
+                    }
+                }
+
+                $hasManagedWindows = Test-DevWSProperty -Object $item -Name "managedWindows"
+                $managedWindowArray = $null
+
+                if ($hasManagedWindows) {
+                    $managedWindowArray = Get-DevWSProperty -Object $item -Name "managedWindows"
+                }
+
+                if ($windowHandling -ceq "managedWindows") {
+                    if (-not $hasManagedWindows -or $managedWindowArray -isnot [array] -or @($managedWindowArray).Count -lt 1) {
+                        $Errors.Add("$label 'windowHandling' 'managedWindows' requires a non-empty 'managedWindows' array.")
+                    }
+                    else {
+                        $seenManagedWindowIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                        $enabledManagedWindowCount = 0
+
+                        for ($w = 0; $w -lt @($managedWindowArray).Count; $w++) {
+                            $managedWindow = $managedWindowArray[$w]
+                            $managedLabel = "$label managedWindows[$w]"
+
+                            if ($null -eq $managedWindow -or $managedWindow -isnot [System.Management.Automation.PSCustomObject]) {
+                                $Errors.Add("$managedLabel must be a JSON object.")
+                                continue
+                            }
+
+                            $managedWindowId = $null
+
+                            if (-not (Test-DevWSProperty -Object $managedWindow -Name "id") -or
+                                $managedWindow.id -isnot [string] -or
+                                [string]::IsNullOrWhiteSpace([string]$managedWindow.id)) {
+                                $Errors.Add("$managedLabel is missing a non-empty string 'id'.")
+                            }
+                            else {
+                                $managedWindowId = [string]$managedWindow.id
+                                $managedLabel = "$label managedWindows[$w] ('$managedWindowId')"
+
+                                if (-not (Test-DevWSStableIdSyntax -Id $managedWindowId)) {
+                                    $Errors.Add("$managedLabel 'id' contains unsupported characters. IDs may only contain letters, digits, '.', '_' and '-'.")
+                                }
+
+                                if (-not $seenManagedWindowIds.Add($managedWindowId)) {
+                                    $Errors.Add("$managedLabel has a duplicate id. Managed-window ids are unique case-insensitively within the application.")
+                                }
+                            }
+
+                            if (-not (Test-DevWSProperty -Object $managedWindow -Name "name") -or
+                                $managedWindow.name -isnot [string] -or
+                                [string]::IsNullOrWhiteSpace([string]$managedWindow.name)) {
+                                $Errors.Add("$managedLabel 'name' must be a non-empty string.")
+                            }
+
+                            if (Test-DevWSProperty -Object $managedWindow -Name "enabled") {
+                                if ($managedWindow.enabled -isnot [bool]) {
+                                    $Errors.Add("$managedLabel 'enabled' must be true or false when present.")
+                                }
+                                elseif ([bool]$managedWindow.enabled) {
+                                    $enabledManagedWindowCount++
+                                }
+                            }
+                            else {
+                                $enabledManagedWindowCount++
+                            }
+
+                            Add-DevWSRectValidationErrors -Errors $Errors -Rect (Get-DevWSProperty -Object $managedWindow -Name "layout") -Label $managedLabel -FieldLabel "layout"
+                            Add-DevWSRelativeLayoutValidationErrors -Errors $Errors -Item $managedWindow -Label $managedLabel
+
+                            if (Test-DevWSProperty -Object $managedWindow -Name "titleMatch") {
+                                $titleMatch = Get-DevWSProperty -Object $managedWindow -Name "titleMatch"
+
+                                if ($null -eq $titleMatch -or $titleMatch -isnot [System.Management.Automation.PSCustomObject]) {
+                                    $Errors.Add("$managedLabel 'titleMatch' must be an object with 'kind' and 'value'.")
+                                }
+                                else {
+                                    foreach ($property in @($titleMatch.PSObject.Properties)) {
+                                        if ($property.Name -notin @("kind", "value")) {
+                                            $Errors.Add("$managedLabel titleMatch has unexpected property '$($property.Name)'. Allowed: kind, value.")
+                                        }
+                                    }
+
+                                    $titleKind = Get-DevWSProperty -Object $titleMatch -Name "kind"
+
+                                    if ($titleKind -isnot [string] -or ($titleKind -cne "contains" -and $titleKind -cne "regex")) {
+                                        $Errors.Add("$managedLabel titleMatch.kind must be exactly 'contains' or 'regex' (got '$titleKind').")
+                                    }
+
+                                    $titleValue = Get-DevWSProperty -Object $titleMatch -Name "value"
+
+                                    if ($titleValue -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$titleValue)) {
+                                        $Errors.Add("$managedLabel titleMatch.value must be a non-empty string.")
+                                    }
+                                    elseif ([string]$titleValue -match "[\r\n]") {
+                                        $Errors.Add("$managedLabel titleMatch.value must not contain newline characters.")
+                                    }
+                                    elseif ($titleKind -ceq "regex") {
+                                        try {
+                                            $null = [regex]::new([string]$titleValue)
+                                        }
+                                        catch {
+                                            $Errors.Add("$managedLabel titleMatch.value is not a valid regular expression: $($_.Exception.Message)")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if ($enabledManagedWindowCount -eq 0) {
+                            $Errors.Add("$label 'managedWindows' must contain at least one enabled window definition.")
+                        }
+                    }
+                }
+                elseif ($hasManagedWindows) {
+                    $Errors.Add("$label defines 'managedWindows' but 'windowHandling' is not 'managedWindows'.")
+                }
+
+                if (Test-DevWSProperty -Object $item -Name "newWindowArgs") {
+                    $newWindowArgs = Get-DevWSProperty -Object $item -Name "newWindowArgs"
+
+                    if ($windowHandling -cne "managedWindows") {
+                        $Errors.Add("$label 'newWindowArgs' is only allowed with 'windowHandling' 'managedWindows'.")
+                    }
+                    elseif ($newWindowArgs -isnot [array]) {
+                        $Errors.Add("$label 'newWindowArgs' must be an array.")
+                    }
+                    else {
+                        foreach ($argument in $newWindowArgs) {
+                            if ($argument -isnot [string] -and -not (Test-DevWSInteger $argument)) {
+                                $Errors.Add("$label 'newWindowArgs' entries must be strings or numbers.")
+                                break
+                            }
+
+                            if ($argument -is [string] -and $argument -match "[\r\n]") {
+                                $Errors.Add("$label 'newWindowArgs' entries must not contain newline characters.")
+                                break
+                            }
+                        }
                     }
                 }
             }
@@ -1629,6 +1913,20 @@ function Add-DevWSLayoutProfileValidationErrors {
 
             if (-not [string]::IsNullOrWhiteSpace($itemId)) {
                 $itemIds[$itemId] = $itemId
+
+                # Managed child windows participate in profiles through their
+                # stable parent/child identity, exactly like the projection and
+                # lifecycle planner expose them.
+                if ((Get-DevWSAppWindowHandling -Item $item) -eq "managedWindows") {
+                    foreach ($managedWindow in @(Get-DevWSManagedWindows -Item $item)) {
+                        $managedWindowId = [string](Get-DevWSProperty -Object $managedWindow -Name "id")
+
+                        if (-not [string]::IsNullOrWhiteSpace($managedWindowId)) {
+                            $managedItemId = "$itemId/$managedWindowId"
+                            $itemIds[$managedItemId] = $managedItemId
+                        }
+                    }
+                }
             }
         }
     }

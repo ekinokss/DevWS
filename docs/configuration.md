@@ -218,7 +218,9 @@ recreated; they never close or recreate a session by themselves.
 | `match` | object | yes | `kind` and `value`. |
 | `launch` | object | yes | `kind`, `value`, optional `args`. |
 | `instanceMode` | string | yes | Exactly `dedicated` or `shared`, lower case. |
-| `windowHandling` | string | no | Exactly `single` or `externalSession`, lower case. Absent means `single`. `externalSession` requires `instanceMode: "shared"`. |
+| `windowHandling` | string | no | Exactly `single`, `externalSession` or `managedWindows`, lower case. Absent means `single`. `externalSession` and `managedWindows` require `instanceMode: "shared"`. |
+| `managedWindows` | array | with `managedWindows` | One or more child definitions. |
+| `newWindowArgs` | array | no | Application-supported new-window arguments, only with `managedWindows`. |
 
 ### Match kinds
 
@@ -251,8 +253,9 @@ silently falls back from one mode to the other.
 
 - every occurrence of the same id must use the **same** mode. One mode per application id,
   configuration-wide;
-- if that mode is `shared`, all occurrences must agree on the `match`, `launch` and
-  `windowHandling` fields (layout and enabled state may differ).
+- if that mode is `shared`, all occurrences must agree on the `match`, `launch`,
+  `windowHandling`, `managedWindows` and `newWindowArgs` fields (layouts and enabled state may
+  differ).
 
 These rules are validated, so a configuration cannot express contradictory intent.
 
@@ -287,6 +290,50 @@ is equivalent to `"single"`.
   `instanceMode: "shared"`, because a dedicated app owns exactly one window. Validation
   rejects `externalSession` with `dedicated` (or with a missing mode) before any
   configuration write.
+
+- `managedWindows` — the shared application has independently managed child windows. Each
+  child is named, may carry a persistent title marker, and has its own geometry, relative
+  intent and inclusion flag:
+
+```json
+{
+  "id": "firefox",
+  "type": "app",
+  "enabled": true,
+  "match": { "kind": "exe", "value": "firefox.exe" },
+  "launch": {
+    "kind": "exe",
+    "value": "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+    "args": []
+  },
+  "instanceMode": "shared",
+  "windowHandling": "managedWindows",
+  "newWindowArgs": [ "-new-window", "about:blank" ],
+  "layout": { "x": 0, "y": 0, "w": 1920, "h": 1040 },
+  "managedWindows": [
+    {
+      "id": "work",
+      "name": "Work",
+      "enabled": true,
+      "titleMatch": { "kind": "contains", "value": "[Work]" },
+      "layout": { "x": 0, "y": 0, "w": 960, "h": 1040 }
+    },
+    {
+      "id": "docs",
+      "name": "Docs",
+      "enabled": true,
+      "layout": { "x": 960, "y": 0, "w": 960, "h": 1040 }
+    }
+  ]
+}
+```
+
+The stable child identity is `appId/windowId` for layout profiles and CLI references.
+`titleMatch` accepts `kind: "contains"` or `"regex"`. A definition without a marker may claim
+the sole unclaimed live window only when it is the only unmarked definition; otherwise the
+selection is ambiguous and refused. Live windows are reused; missing children are created at
+most once after a bounded session-restore settle period; unrelated windows are never closed or
+rearranged. See [cli.md](cli.md) for `ws add-window` and `ws set-window`.
 
 Group classification is observational and fail-closed: zero eligible visible windows is
 `missing`; any visible matching window that carries a DevWS ownership property is a conflict;

@@ -102,8 +102,9 @@
                                   AutomationProperties.Name="Application window behavior">
                             <ComboBoxItem Content="Restore window position" Tag="single" />
                             <ComboBoxItem Content="Application-managed external session" Tag="externalSession" />
+                            <ComboBoxItem Content="Managed windows" Tag="managedWindows" />
                         </ComboBox>
-                        <TextBlock Text="Application-managed requires shared instance mode; DevWS will leave window placement to the application."
+                        <TextBlock Text="Application-managed and managed windows require shared instance mode. Managed windows are named and positioned independently."
                                    Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,3,0,0" />
                     </StackPanel>
                 </Expander>

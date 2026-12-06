@@ -35,7 +35,7 @@ to avoid surprises.
 | Class | Touches live windows | Writes configuration | Commands |
 | --- | --- | --- | --- |
 | **Observational** | no | no | `list` / `show`, `status`, `show-layout`, `bindings`, `sets`, `monitors`, `detect-app`, `doctor` / `health`, `help` |
-| **Configuration only** | no | yes | `enable`, `disable`, `remove`, `add-terminal`, `set-path` / `set`, `set-command`, `add-app`, `set-instance-mode`, `set-launch`, `set-match`, `set-app-args`, `rename`, `clone-terminal`, `clone-app`, `set-geometry`, `reset-layout`, `layout-profile`, `add-set`, `clone-set`, `rename-set`, `remove-set`, `set-default`, `edit` |
+| **Configuration only** | no | yes | `enable`, `disable`, `remove`, `add-terminal`, `set-path` / `set`, `set-command`, `add-app`, `add-window`, `set-window`, `set-instance-mode`, `set-launch`, `set-match`, `set-app-args`, `rename`, `clone-terminal`, `clone-app`, `set-geometry`, `reset-layout`, `layout-profile`, `add-set`, `clone-set`, `rename-set`, `remove-set`, `set-default`, `edit` |
 | **Configuration + generated hotkeys** | no | yes | `bind`, `unbind`, `sync-hotkeys` |
 | **Layout capture** | reads window geometry | yes | `save-layout`, `save` |
 | **Lifecycle** | **yes** | no | `launch`, `focus` |
@@ -79,6 +79,7 @@ Ensure all enabled items exist and restore their saved layout.
 
 - Existing terminal sessions are preserved; only missing items are created.
 - An `externalSession` app is never moved or assigned a primary window. A present group is left untouched; a genuinely missing group is launched at most once and accepted with one or more visible windows. Conflict/ownership errors refuse that app without launching.
+- A `managedWindows` app resolves each named child independently by its persistent title marker, or by the sole unclaimed window when exactly one unmarked definition remains. Each resolved child is moved to its own saved rectangle. Missing children are created through the app's `newWindowArgs` at most once per child after a bounded session-restore settle period. Unrelated windows are never moved, focused or closed, and enumeration order or changing page titles are never used to assign identity.
 - Placement uses the effective layout: the exact topology layout profile when the current monitors match one, otherwise each item's fallback layout.
 - A profile-aware set refuses the launch before any side effect when the topology is unsafe or a matched profile rectangle is unreachable; an unreachable fallback rectangle is reported and that item is left unmoved. A group's stored geometry never participates in this decision.
 - No monitor watcher and no automatic retile: the next explicit launch observes a new topology.
@@ -96,6 +97,7 @@ Bring existing items forward without creating or repositioning anything.
 
 - Does not launch missing items and does not move or resize windows.
 - An `externalSession` group is an explicit no-op: DevWS never chooses or activates one of its windows. A present or missing group produces a diagnostic; conflict/ownership errors refuse the app operation. Other apps and terminals still focus normally.
+- A `managedWindows` app focuses the first resolved child in configured order. Ambiguous identity or an ownership conflict refuses the app instead of choosing by enumeration order.
 
 ```powershell
 ws focus
@@ -123,6 +125,7 @@ Show the current configured and live state of a workspace set.
 
 - Reports terminals and apps with live presence, ambiguity and ownership observations, plus tracked cwd where available.
 - Reports an `externalSession` app as `present` with its exact visible-window count, `missing`, `conflict` (a member carries DevWS ownership) or `error` (ownership/snapshot integrity). It never reports a primary HWND for a group.
+- Reports a `managedWindows` app by its resolved-child count, with `missing`, `conflict` or `ambiguous` when the configured markers cannot identify each child safely.
 - Reports `inaccessible` when a live terminal exists but its tab identity cannot be verified. This is distinct from `missing` and is counted separately; a cached HWND alone is never reported as present.
 - Reports broker/coordinator liveness and deployed-generation currency; a stale host is reported, never restarted.
 - Strictly observational: never launches, focuses, repairs, or writes anything.
@@ -144,7 +147,8 @@ Capture and persist geometry for all enabled DevWS-managed items (all-or-nothing
 - A profile-targeted save writes absolute profile entries only and never changes `layoutRelative` or `item.layout`, even for relative items.
 - Fails without changing config if any enabled item cannot be captured, a relative anchor is ambiguous or unpersistable, or the topology changes during capture.
 - An `externalSession` app is excluded from geometry capture and all layout writes, visible or absent. Its stored fallback and profile entries are preserved unchanged; no group profile entry is created.
-- A set containing only `externalSession` apps reports `No managed geometry targets` and writes nothing.
+- A `managedWindows` app captures every enabled child independently into `managedWindows[n].layout` or the matching profile key `app/window`; a missing or ambiguous child refuses the whole save. Unselected child definitions are untouched.
+- A set containing only `externalSession` apps, or a managed-windows app with no enabled children, reports `No managed geometry targets` and writes nothing.
 
 ```powershell
 ws save-layout
@@ -159,6 +163,7 @@ Save geometry plus reliable tracked per-tab cwd and the configured activeTab.
 
 - Geometry is required and follows the same profile storage routing as ws save-layout.
 - `externalSession` apps are excluded from geometry capture and all layout writes; their fallback and profile geometry is preserved. A group-only set is an explicit no-op with no canonical write.
+- `managedWindows` children are captured independently exactly as in `ws save-layout`; their profile entries use the stable `app/window` key.
 - Every configured terminal tab resolves its own tracked cwd independently; reliable cwd is opportunistic and always global (terminal.path for tab 0, per-tab overrides only when required), never per profile.
 - Unavailable cwd keeps the existing effective path for that tab.
 - The configured activeTab is saved only from a reliable managed-tab observation; anything else keeps the existing value.
@@ -179,6 +184,7 @@ Show the effective operational geometry for configured items (read-only).
 
 - Shows the current topology fingerprint, the profile/relative/fallback routing, and effective rectangles.
 - An `externalSession` item is annotated `external session — positions controlled by the application`; no effective rectangle is shown and the stored fallback is never claimed as its live position.
+- A `managedWindows` app is shown as a container followed by each `app/window` child and its independently resolved effective rectangle.
 - A sparse matched profile marks the items it omits; their relative intent or absolute fallback still applies. Unreachable rectangles are marked too.
 - Relative items also show their mode, monitor identity/instance, basis, normalized rectangle, resolved placement, and any fallback or missing/ambiguous/unavailable reason.
 - Relative placement is operational for targeted items. Ordinary set launch targets enabled items; explicit targeted resets follow their own target selection. Skipped placements are marked. There is no live monitor watcher or automatic retile.
@@ -283,16 +289,42 @@ ws set-tab-title notes 1 workspace
 ws set-tab-title notes 2 auto
 ```
 
-### `ws add-app <id> <launch-kind> <launch-value> <match-kind> <match-value> <instance-mode>`
+### `ws add-app <id> <launch-kind> <launch-value> <match-kind> <match-value> <instance-mode> [single|externalSession|managedWindows] [new-window args...]`
 
-Add an app with an explicit dedicated/shared mode (config only).
+Add an app with an explicit dedicated/shared mode and optional window policy (config only).
 
 - Launch kinds: exe, appId. Match kinds: exe, processPathContains.
 - The instance-mode argument is required; same-id apps across sets share one mode.
+- `managedWindows` requires shared mode, starts with one enabled `window-1` definition, and accepts optional new-window arguments used only when a missing child must be created.
 - Copies the last app layout; the app is not launched.
 
 ```powershell
 ws add-app notes exe "C:\Program Files\Notes\Notes.exe" exe Notes.exe dedicated
+ws add-app firefox exe "C:\Program Files\Mozilla Firefox\firefox.exe" exe firefox.exe shared managedWindows -new-window about:blank
+```
+
+### `ws add-window <app-ref> <window-id> <name> [persistent-title-marker]`
+
+Add one managed-window definition to an app that already uses `managedWindows` (config only).
+
+- The optional marker is a case-insensitive contains rule supplied by the user or an existing browser extension. It is never inferred from a live page title.
+- Geometry starts from the app fallback and can be changed with `ws set-window` or the editor.
+- No live window is created, moved, closed or focused.
+
+```powershell
+ws add-window firefox work "Work" "[Work]"
+```
+
+### `ws set-window <app-ref> <window-id> <name> [persistent-title-marker] [x y width height]`
+
+Update one managed-window definition (config only).
+
+- Pass an empty marker to remove it.
+- Geometry values are optional but must be supplied together.
+- No live window is changed; the next restore applies the saved geometry.
+
+```powershell
+ws set-window firefox work "Work" "[Work]" 0 0 1280 900
 ```
 
 ### `ws set-instance-mode <app-id> <dedicated|shared>`
@@ -642,7 +674,7 @@ set-management commands.
 
 | Topic | Direct shortcut | Commands covered |
 | --- | --- | --- |
-| `items` | `ws items` | enable, disable, remove, add-terminal, set-path, set-command, add-app, set-instance-mode, set-launch, set-match, set-app-args, rename, clone-terminal, clone-app |
+| `items` | `ws items` | enable, disable, remove, add-terminal, set-path, set-command, add-app, add-window, set-window, set-instance-mode, set-launch, set-match, set-app-args, rename, clone-terminal, clone-app |
 | `sets` | — | sets, add-set, clone-set, rename-set, remove-set, set-default |
 | `layout` | `ws layout` | save-layout, save, show-layout, set-geometry, reset-layout, layout-profile |
 | `hotkeys` | `ws hotkeys` | bind, unbind, bindings, sync-hotkeys |

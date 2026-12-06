@@ -289,9 +289,16 @@ function Remove-DevWSItem {
     $target.windows = @($target.windows | Where-Object { -not ($_.id -ieq $item.id) })
 
     # Topology layout profiles are sparse and keyed by item id: sweep every
-    # profile in the target set so no orphan key remains.
+    # profile in the target set so no orphan key remains, including the stable
+    # app/window identities of a managed-windows item.
     foreach ($profileObject in @(Get-DevWSLayoutProfiles -Set $target)) {
         Remove-DevWSLayoutProfileEntry -Profile $profileObject -ItemId ([string]$item.id)
+
+        foreach ($managedWindow in @(Get-DevWSManagedWindows -Item $item)) {
+            $childId = [string](Get-DevWSProperty -Object $managedWindow -Name "id")
+            if ([string]::IsNullOrWhiteSpace($childId)) { continue }
+            Remove-DevWSLayoutProfileEntry -Profile $profileObject -ItemId "$([string]$item.id)/$childId"
+        }
     }
 
     Assert-DevWSConfig -Config $Config -Source "workspace mutation"
@@ -542,8 +549,10 @@ function New-DevWSAppDefinition {
         [Parameter(Mandatory)]
         [AllowEmptyString()]
         [string]$InstanceMode,
-        [ValidateSet("single", "externalSession")]
+        [ValidateSet("single", "externalSession", "managedWindows")]
         [string]$WindowHandling = "single",
+        [AllowEmptyCollection()]
+        [object[]]$NewWindowArgs = @(),
         [Parameter(Mandatory)]
         $Layout
     )
@@ -575,6 +584,26 @@ function New-DevWSAppDefinition {
     if ($WindowHandling -ceq "externalSession") {
         $definition | Add-Member -NotePropertyName "windowHandling" -NotePropertyValue "externalSession" -Force
     }
+    elseif ($WindowHandling -ceq "managedWindows") {
+        $definition | Add-Member -NotePropertyName "windowHandling" -NotePropertyValue "managedWindows" -Force
+        $definition | Add-Member -NotePropertyName "managedWindows" -NotePropertyValue @(
+            [pscustomobject][ordered]@{
+                id      = "window-1"
+                name    = "Window 1"
+                enabled = $true
+                layout  = [pscustomobject][ordered]@{
+                    x = [int]$Layout.x
+                    y = [int]$Layout.y
+                    w = [int]$Layout.w
+                    h = [int]$Layout.h
+                }
+            }
+        ) -Force
+
+        if (@($NewWindowArgs).Count -gt 0) {
+            $definition | Add-Member -NotePropertyName "newWindowArgs" -NotePropertyValue @($NewWindowArgs) -Force
+        }
+    }
 
     return $definition
 }
@@ -599,8 +628,10 @@ function Add-DevWSApp {
         [Parameter(Mandatory)]
         [AllowEmptyString()]
         [string]$InstanceMode,
-        [ValidateSet("single", "externalSession")]
+        [ValidateSet("single", "externalSession", "managedWindows")]
         [string]$WindowHandling = "single",
+        [AllowEmptyCollection()]
+        [object[]]$NewWindowArgs = @(),
         $Set
     )
 
@@ -630,6 +661,7 @@ function Add-DevWSApp {
         -MatchValue $MatchValue `
         -InstanceMode $canonicalMode `
         -WindowHandling $WindowHandling `
+        -NewWindowArgs @($NewWindowArgs) `
         -Layout $layout
 
     $target.windows = @($target.windows) + $item
@@ -1107,6 +1139,11 @@ function Rename-DevWSItem {
     Assert-DevWSRenameTarget -Config $Config -Item $item -NewId $NewId -Set $target
 
     $oldId = [string]$item.id
+    $managedChildIds = @(
+        foreach ($managedWindow in @(Get-DevWSManagedWindows -Item $item)) {
+            [string](Get-DevWSProperty -Object $managedWindow -Name "id")
+        }
+    )
 
     # Identity model: `id` is the stable CLI/config identity; a terminal's
     # `windowId` is the Windows Terminal named-window identity. Rename changes
@@ -1119,6 +1156,15 @@ function Rename-DevWSItem {
     # set (case-only renames update the stored key casing in place).
     foreach ($profileObject in @(Get-DevWSLayoutProfiles -Set $target)) {
         Rename-DevWSLayoutProfileEntry -Profile $profileObject -OldId $oldId -NewId $NewId
+
+        foreach ($childId in $managedChildIds) {
+            if ([string]::IsNullOrWhiteSpace($childId)) { continue }
+
+            Rename-DevWSLayoutProfileEntry `
+                -Profile $profileObject `
+                -OldId "$oldId/$childId" `
+                -NewId "$NewId/$childId"
+        }
     }
 
     Assert-DevWSConfig -Config $Config -Source "workspace mutation"
@@ -1328,6 +1374,47 @@ function Copy-DevWSAppDefinition {
 
     if ($null -ne $instanceMode) {
         $definition["instanceMode"] = $instanceMode
+    }
+
+    $windowHandling = Get-DevWSAppWindowHandling -Item $App
+
+    if ($windowHandling -ne "single") {
+        $definition["windowHandling"] = $windowHandling
+    }
+
+    if ($windowHandling -eq "managedWindows") {
+        $definition["managedWindows"] = @(
+            foreach ($managedWindow in @(Get-DevWSManagedWindows -Item $App)) {
+                $copy = [ordered]@{
+                    id      = [string]$managedWindow.id
+                    name    = [string]$managedWindow.name
+                    layout  = Copy-DevWSLayout -Layout $managedWindow.layout
+                }
+
+                if (Test-DevWSProperty -Object $managedWindow -Name "enabled") {
+                    $copy["enabled"] = [bool]$managedWindow.enabled
+                }
+
+                if (Test-DevWSProperty -Object $managedWindow -Name "titleMatch") {
+                    $copy["titleMatch"] = [pscustomobject][ordered]@{
+                        kind  = [string]$managedWindow.titleMatch.kind
+                        value = [string]$managedWindow.titleMatch.value
+                    }
+                }
+
+                foreach ($name in @((Get-DevWSItemRelativeLayoutCopyFields -Item $managedWindow).Keys)) {
+                    $copy[$name] = (Get-DevWSItemRelativeLayoutCopyFields -Item $managedWindow)[$name]
+                }
+
+                [pscustomobject]$copy
+            }
+        )
+
+        $newWindowArgs = @(Get-DevWSAppNewWindowArguments -Item $App)
+
+        if ($newWindowArgs.Count -gt 0) {
+            $definition["newWindowArgs"] = $newWindowArgs
+        }
     }
 
     $relativeFields = Get-DevWSItemRelativeLayoutCopyFields -Item $App

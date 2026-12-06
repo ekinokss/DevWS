@@ -237,6 +237,32 @@ The editor backend independently refuses any draft geometry mutation addressing 
 group item (`external-session-geometry`), so a crafted or outdated client cannot overwrite
 that compatibility geometry.
 
+### Managed application windows
+
+`windowHandling: "managedWindows"` is a third shared-app policy. The app item remains a policy
+container; its `managedWindows` children are flattened to stable `appId/windowId` pseudo-items
+for the existing effective-layout, relative and profile resolver. The container has no effective
+rectangle and is never moved.
+
+`Resolve-DevWSManagedWindowSelection` is a pure, fail-closed assignment:
+
+- an explicit `titleMatch` (`contains` or `regex`) claims exactly one eligible, unowned window;
+- a definition without a marker may claim the sole unclaimed window only when it is the only
+  unmarked definition;
+- two definitions claiming one handle, duplicate markers, multiple unclaimed windows, any
+  ownership tag or unreadable ownership make the selection ambiguous/conflicting and resolve
+  nothing;
+- enumeration order and changing page titles are never identity inputs.
+
+Launch reuses resolved children and moves each to its own placement. A missing child is created
+at most once through `newWindowArgs`, after a bounded settle period when the application was
+just launched, so Firefox session restore is not duplicated. Creation, reuse, focus and status
+never close or rearrange unrelated windows. Capture and `ws save` store each enabled child
+independently in `managedWindows[n].layout` or the profile key `appId/windowId`; a missing or
+ambiguous child refuses the all-or-nothing save. The editor projects the container plus each
+child item, allowing child selection, naming, markers, inclusion and independent geometry while
+the backend still refuses geometry writes to the container.
+
 Freshness is operation-specific. `ws status` takes one fresh tolerant window enumeration per
 invocation because presence and count are its output; a failed or corrupt observation is
 reported as `error`/`conflict`, never as a false success. `ws focus` takes one shared probe for

@@ -271,6 +271,14 @@ function Get-DevWSGeometryTargetGroups {
             continue
         }
 
+        if ([string]$item.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $item) -eq "managedWindows") {
+            $enabledChildren = @(Get-DevWSManagedWindowItems -App $item | Where-Object { [bool]$_.enabled })
+
+            if ($enabledChildren.Count -eq 0) {
+                continue
+            }
+        }
+
         $managed.Add($item) | Out-Null
     }
 
@@ -374,6 +382,29 @@ function Invoke-DevWSFocus {
         foreach ($app in $apps) {
             $appRef = "$($target.SetId)/$([string]$app.id)"
 
+            if ((Get-DevWSAppWindowHandling -Item $app) -eq "managedWindows") {
+                $selection = Resolve-DevWSManagedWindowSelection `
+                    -Probed $initialAppProbe `
+                    -SetId $target.SetId `
+                    -ItemId ([string]$app.id) `
+                    -App $app
+
+                if ($selection.Status -in @("ambiguous", "conflict", "error")) {
+                    throw $selection.Message
+                }
+
+                $firstResolved = @($selection.Windows | Where-Object { $_.Status -eq "resolved" }) | Select-Object -First 1
+
+                if ($null -ne $firstResolved) {
+                    Focus-DevWSWindowHwnd -Hwnd ([long]$firstResolved.Hwnd) -Context "app '$appRef' window '$($firstResolved.WindowId)'"
+                }
+                else {
+                    Write-Host ("App '{0}' has no resolved managed windows; nothing to focus." -f $appRef) -ForegroundColor DarkGray
+                }
+
+                continue
+            }
+
             if ((Get-DevWSAppWindowHandling -Item $app) -eq "externalSession") {
                 $group = Resolve-DevWSAppWindowGroup `
                     -Probed $initialAppProbe `
@@ -469,7 +500,9 @@ function Get-DevWSLiveLayoutCapture {
     $terminals = @(Get-DevWSEnabledItems -Config $context.Config -Set $target.Set -Type "terminal")
     $apps      = @(Get-DevWSEnabledItems -Config $context.Config -Set $target.Set -Type "app")
     $split     = Get-DevWSGeometryTargetGroups -Items @($terminals + $apps)
-    $geometryApps = @($split.Managed | Where-Object { [string]$_.type -eq "app" })
+    $allGeometryApps = @($split.Managed | Where-Object { [string]$_.type -eq "app" })
+    $managedWindowApps = @($allGeometryApps | Where-Object { (Get-DevWSAppWindowHandling -Item $_) -eq "managedWindows" })
+    $geometryApps = @($allGeometryApps | Where-Object { (Get-DevWSAppWindowHandling -Item $_) -ne "managedWindows" })
     $windowGroups = @($split.ExternalSessions)
 
     $runtimeRoot  = Get-DevWSRuntimeRoot
@@ -480,9 +513,11 @@ function Get-DevWSLiveLayoutCapture {
         Target               = $target
         Terminals            = $terminals
         Apps                 = $apps
-        GeometryApps         = $geometryApps
+        GeometryApps         = $allGeometryApps
         WindowGroups         = $windowGroups
         AppGeometry          = @{}
+        ManagedWindowGeometry = @{}
+        ManagedWindowApps    = $managedWindowApps
         TerminalGeometry     = @{}
         TerminalTabSnapshots = $null
         CaptureFiles         = @($appOut)
@@ -499,7 +534,7 @@ function Get-DevWSLiveLayoutCapture {
     # No app enumeration is needed when every enabled app is such a group: the
     # save writes no group rectangle, so an absent/duplicated browser window
     # must not block terminal geometry (and no stale snapshot is consumed).
-    if (($terminals.Count + $geometryApps.Count) -eq 0) {
+    if (($terminals.Count + $allGeometryApps.Count) -eq 0) {
         return $capture
     }
 
@@ -539,6 +574,44 @@ function Get-DevWSLiveLayoutCapture {
             }
 
             $appGeometry[$app.id] = $rect
+        }
+    }
+
+    # Capture every enabled managed window independently. Identity is the same
+    # explicit title-marker/unambiguous-remainder policy used by launch; an
+    # ambiguous or missing child refuses the whole save before any write.
+    $managedWindowGeometry = @{}
+
+    if ($managedWindowApps.Count -gt 0) {
+        if ($null -eq $initialAppProbe) {
+            $initialAppProbe = @(Get-DevWSAppWindowProbe -Config $context.Config)
+        }
+
+        foreach ($app in $managedWindowApps) {
+            $appRef = "$($target.SetId)/$([string]$app.id)"
+            $selection = Resolve-DevWSManagedWindowSelection `
+                -Probed $initialAppProbe `
+                -SetId $target.SetId `
+                -ItemId ([string]$app.id) `
+                -App $app
+
+            if ($selection.Status -in @("ambiguous", "conflict", "error")) {
+                throw $selection.Message
+            }
+
+            foreach ($child in @($selection.Windows)) {
+                if ([string]$child.Status -ne "resolved") {
+                    throw "Managed window '$appRef/$($child.WindowId)' was not found; nothing was saved."
+                }
+
+                $rect = Get-DevWSWindowHwndRect -Hwnd ([long]$child.Hwnd)
+
+                if ($null -eq $rect -or -not $rect.Valid) {
+                    throw "Managed window '$appRef/$($child.WindowId)' geometry is minimized or invalid; nothing was saved."
+                }
+
+                $managedWindowGeometry["$([string]$app.id)/$([string]$child.WindowId)"] = $rect
+            }
         }
     }
 
@@ -589,13 +662,27 @@ function Get-DevWSLiveLayoutCapture {
         -RequiredIds @($geometryApps | ForEach-Object { $_.id }) `
         -SourceLabel "Application"
 
+    $managedRequiredIds = @(
+        foreach ($app in $managedWindowApps) {
+            foreach ($child in @(Get-DevWSManagedWindows -Item $app | Where-Object { Get-DevWSManagedWindowEnabled -Window $_ })) {
+                "$([string]$app.id)/$([string]$child.id)"
+            }
+        }
+    )
+
+    Assert-DevWSCaptureComplete `
+        -Captured $managedWindowGeometry `
+        -RequiredIds $managedRequiredIds `
+        -SourceLabel "Managed window"
+
     Assert-DevWSCaptureComplete `
         -Captured $terminalGeometry `
         -RequiredIds @($terminals | ForEach-Object { $_.id }) `
         -SourceLabel "Terminal"
 
-    $capture.AppGeometry      = $appGeometry
-    $capture.TerminalGeometry = $terminalGeometry
+    $capture.AppGeometry           = $appGeometry
+    $capture.ManagedWindowGeometry = $managedWindowGeometry
+    $capture.TerminalGeometry      = $terminalGeometry
 
     return $capture
 }
@@ -1047,6 +1134,17 @@ function Test-DevWSLayoutSetHasEnabledRelativeItems {
             continue
         }
 
+        if ([string](Get-DevWSProperty -Object $item -Name "type") -eq "app" -and
+            (Get-DevWSAppWindowHandling -Item $item) -eq "managedWindows") {
+            foreach ($child in @(Get-DevWSManagedWindows -Item $item | Where-Object { Get-DevWSManagedWindowEnabled -Window $_ })) {
+                if ([string](Get-DevWSProperty -Object $child -Name "layoutMode") -ceq "relative") {
+                    return $true
+                }
+            }
+
+            continue
+        }
+
         if ([string](Get-DevWSProperty -Object $item -Name "layoutMode") -ceq "relative") {
             return $true
         }
@@ -1080,12 +1178,35 @@ function Get-DevWSLayoutSaveEntries {
         $geometryApps = @($Capture.Apps)
     }
 
-    $items = @($geometryApps + @($Capture.Terminals))
+    $singleApps = @($geometryApps | Where-Object { (Get-DevWSAppWindowHandling -Item $_) -ne "managedWindows" })
+    $managedItems = @(
+        foreach ($app in @($geometryApps | Where-Object { (Get-DevWSAppWindowHandling -Item $_) -eq "managedWindows" })) {
+            foreach ($managedItem in @(Get-DevWSManagedWindowItems -App $app)) {
+                if ([bool]$managedItem.enabled) {
+                    $managedItem
+                }
+            }
+        }
+    )
+
+    $items = @($singleApps + $managedItems + @($Capture.Terminals))
 
     foreach ($item in $items) {
         if ($null -eq $item) { continue }
 
-        $rect = if ([string]$item.type -ieq "app") {
+        $managedParentId = Get-DevWSProperty -Object $item -Name "managedParentId"
+
+        $rect = if (-not [string]::IsNullOrWhiteSpace([string]$managedParentId)) {
+            $managedGeometry = Get-DevWSProperty -Object $Capture -Name "ManagedWindowGeometry"
+
+            if ($null -eq $managedGeometry) {
+                $null
+            }
+            else {
+                $managedGeometry[[string]$item.id]
+            }
+        }
+        elseif ([string]$item.type -ieq "app") {
             $Capture.AppGeometry[[string]$item.id]
         }
         else {
@@ -1147,6 +1268,15 @@ function Set-DevWSLayoutSaveEntry {
         return
     }
 
+    # Managed-window pseudo-items carry the canonical nested child object.
+    # Geometry and relative intent are written to that object so the parent
+    # application definition persists the change.
+    $target = Get-DevWSProperty -Object $Item -Name "managedWindow"
+
+    if ($null -eq $target) {
+        $target = $Item
+    }
+
     if ([string](Get-DevWSProperty -Object $Item -Name "layoutMode") -ceq "relative") {
         if ($null -eq $RelativeLayout) {
             $relativeUpdate = Get-DevWSRelativeLayoutFromCapture `
@@ -1161,10 +1291,10 @@ function Set-DevWSLayoutSaveEntry {
             $RelativeLayout = $relativeUpdate.RelativeLayout
         }
 
-        $Item.layoutRelative = $RelativeLayout
+        $target | Add-Member -NotePropertyName "layoutRelative" -NotePropertyValue $RelativeLayout -Force
     }
 
-    Set-DevWSLayout -Item $Item -Rect $Rect
+    Set-DevWSLayout -Item $target -Rect $Rect
 }
 
 function Get-DevWSLayoutSaveEffectiveRect {
@@ -1536,6 +1666,25 @@ function Save-DevWSLayout {
             continue
         }
 
+        if ($item.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $item) -eq "managedWindows") {
+            Write-Host ("  {0,-14} " -f $item.id) -ForegroundColor Yellow -NoNewline
+            Write-Host "managed windows"
+
+            foreach ($managedItem in @(Get-DevWSManagedWindowItems -App $item | Where-Object { [bool]$_.enabled })) {
+                $rect = if ($plan.Source -eq "profile" -and $null -ne $plan.Profile) {
+                    $entry = Get-DevWSLayoutProfileEntry -Profile $plan.Profile -ItemId ([string]$managedItem.id)
+                    if ($null -ne $entry) { $entry } else { $managedItem.layout }
+                } else {
+                    $managedItem.layout
+                }
+
+                Write-Host ("    {0,-12} " -f $managedItem.managedWindowId) -ForegroundColor DarkYellow -NoNewline
+                Write-Host ("x={0,5} y={1,5} w={2,5} h={3,5}" -f $rect.x, $rect.y, $rect.w, $rect.h)
+            }
+
+            continue
+        }
+
         $rect = Get-DevWSLayoutSaveEffectiveRect -Plan $plan -Item $item
 
         Write-Host ("  {0,-14} " -f $item.id) -ForegroundColor Yellow -NoNewline
@@ -1696,6 +1845,25 @@ function Save-DevWSWorkspace {
         if ($item.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $item) -eq "externalSession") {
             Write-Host ("  {0,-14} " -f $item.id) -ForegroundColor Yellow -NoNewline
             Write-Host "external session — positions controlled by application"
+            continue
+        }
+
+        if ($item.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $item) -eq "managedWindows") {
+            Write-Host ("  {0,-14} " -f $item.id) -ForegroundColor Yellow -NoNewline
+            Write-Host "managed windows"
+
+            foreach ($managedItem in @(Get-DevWSManagedWindowItems -App $item | Where-Object { [bool]$_.enabled })) {
+                $rect = if ($plan.Source -eq "profile" -and $null -ne $plan.Profile) {
+                    $entry = Get-DevWSLayoutProfileEntry -Profile $plan.Profile -ItemId ([string]$managedItem.id)
+                    if ($null -ne $entry) { $entry } else { $managedItem.layout }
+                } else {
+                    $managedItem.layout
+                }
+
+                Write-Host ("    {0,-12} " -f $managedItem.managedWindowId) -ForegroundColor DarkYellow -NoNewline
+                Write-Host ("x={0,5} y={1,5} w={2,5} h={3,5}" -f $rect.x, $rect.y, $rect.w, $rect.h)
+            }
+
             continue
         }
 
@@ -2296,15 +2464,25 @@ function Invoke-DevWSAddApp {
         [string]$LaunchValue,
         [string]$MatchKind,
         [string]$MatchValue,
-        [string]$InstanceMode
+        [string]$InstanceMode,
+        [string]$WindowHandling = "single",
+        [string[]]$NewWindowArgs = @()
     )
 
     if ([string]::IsNullOrWhiteSpace($Id)) {
-        throw "Usage: ws add-app <id> <launch-kind> <launch-value> <match-kind> <match-value> <instance-mode>"
+        throw "Usage: ws add-app <id> <launch-kind> <launch-value> <match-kind> <match-value> <instance-mode> [single|externalSession|managedWindows] [new-window args...]"
     }
 
     if ([string]::IsNullOrWhiteSpace($InstanceMode)) {
         throw "Usage: ws add-app <id> <launch-kind> <launch-value> <match-kind> <match-value> <instance-mode>. Every app requires an explicit 'dedicated' or 'shared' instance mode."
+    }
+
+    if ([string]::IsNullOrWhiteSpace($WindowHandling)) {
+        $WindowHandling = "single"
+    }
+
+    if ($WindowHandling -notin @("single", "externalSession", "managedWindows")) {
+        throw "ws add-app window handling must be 'single', 'externalSession' or 'managedWindows'."
     }
 
     $context = Get-DevWSContext
@@ -2318,7 +2496,9 @@ function Invoke-DevWSAddApp {
         -LaunchValue $LaunchValue `
         -MatchKind $MatchKind `
         -MatchValue $MatchValue `
-        -InstanceMode $InstanceMode
+        -InstanceMode $InstanceMode `
+        -WindowHandling $WindowHandling `
+        -NewWindowArgs @($NewWindowArgs)
 
     Save-DevWSConfig -Config $context.Config -Location $context.Location
 
@@ -2328,10 +2508,159 @@ function Invoke-DevWSAddApp {
     Write-Host "  match:    $($item.match.kind) '$($item.match.value)'"
     Write-Host "  launch:   $($item.launch.kind) '$($item.launch.value)'"
     Write-Host "  mode:     $($item.instanceMode)"
+    Write-Host "  windows:  $(Get-DevWSAppWindowHandling -Item $item)"
     Write-Host "  layout:   x=$($item.layout.x) y=$($item.layout.y) w=$($item.layout.w) h=$($item.layout.h)"
+
+    foreach ($managedWindow in @(Get-DevWSManagedWindows -Item $item)) {
+        Write-Host "  window:   $($managedWindow.id) '$($managedWindow.name)' x=$($managedWindow.layout.x) y=$($managedWindow.layout.y) w=$($managedWindow.layout.w) h=$($managedWindow.layout.h)"
+    }
     Write-Host ""
     Write-Host "Config only: the app was not launched." -ForegroundColor DarkGray
     Write-Host "Run 'ws launch', position the window, then 'ws save-layout' to persist its geometry." -ForegroundColor DarkGray
+}
+
+function Invoke-DevWSAddAppWindow {
+    param(
+        [string]$AppReference,
+        [string]$WindowId,
+        [string]$Name,
+        [string]$TitleMatch = ""
+    )
+
+    if ([string]::IsNullOrWhiteSpace($AppReference) -or [string]::IsNullOrWhiteSpace($WindowId)) {
+        throw "Usage: ws add-window <app-ref> <window-id> <name> [persistent-title-marker]"
+    }
+
+    if (-not (Test-DevWSStableIdSyntax -Id $WindowId)) {
+        throw "Managed-window id '$WindowId' may only contain letters, digits, '.', '_' and '-'."
+    }
+
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        throw "A managed window requires a non-empty name."
+    }
+
+    $context = Get-DevWSContext
+    $app = Resolve-DevWSAppById -Config $context.Config -Reference $AppReference -CommandName "ws add-window"
+
+    if ((Get-DevWSAppWindowHandling -Item $app) -ne "managedWindows") {
+        throw "App '$($app.id)' does not use the managedWindows policy. Set it with 'ws app-settings' in the editor first."
+    }
+
+    if (@(Get-DevWSManagedWindows -Item $app | Where-Object { [string]$_.id -ieq $WindowId }).Count -gt 0) {
+        throw "App '$($app.id)' already has a managed window '$WindowId'."
+    }
+
+    $layout = Get-DevWSProperty -Object $app -Name "layout"
+    $window = [pscustomobject][ordered]@{
+        id      = $WindowId
+        name    = $Name
+        enabled = $true
+        layout  = [pscustomobject][ordered]@{
+            x = [int]$layout.x
+            y = [int]$layout.y
+            w = [int]$layout.w
+            h = [int]$layout.h
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($TitleMatch)) {
+        $window | Add-Member -NotePropertyName "titleMatch" -NotePropertyValue ([pscustomobject][ordered]@{
+            kind  = "contains"
+            value = $TitleMatch
+        }) -Force
+    }
+
+    $app | Add-Member -NotePropertyName "managedWindows" -NotePropertyValue (@(Get-DevWSManagedWindows -Item $app) + $window) -Force
+    Save-DevWSConfig -Config $context.Config -Location $context.Location
+
+    Write-Host "Added managed window '$WindowId' to app '$($app.id)'." -ForegroundColor Green
+    Write-Host "Config only: no window was created, moved, closed or focused." -ForegroundColor DarkGray
+}
+
+function Invoke-DevWSSetAppWindow {
+    param(
+        [string]$AppReference,
+        [string]$WindowId,
+        [string]$Name,
+        [string]$TitleMatch = "",
+        [string]$X,
+        [string]$Y,
+        [string]$Width,
+        [string]$Height
+    )
+
+    if ([string]::IsNullOrWhiteSpace($AppReference) -or [string]::IsNullOrWhiteSpace($WindowId) -or [string]::IsNullOrWhiteSpace($Name)) {
+        throw "Usage: ws set-window <app-ref> <window-id> <name> [persistent-title-marker] [x y width height]"
+    }
+
+    $context = Get-DevWSContext
+    $app = Resolve-DevWSAppById -Config $context.Config -Reference $AppReference -CommandName "ws set-window"
+
+    if ((Get-DevWSAppWindowHandling -Item $app) -ne "managedWindows") {
+        throw "App '$($app.id)' does not use the managedWindows policy."
+    }
+
+    $window = @(Get-DevWSManagedWindows -Item $app | Where-Object { [string]$_.id -ieq $WindowId }) | Select-Object -First 1
+
+    if ($null -eq $window) {
+        throw "App '$($app.id)' has no managed window '$WindowId'."
+    }
+
+    $window | Add-Member -NotePropertyName "name" -NotePropertyValue $Name -Force
+
+    if ([string]::IsNullOrWhiteSpace($TitleMatch)) {
+        if ($null -ne $window.PSObject.Properties['titleMatch']) {
+            $window.PSObject.Properties.Remove('titleMatch')
+        }
+    }
+    else {
+        $window | Add-Member -NotePropertyName "titleMatch" -NotePropertyValue ([pscustomobject][ordered]@{
+            kind  = "contains"
+            value = $TitleMatch
+        }) -Force
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($X) -or
+        -not [string]::IsNullOrWhiteSpace($Y) -or
+        -not [string]::IsNullOrWhiteSpace($Width) -or
+        -not [string]::IsNullOrWhiteSpace($Height)) {
+        foreach ($pair in @(
+            @{ Name = "X"; Value = $X },
+            @{ Name = "Y"; Value = $Y },
+            @{ Name = "Width"; Value = $Width },
+            @{ Name = "Height"; Value = $Height }
+        )) {
+            if ([string]::IsNullOrWhiteSpace([string]$pair.Value)) {
+                throw "Specify x, y, width and height together."
+            }
+        }
+
+        $rect = [pscustomobject][ordered]@{
+            x = [int]$X
+            y = [int]$Y
+            w = [int]$Width
+            h = [int]$Height
+        }
+
+        if ($rect.w -le 0 -or $rect.h -le 0) {
+            throw "Managed-window width and height must be greater than zero."
+        }
+
+        if ((Get-DevWSProperty -Object $window -Name "layoutMode") -ceq "relative") {
+            $window | Add-Member -NotePropertyName "layoutMode" -NotePropertyValue "absolute" -Force
+
+            if ($null -ne $window.PSObject.Properties['layoutRelative']) {
+                $window.PSObject.Properties.Remove('layoutRelative')
+            }
+        }
+
+        Set-DevWSLayout -Item $window -Rect $rect
+    }
+
+    Save-DevWSConfig -Config $context.Config -Location $context.Location
+
+    Write-Host "Updated managed window '$WindowId' on app '$($app.id)'." -ForegroundColor Green
+    Write-Host "Config only: no live window was changed." -ForegroundColor DarkGray
 }
 
 function Invoke-DevWSSetInstanceMode {
@@ -3968,9 +4297,12 @@ try {
                 $parts += $Remaining
             }
 
-            if ($parts.Count -ne 5) {
-                throw "Usage: ws add-app <id> <launch-kind> <launch-value> <match-kind> <match-value> <instance-mode>. The instance-mode argument ('dedicated' or 'shared') is required; apps without an explicit mode are not valid."
+            if ($parts.Count -lt 5) {
+                throw "Usage: ws add-app <id> <launch-kind> <launch-value> <match-kind> <match-value> <instance-mode> [single|externalSession|managedWindows] [new-window args...]"
             }
+
+            $windowHandling = if ($parts.Count -ge 6) { [string]$parts[5] } else { "single" }
+            $newWindowArgs = if ($parts.Count -gt 6) { @($parts[6..($parts.Count - 1)]) } else { @() }
 
             Invoke-DevWSAddApp `
                 -Id $Arg1 `
@@ -3978,7 +4310,50 @@ try {
                 -LaunchValue $parts[1] `
                 -MatchKind $parts[2] `
                 -MatchValue $parts[3] `
-                -InstanceMode $parts[4]
+                -InstanceMode $parts[4] `
+                -WindowHandling $windowHandling `
+                -NewWindowArgs $newWindowArgs
+        }
+
+        "add-window" {
+            $parts = @()
+
+            if ($Remaining) {
+                $parts += $Remaining
+            }
+
+            if ($parts.Count -lt 2) {
+                throw "Usage: ws add-window <app-ref> <window-id> <name> [persistent-title-marker]"
+            }
+
+            Invoke-DevWSAddAppWindow `
+                -AppReference $Arg1 `
+                -WindowId ([string]$parts[0]) `
+                -Name ([string]$parts[1]) `
+                -TitleMatch $(if ($parts.Count -ge 3) { [string]$parts[2] } else { "" })
+        }
+
+        "set-window" {
+            $parts = @()
+
+            if ($Remaining) {
+                $parts += $Remaining
+            }
+
+            if ($parts.Count -lt 2) {
+                throw "Usage: ws set-window <app-ref> <window-id> <name> [persistent-title-marker] [x y width height]"
+            }
+
+            $geometry = if ($parts.Count -ge 7) { @($parts[3..6]) } else { @() }
+            Invoke-DevWSSetAppWindow `
+                -AppReference $Arg1 `
+                -WindowId ([string]$parts[0]) `
+                -Name ([string]$parts[1]) `
+                -TitleMatch $(if ($parts.Count -ge 3) { [string]$parts[2] } else { "" }) `
+                -X $(if ($geometry.Count -ge 1) { [string]$geometry[0] } else { "" }) `
+                -Y $(if ($geometry.Count -ge 2) { [string]$geometry[1] } else { "" }) `
+                -Width $(if ($geometry.Count -ge 3) { [string]$geometry[2] } else { "" }) `
+                -Height $(if ($geometry.Count -ge 4) { [string]$geometry[3] } else { "" })
         }
 
         "set-instance-mode" {
