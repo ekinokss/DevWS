@@ -2488,6 +2488,8 @@ function Invoke-DevWSAddApp {
     $context = Get-DevWSContext
     $configReference = Resolve-DevWSConfigReference -Config $context.Config -Reference $Id -CommandName "ws add-app"
 
+    $normalizedNewWindowArgs = @($NewWindowArgs | Where-Object { $null -ne $_ })
+
     $item = Add-DevWSApp `
         -Config $context.Config `
         -Set $configReference.Set `
@@ -2498,7 +2500,7 @@ function Invoke-DevWSAddApp {
         -MatchValue $MatchValue `
         -InstanceMode $InstanceMode `
         -WindowHandling $WindowHandling `
-        -NewWindowArgs @($NewWindowArgs)
+        -NewWindowArgs $normalizedNewWindowArgs
 
     Save-DevWSConfig -Config $context.Config -Location $context.Location
 

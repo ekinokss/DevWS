@@ -600,8 +600,10 @@ function New-DevWSAppDefinition {
             }
         ) -Force
 
-        if (@($NewWindowArgs).Count -gt 0) {
-            $definition | Add-Member -NotePropertyName "newWindowArgs" -NotePropertyValue @($NewWindowArgs) -Force
+        $normalizedNewWindowArgs = @($NewWindowArgs | Where-Object { $null -ne $_ })
+
+        if ($normalizedNewWindowArgs.Count -gt 0) {
+            $definition | Add-Member -NotePropertyName "newWindowArgs" -NotePropertyValue $normalizedNewWindowArgs -Force
         }
     }
 

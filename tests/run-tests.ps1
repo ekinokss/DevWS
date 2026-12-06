@@ -3637,6 +3637,21 @@ try {
         Assert-Throws {
             Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($singleWithChildren)) -Source "test"
         } "windowHandling" "managed children are policy-bound"
+
+        $emptyArgsConfig = ConvertTo-TestConfig -Windows @()
+        $emptyArgsApp = Add-DevWSApp `
+            -Config $emptyArgsConfig `
+            -Set "main" `
+            -Id "managed-empty-args" `
+            -LaunchKind "exe" `
+            -LaunchValue "C:\Apps\managed-empty-args.exe" `
+            -MatchKind "exe" `
+            -MatchValue "managed-empty-args.exe" `
+            -InstanceMode "shared" `
+            -WindowHandling "managedWindows" `
+            -NewWindowArgs @()
+        Assert-True (-not (Test-DevWSProperty -Object $emptyArgsApp -Name "newWindowArgs")) "empty new-window args are not materialized"
+        Assert-DevWSConfig -Config $emptyArgsConfig -Source "test"
     }
 
     Test-Case "managedWindows selection is marker-first and fails closed on ambiguity" {
