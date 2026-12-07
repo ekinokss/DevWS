@@ -1040,8 +1040,9 @@ function Get-DevWSCwdLiveDiscovery {
 
         # 3. Console-title identity for tabs that are not tracked. Exact title
         # equality with a single unclaimed direct shell is safe; duplicate
-        # titles stay ambiguous. A final count-based elimination only runs when
-        # exactly one unresolved tab and one unclaimed process remain.
+        # titles stay ambiguous. There is intentionally no count-based
+        # elimination: a shell of an unrequested window could otherwise be
+        # attached to the only remaining requested tab.
         $allTabs = [System.Collections.Generic.List[object]]::new()
 
         foreach ($otherWindow in @($context.Windows)) {
@@ -1077,17 +1078,6 @@ function Get-DevWSCwdLiveDiscovery {
                 $tabState.Status = "multiple"
                 $tabState.Reason = "multiple-process-directories"
             }
-        }
-
-        $unresolved = @($tabStates | Where-Object { [string]::IsNullOrWhiteSpace([string]$_.Path) })
-        $unclaimed = @($context.Candidates | Where-Object { -not [bool]$_.Claimed })
-
-        if ($unresolved.Count -eq 1 -and $unclaimed.Count -eq 1) {
-            $unresolved[0].Path = [string]$unclaimed[0].Cwd
-            $unresolved[0].Source = [string]$unclaimed[0].Source
-            $unresolved[0].Reason = "process"
-            $unresolved[0].Status = "verified-live"
-            $unclaimed[0].Claimed = $true
         }
 
         $selectedIndex = 0
