@@ -538,6 +538,7 @@
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
@@ -547,13 +548,27 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <TextBlock Text="Target workspace" VerticalAlignment="Center" Foreground="{StaticResource MutedTextBrush}"
-                           FontSize="11" Margin="0,0,8,0"
+                <StackPanel Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="5" Orientation="Horizontal"
+                            Visibility="{Binding CanConfigure, Converter={StaticResource BoolToVisibility}}">
+                    <RadioButton Content="Update existing workspace"
+                                 IsChecked="{Binding UpdateExistingWorkspace, Mode=TwoWay}"
+                                 Margin="0,0,18,0"
+                                 AutomationProperties.Name="Update existing workspace" />
+                    <RadioButton Content="Create new workspace"
+                                 IsChecked="{Binding CreateNewWorkspace, Mode=TwoWay}"
+                                 AutomationProperties.Name="Create new workspace" />
+                </StackPanel>
+
+                <TextBlock Grid.Row="1" Grid.Column="0" Text="Target workspace" VerticalAlignment="Center"
+                           Foreground="{StaticResource MutedTextBrush}"
+                           FontSize="11" Margin="0,8,8,0"
                            Visibility="{Binding CanConfigure, Converter={StaticResource BoolToVisibility}}" />
-                <ComboBox Grid.Column="1" x:Name="TargetSetCombo" MaxWidth="360" HorizontalAlignment="Left"
+                <ComboBox Grid.Row="1" Grid.Column="1" x:Name="TargetSetCombo" MaxWidth="360" HorizontalAlignment="Left"
+                          Margin="0,8,0,0"
                           ItemsSource="{Binding TargetSets}"
                           SelectedItem="{Binding SelectedTarget, Mode=TwoWay}"
                           SelectionChanged="TargetSetCombo_SelectionChanged"
+                          IsEnabled="{Binding UpdateExistingWorkspace}"
                           Visibility="{Binding CanConfigure, Converter={StaticResource BoolToVisibility}}">
                     <ComboBox.ItemTemplate>
                         <DataTemplate>
@@ -561,17 +576,17 @@
                         </DataTemplate>
                     </ComboBox.ItemTemplate>
                 </ComboBox>
-                <TextBlock Grid.Column="2" Text="Workspace name" VerticalAlignment="Center"
-                           Foreground="{StaticResource MutedTextBrush}" FontSize="11" Margin="18,0,8,0"
+                <TextBlock Grid.Row="1" Grid.Column="2" Text="Workspace name" VerticalAlignment="Center"
+                           Foreground="{StaticResource MutedTextBrush}" FontSize="11" Margin="18,8,8,0"
                            Visibility="{Binding ShowNewSetName, Converter={StaticResource BoolToVisibility}}" />
-                <TextBox Grid.Column="3" x:Name="NewSetIdBox" Width="210"
+                <TextBox Grid.Row="1" Grid.Column="3" x:Name="NewSetIdBox" Width="210" Margin="0,8,0,0"
                          Text="{Binding NewSetId, UpdateSourceTrigger=PropertyChanged}"
                          Visibility="{Binding ShowNewSetName, Converter={StaticResource BoolToVisibility}}" />
-                <CheckBox Grid.Column="4" Content="Make this my default workspace"
-                          IsChecked="{Binding MakeDefault}" VerticalAlignment="Center" Margin="18,0,0,0"
+                <CheckBox Grid.Row="1" Grid.Column="4" Content="Make this my default workspace"
+                          IsChecked="{Binding MakeDefault}" VerticalAlignment="Center" Margin="18,8,0,0"
                           Visibility="{Binding CanConfigure, Converter={StaticResource BoolToVisibility}}" />
 
-                <StackPanel Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="4" Margin="0,10,12,0" VerticalAlignment="Bottom">
+                <StackPanel Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="4" Margin="0,10,12,0" VerticalAlignment="Bottom">
                     <TextBlock Text="{Binding SaveDisabledExplanation}"
                                Foreground="{StaticResource DangerBrush}" FontSize="11" FontWeight="SemiBold"
                                TextWrapping="Wrap"
@@ -580,10 +595,10 @@
                                Foreground="{StaticResource MutedTextBrush}" FontSize="11"
                                TextWrapping="Wrap" Margin="0,3,0,0" />
                 </StackPanel>
-                <StackPanel Grid.Row="1" Grid.Column="4" Orientation="Horizontal" HorizontalAlignment="Right"
+                <StackPanel Grid.Row="2" Grid.Column="4" Orientation="Horizontal" HorizontalAlignment="Right"
                             Margin="0,10,0,0">
                     <Button Content="Cancel" Click="CancelButton_Click" />
-                    <Button Content="Save workspace" Style="{StaticResource PrimaryButton}"
+                    <Button Content="{Binding PrimaryButtonText}" Style="{StaticResource PrimaryButton}"
                             Click="SaveButton_Click" IsEnabled="{Binding CanSave}" />
                 </StackPanel>
             </Grid>

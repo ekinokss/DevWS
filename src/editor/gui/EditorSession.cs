@@ -409,6 +409,8 @@ public sealed class EditorSession : IDisposable
         string? setId,
         string? newId,
         string baseSha256,
+        string? replacementDefault = null,
+        bool removeBindings = false,
         CancellationToken cancellationToken = default)
     {
         if (_disposed)
@@ -430,6 +432,16 @@ public sealed class EditorSession : IDisposable
         if (!string.IsNullOrWhiteSpace(newId))
         {
             parameters["newId"] = newId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(replacementDefault))
+        {
+            parameters["replacementDefault"] = replacementDefault;
+        }
+
+        if (removeBindings)
+        {
+            parameters["removeBindings"] = true;
         }
 
         var response = await _client

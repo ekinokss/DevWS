@@ -493,6 +493,7 @@ Remove a non-default set from config (config only).
 
 - Refuses the default set and the last remaining set.
 - Never closes windows; prompts for confirmation unless -Force is supplied.
+- The editor's **Delete...** action beside the workspace selector additionally offers a replacement default, reports and removes associated shortcut assignments, and removes the set's items and display profiles in one atomic save.
 
 ### `ws set-default <id>`
 

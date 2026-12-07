@@ -18,10 +18,12 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
     private readonly string _configPath;
     private readonly CapturePreviewData? _initialPreview;
     private readonly IReadOnlyDictionary<string, CaptureDirectorySuggestion> _directoryCache;
+    private readonly string _preferredSetId;
     private CapturePreviewData? _preview;
     private CaptureSetOption? _selectedTarget;
     private CaptureApplicationRow? _selectedApplication;
     private CaptureTerminalRow? _selectedTerminal;
+    private bool _createNewWorkspace;
     private string _newSetId = "";
     private bool _makeDefault;
     private string _statusText = "Finding open windows and displays...";
@@ -41,13 +43,15 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         bool isDevelopmentConfig = false,
         string? configPath = null,
         CapturePreviewData? initialPreview = null,
-        IReadOnlyDictionary<string, CaptureDirectorySuggestion>? directoryCache = null)
+        IReadOnlyDictionary<string, CaptureDirectorySuggestion>? directoryCache = null,
+        string? preferredSetId = null)
     {
         _runner = runner;
         _isDevelopmentConfig = isDevelopmentConfig;
         _configPath = configPath ?? "";
         _initialPreview = initialPreview;
         _directoryCache = directoryCache ?? new Dictionary<string, CaptureDirectorySuggestion>(StringComparer.OrdinalIgnoreCase);
+        _preferredSetId = preferredSetId ?? "";
         InitializeComponent();
         DataContext = this;
         SourceInitialized += (_, _) => WindowTheme.ApplyDarkTitleBar(this);
@@ -222,13 +226,50 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
     public bool CanRetry => HasDiscoveryError && !IsDiscovering && !IsBusy;
     public bool CanConfigure => !IsDiscovering && !HasDiscoveryError;
-    public bool ShowNewSetName => CanConfigure && SelectedTarget?.IsNew == true;
+    public bool CreateNewWorkspace
+    {
+        get => _createNewWorkspace;
+        set
+        {
+            if (!Set(ref _createNewWorkspace, value))
+            {
+                return;
+            }
+
+            OnPropertyChanged(nameof(UpdateExistingWorkspace));
+            OnPropertyChanged(nameof(ShowNewSetName));
+            OnPropertyChanged(nameof(PrimaryButtonText));
+            NotifySaveState();
+            UpdateNewSetBox();
+
+            if (!_loading)
+            {
+                ApplyTargetPolicies();
+                RefreshPreviewCanvas();
+            }
+        }
+    }
+
+    public bool UpdateExistingWorkspace
+    {
+        get => !_createNewWorkspace;
+        set
+        {
+            if (value)
+            {
+                CreateNewWorkspace = false;
+            }
+        }
+    }
+
+    public string PrimaryButtonText => CreateNewWorkspace ? "Create workspace" : "Update workspace";
+    public bool ShowNewSetName => CanConfigure && CreateNewWorkspace;
 
     public bool CanSave
     {
         get
         {
-            if (IsBusy || IsDiscovering || HasDiscoveryError || _preview is null || SelectedTarget is null)
+            if (IsBusy || IsDiscovering || HasDiscoveryError || _preview is null)
             {
                 return false;
             }
@@ -238,14 +279,14 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                 return false;
             }
 
-            if (SelectedTarget.IsNew)
+            if (CreateNewWorkspace)
             {
                 if (!Regex.IsMatch(NewSetId.Trim(), "^[A-Za-z0-9._-]+$"))
                 {
                     return false;
                 }
             }
-            else if (string.IsNullOrWhiteSpace(SelectedTarget.Id))
+            else if (SelectedTarget is null || string.IsNullOrWhiteSpace(SelectedTarget.Id))
             {
                 return false;
             }
@@ -475,13 +516,36 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             OnPropertyChanged(nameof(CanUndoBulkShellTabs));
             _preview = preview;
 
-            TargetSets.Add(new CaptureSetOption { IsNew = true, Id = "" });
             foreach (var set in preview.Sets)
             {
                 TargetSets.Add(set);
             }
 
-            SelectedTarget = TargetSets[0];
+            if (TargetSets.Count == 0 && !string.IsNullOrWhiteSpace(_preferredSetId))
+            {
+                TargetSets.Add(new CaptureSetOption { Id = _preferredSetId });
+            }
+
+            var preferred = !string.IsNullOrWhiteSpace(_preferredSetId)
+                ? TargetSets.FirstOrDefault(set => string.Equals(set.Id, _preferredSetId, StringComparison.OrdinalIgnoreCase))
+                : null;
+            preferred ??= TargetSets.FirstOrDefault();
+
+            if (preferred is not null)
+            {
+                _createNewWorkspace = false;
+                SelectedTarget = preferred;
+            }
+            else
+            {
+                _createNewWorkspace = true;
+                SelectedTarget = null;
+            }
+
+            OnPropertyChanged(nameof(CreateNewWorkspace));
+            OnPropertyChanged(nameof(UpdateExistingWorkspace));
+            OnPropertyChanged(nameof(ShowNewSetName));
+            OnPropertyChanged(nameof(PrimaryButtonText));
             NewSetId = preview.SuggestedSetId;
 
             foreach (var application in preview.Applications)
@@ -701,12 +765,12 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             return;
         }
 
-        NewSetIdBox.IsEnabled = SelectedTarget?.IsNew == true;
+        NewSetIdBox.IsEnabled = CreateNewWorkspace;
     }
 
     private void ApplyTargetPolicies()
     {
-        var targetSetId = SelectedTarget is { IsNew: false } ? SelectedTarget.Id : null;
+        var targetSetId = CreateNewWorkspace ? null : SelectedTarget?.Id;
 
         foreach (var application in Applications)
         {
@@ -1051,16 +1115,22 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
     private async void SaveButton_Click(object sender, RoutedEventArgs e)
     {
-        if (!CanSave || _preview is null || SelectedTarget is null)
+        if (!CanSave || _preview is null)
         {
             StatusText = "Choose at least one application or terminal and complete every selected terminal path.";
             return;
         }
 
         var newSetId = NewSetId.Trim();
-        if (SelectedTarget.IsNew && !Regex.IsMatch(newSetId, "^[A-Za-z0-9._-]+$"))
+        if (CreateNewWorkspace && !Regex.IsMatch(newSetId, "^[A-Za-z0-9._-]+$"))
         {
             StatusText = "The workspace name may contain only letters, digits, '.', '_' and '-'.";
+            return;
+        }
+
+        if (!CreateNewWorkspace && (SelectedTarget is null || string.IsNullOrWhiteSpace(SelectedTarget.Id)))
+        {
+            StatusText = "Choose the existing workspace to update.";
             return;
         }
 
@@ -1073,13 +1143,14 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             return;
         }
 
-        var targetName = SelectedTarget.IsNew ? newSetId : SelectedTarget.Id;
+        var targetName = CreateNewWorkspace ? newSetId : SelectedTarget!.Id;
+        var actionText = CreateNewWorkspace ? "Create" : "Update";
         var confirmed = EditorDialog.ShowConfirm(
             this,
-            "Save workspace",
-            $"Save workspace '{targetName}' with {applications.Length} application(s) and {terminals.Length} terminal(s)?\n\n" +
+            $"{actionText} workspace",
+            $"{actionText} workspace '{targetName}' with {applications.Length} application(s) and {terminals.Length} terminal(s)?\n\n" +
             "Only the configuration file is written. Live windows are not launched, closed, focused or moved.",
-            "Save workspace",
+            $"{actionText} workspace",
             "Cancel");
 
         if (!confirmed)
@@ -1091,8 +1162,8 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         {
             ["baseSha256"] = _preview.BaseSha256,
             ["topologyFingerprint"] = _preview.TopologyFingerprint,
-            ["setId"] = SelectedTarget.IsNew ? null : SelectedTarget.Id,
-            ["newSetId"] = SelectedTarget.IsNew ? newSetId : null,
+            ["setId"] = CreateNewWorkspace ? null : SelectedTarget!.Id,
+            ["newSetId"] = CreateNewWorkspace ? newSetId : null,
             ["makeDefault"] = MakeDefault,
             ["applications"] = applications.Select(application =>
             {

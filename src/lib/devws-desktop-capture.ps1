@@ -1099,6 +1099,7 @@ function Set-DevWSDesktopCaptureManagedWindows {
         [Parameter(Mandatory)]$SelectedByHwnd,
         [Parameter(Mandatory)]$Topology,
         [Parameter(Mandatory)][string]$ProcessName,
+        $Set = $null,
         [switch]$PreserveUnselected
     )
 
@@ -1110,6 +1111,7 @@ function Set-DevWSDesktopCaptureManagedWindows {
     $usedChildIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $usedHwnds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $result = [System.Collections.Generic.List[object]]::new()
+    $matchedExistingCount = 0
     $suffix = 1
 
     foreach ($selection in $Selections) {
@@ -1187,6 +1189,10 @@ function Set-DevWSDesktopCaptureManagedWindows {
             $child = $null
         }
 
+        if ($null -ne $child) {
+            $matchedExistingCount++
+        }
+
         $target = if ($null -ne $child) {
             $child | Select-Object -Property *
         }
@@ -1235,7 +1241,9 @@ function Set-DevWSDesktopCaptureManagedWindows {
     # A capture updates the windows the user reviewed. Existing definitions that
     # were not part of the reviewed selection are preserved rather than silently
     # deleted; explicit removal stays an editor/configuration action.
-    if ($PreserveUnselected) {
+    $preserveRemainder = $PreserveUnselected -and $matchedExistingCount -gt 0
+
+    if ($preserveRemainder) {
         foreach ($existingChild in $existingChildren) {
             if ($null -eq $existingChild) {
                 continue
@@ -1246,8 +1254,51 @@ function Set-DevWSDesktopCaptureManagedWindows {
             }
         }
     }
+    elseif ($null -ne $Set -and $existingChildren.Count -gt 0) {
+        # No reviewed window could be tied back to an existing child (for
+        # example all old children lacked markers). Replace the unidentifiable
+        # definitions instead of accumulating duplicates, and remove their
+        # sparse profile keys.
+        Remove-DevWSDesktopCaptureManagedWindowProfiles -App $App -Set $Set
+    }
 
     $App | Add-Member -NotePropertyName "managedWindows" -NotePropertyValue @($result.ToArray()) -Force
+}
+
+function Remove-DevWSDesktopCaptureManagedWindowProfiles {
+    param(
+        [Parameter(Mandatory)]$App,
+        [Parameter(Mandatory)]$Set
+    )
+
+    $profiles = Get-DevWSProperty -Object $Set -Name "layoutProfiles"
+
+    if ($null -eq $profiles -or $profiles -isnot [array]) {
+        return
+    }
+
+    foreach ($profile in @($profiles)) {
+        if ($null -eq $profile) { continue }
+
+        $layouts = Get-DevWSProperty -Object $profile -Name "layouts"
+
+        if ($null -eq $layouts -or $layouts -isnot [System.Management.Automation.PSCustomObject]) {
+            continue
+        }
+
+        foreach ($managedWindow in @(Get-DevWSManagedWindows -Item $App)) {
+            $childId = [string](Get-DevWSProperty -Object $managedWindow -Name "id")
+
+            if ([string]::IsNullOrWhiteSpace($childId)) { continue }
+
+            $key = "$([string]$app.id)/$childId"
+            $property = @($layouts.PSObject.Properties | Where-Object { $_.Name -ieq $key }) | Select-Object -First 1
+
+            if ($null -ne $property) {
+                $layouts.PSObject.Properties.Remove($property.Name)
+            }
+        }
+    }
 }
 
 function Invoke-DevWSDesktopCaptureSave {
@@ -1416,31 +1467,49 @@ function Invoke-DevWSDesktopCaptureSave {
         if ($existingItems.Count -eq 1) {
             $existing = $existingItems[0]
             $existingHandling = Get-DevWSAppWindowHandling -Item $existing
-            if ($existingHandling -cne $handling) {
-                throw "Workspace '$([string]$targetSet.id)' already has '$($existing.id)' with windowHandling '$existingHandling'; it cannot be reused for '$handling'."
-            }
+
             if ((Get-DevWSAppInstanceMode -Item $existing) -cne "shared") {
-                throw "Workspace '$([string]$targetSet.id)' already has '$($existing.id)' as a dedicated app; capture only reuses shared apps."
+                throw "Workspace '$([string]$targetSet.id)' already has '$($existing.id)' as a dedicated app; capture only updates shared apps."
             }
 
-            if ($existingHandling -eq "managedWindows") {
+            if ($managed) {
                 Set-DevWSDesktopCaptureManagedWindows `
                     -App $existing `
                     -Selections $managedSelections `
                     -SelectedByHwnd $selectedByHwnd `
                     -Topology $topology `
                     -ProcessName $processName `
+                    -Set $targetSet `
                     -PreserveUnselected
 
+                $existing | Add-Member -NotePropertyName "windowHandling" -NotePropertyValue "managedWindows" -Force
                 Set-DevWSDesktopCaptureExistingLayout -Item $existing -Rect $layout -Topology $topology
             }
-            elseif ($existingHandling -cne "externalSession") {
-                Set-DevWSDesktopCaptureExistingLayout -Item $existing -Rect $layout -Topology $topology
+            else {
+                if ($existingHandling -eq "managedWindows") {
+                    Remove-DevWSDesktopCaptureManagedWindowProfiles -App $existing -Set $targetSet
+
+                    if ($null -ne $existing.PSObject.Properties['managedWindows']) {
+                        $existing.PSObject.Properties.Remove('managedWindows')
+                    }
+                }
+
+                if ($null -ne $existing.PSObject.Properties['newWindowArgs']) {
+                    $existing.PSObject.Properties.Remove('newWindowArgs')
+                }
+
+                if ($external) {
+                    $existing | Add-Member -NotePropertyName "windowHandling" -NotePropertyValue "externalSession" -Force
+                    # External-session geometry is compatibility state only.
+                }
+                else {
+                    if ($null -ne $existing.PSObject.Properties['windowHandling']) {
+                        $existing.PSObject.Properties.Remove('windowHandling')
+                    }
+
+                    Set-DevWSDesktopCaptureExistingLayout -Item $existing -Rect $layout -Topology $topology
+                }
             }
-            # An external-session group's layout, relative layout and any
-            # profile rectangles are compatibility state only. DevWS never
-            # places that group, so a capture must not replace them with the
-            # union of the observed live windows.
 
             $updated.Add([pscustomobject]@{ setId = [string]$targetSet.id; itemId = [string]$existing.id; type = "app" }) | Out-Null
         }

@@ -1,0 +1,54 @@
+<Window x:Class="DevWS.Editor.WorkspaceDeleteDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="560"
+        MinWidth="440"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource WindowBrush}"
+        Foreground="{DynamicResource TextBrush}"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+    <Window.Resources>
+        <ResourceDictionary Source="EditorTheme.xaml" />
+    </Window.Resources>
+
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="HeadingText" Text="Delete workspace" FontSize="18" FontWeight="SemiBold"
+                   TextWrapping="Wrap" />
+        <TextBlock x:Name="MessageText" Grid.Row="1" TextWrapping="Wrap" Margin="0,9,0,12"
+                   Foreground="{StaticResource MutedTextBrush}" LineHeight="19" />
+
+        <StackPanel x:Name="ReplacementPanel" Grid.Row="2" Margin="0,0,0,12">
+            <TextBlock Text="Replacement default workspace"
+                       Style="{StaticResource MutedText}" Margin="0,0,0,4" />
+            <ComboBox x:Name="ReplacementCombo" DisplayMemberPath="Display"
+                      SelectionChanged="ReplacementCombo_SelectionChanged"
+                      AutomationProperties.Name="Replacement default workspace" />
+        </StackPanel>
+
+        <StackPanel Grid.Row="3">
+            <TextBlock x:Name="ShortcutsText" TextWrapping="Wrap"
+                       Foreground="{StaticResource WarningBrush}" Margin="0,0,0,8" />
+            <TextBlock Text="Only the saved configuration is removed. Running windows and terminal sessions are not closed."
+                       Style="{StaticResource MutedText}" TextWrapping="Wrap" />
+        </StackPanel>
+
+        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+            <Button Content="Cancel" Click="CancelButton_Click" />
+            <Button x:Name="DeleteButton" Content="Delete workspace" Style="{StaticResource PrimaryButton}"
+                    Click="DeleteButton_Click"
+                    AutomationProperties.Name="Delete workspace permanently" />
+        </StackPanel>
+    </Grid>
+</Window>

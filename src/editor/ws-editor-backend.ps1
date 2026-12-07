@@ -490,7 +490,7 @@ function Test-EditorParams {
     }
 
     if ($Op -eq 'set-admin') {
-        $unknown = @($names | Where-Object { $_ -notin @('action', 'setId', 'newId', 'expectedSha256') })
+        $unknown = @($names | Where-Object { $_ -notin @('action', 'setId', 'newId', 'expectedSha256', 'replacementDefault', 'removeBindings') })
         if ($unknown.Count -gt 0) {
             return New-EditorError -Code 'request-invalid' -Message "Unknown set-admin parameter(s): $($unknown -join ', ')."
         }
@@ -505,6 +505,12 @@ function Test-EditorParams {
         }
         if ($Params.action -in @('create', 'duplicate', 'rename') -and ($names -notcontains 'newId' -or $Params.newId -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.newId))) {
             return New-EditorError -Code 'request-invalid' -Message "set-admin '$($Params.action)' requires a non-empty 'newId'."
+        }
+        if ($names -contains 'replacementDefault' -and ($Params.replacementDefault -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.replacementDefault))) {
+            return New-EditorError -Code 'request-invalid' -Message "set-admin 'replacementDefault' must be a non-empty workspace id."
+        }
+        if ($names -contains 'removeBindings' -and $Params.removeBindings -isnot [bool]) {
+            return New-EditorError -Code 'request-invalid' -Message "set-admin 'removeBindings' must be true or false."
         }
         return $null
     }
@@ -1907,9 +1913,12 @@ function Invoke-EditorOperation {
             $action = [string]$Params.action
             $reference = if ($null -ne $Params.PSObject.Properties['setId']) { [string]$Params.setId } else { $null }
             $newId = if ($null -ne $Params.PSObject.Properties['newId']) { [string]$Params.newId } else { $null }
+            $replacementDefault = if ($null -ne $Params.PSObject.Properties['replacementDefault']) { [string]$Params.replacementDefault } else { $null }
+            $removeBindings = ($null -ne $Params.PSObject.Properties['removeBindings'] -and [bool]$Params.removeBindings)
             $selectSetId = $null
             $message = ""
             $changed = $true
+            $removedBindings = @()
 
             try {
                 switch ($action) {
@@ -1936,9 +1945,63 @@ function Invoke-EditorOperation {
                         }
                     }
                     'delete' {
-                        $removed = Remove-DevWSSet -Config $snapshot.Config -Reference $reference
+                        $targetSet = Resolve-DevWSSet -Config $snapshot.Config -Reference $reference
+                        $targetSetId = [string]$targetSet.id
+                        $isDefault = $targetSetId -ieq [string]$snapshot.Config.defaultSet
+
+                        if ($isDefault) {
+                            if ([string]::IsNullOrWhiteSpace($replacementDefault)) {
+                                throw "Workspace '$targetSetId' is the default. Choose a replacement default workspace before deleting it."
+                            }
+
+                            if ($replacementDefault -ieq $targetSetId) {
+                                throw "The replacement default must be a different workspace."
+                            }
+
+                            $null = Set-DevWSDefaultSet -Config $snapshot.Config -Reference $replacementDefault
+                        }
+
+                        $removedBindings = @(
+                            foreach ($binding in @(Get-DevWSBindings -Config $snapshot.Config)) {
+                                if ($null -eq $binding) { continue }
+
+                                $bindingSetId = Get-DevWSProperty -Object $binding -Name "setId"
+
+                                if ($bindingSetId -is [string] -and $bindingSetId -ieq $targetSetId) {
+                                    [string](Get-DevWSProperty -Object $binding -Name "hotkey")
+                                }
+                            }
+                        )
+
+                        if ($removedBindings.Count -gt 0 -and -not $removeBindings) {
+                            throw "Workspace '$targetSetId' still has shortcut assignments: $($removedBindings -join ', '). Confirm that they should be removed with the workspace."
+                        }
+
+                        if ($removedBindings.Count -gt 0) {
+                            $snapshot.Config.bindings = @(
+                                $snapshot.Config.bindings | Where-Object {
+                                    $bindingSetId = Get-DevWSProperty -Object $_ -Name "setId"
+
+                                    if ($bindingSetId -is [string] -and $bindingSetId -ieq $targetSetId) {
+                                        return $false
+                                    }
+
+                                    return $true
+                                }
+                            )
+                        }
+
+                        $removed = Remove-DevWSSet -Config $snapshot.Config -Reference $targetSetId
                         $selectSetId = [string]$snapshot.Config.defaultSet
                         $message = "Deleted workspace '$($removed.id)'. Running windows were not closed."
+
+                        if ($isDefault) {
+                            $message += " Default workspace is now '$selectSetId'."
+                        }
+
+                        if ($removedBindings.Count -gt 0) {
+                            $message += " Removed $($removedBindings.Count) shortcut assignment(s): $($removedBindings -join ', ')."
+                        }
                     }
                     'set-default' {
                         $default = Set-DevWSDefaultSet -Config $snapshot.Config -Reference $reference
@@ -1963,7 +2026,7 @@ function Invoke-EditorOperation {
                         -ExpectedSha256 ([string]$Params.expectedSha256) `
                         -WrittenSha256 ([ref]$newSha256)
 
-                    if ($action -eq 'rename') {
+                    if ($action -eq 'rename' -or ($action -eq 'delete' -and $removedBindings.Count -gt 0)) {
                         $bindingsState = Write-EditorBindingsState -Config $snapshot.Config -Location $snapshot.Location
                     }
                 }

@@ -729,6 +729,8 @@ function Get-DevWSHelpCommandInfo {
             Aliases  = @()
             Details  = @(
                 "Discovery is read-only and reports visible top-level application and terminal windows with monitor placement.",
+                "The capture dialog has explicit Update existing workspace and Create new workspace modes. It defaults to the selected workspace and only requires a name when creating.",
+                "Updating preserves the workspace id, default status, shortcut bindings and compatible layout profiles; the editor reloads immediately after saving.",
                 "Multiple windows of one executable default to managed windows: each selected window can be named, matched by an optional persistent title marker, included or excluded, and saved with its own rectangle. Application-managed external groups and single-window policies remain available.",
                 "Unmanaged Windows Terminal windows become new managed definitions only when the user supplies a working directory and optional startup command.",
                 "Working directories are discovered per tab. Managed tabs use their verified tracked publication first; readable shell/OpenCode process directories are an additional live source, elevated terminals are discovered where access allows, and the saved directory remains an explicit fallback when live discovery fails.",

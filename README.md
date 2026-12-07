@@ -386,6 +386,18 @@ each item's rectangle on it. You can drag and resize rectangles directly, and ed
 geometry, monitor-relative intent and existing topology-profile entries. Edits are held in an
 in-memory draft; nothing is written until you save.
 
+Capture Current Desktop has two explicit modes: **Update existing workspace** and **Create new
+workspace**. Opening it from the saved workspace or the Live Desktop snapshot defaults to the
+currently selected workspace and only asks for a name when creating. An update keeps the set
+id, default status, shortcut bindings and compatible layout profiles; managed child identities
+are reused when their persistent markers match. The main editor reloads immediately after the
+save.
+
+**Delete...** sits beside the workspace selector. Deletion names the workspace, offers a
+replacement default when deleting the default, reports and removes associated shortcut
+assignments, and removes the set with its items and display profiles. Only saved configuration
+is removed; running windows and terminal sessions are never closed.
+
 Preview resolves the draft through the same resolver the runtime uses, so the reported
 effective rectangle, anchor state and fallback reporting match what `ws` would apply. Saving
 is deliberately guarded: it is bound to the configuration revision and topology you loaded,

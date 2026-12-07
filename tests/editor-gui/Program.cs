@@ -40,6 +40,7 @@ internal static class Program
                 ("fake save refusal is structured", FakeSaveRefusal),
                 ("fake graceful shutdown exits child", FakeGracefulShutdown),
                 ("real backend round trip and non-mutation", RealBackendRoundTrip),
+                ("real backend deletes a default workspace with replacement and shortcuts", RealBackendDeleteWorkspace),
                 ("real backend switches an app to managed windows", RealBackendManagedPolicySwitch),
                 ("real backend projects managed window container and children", RealBackendManagedProjection),
                 ("real backend validate and convert are read-only", RealBackendValidateConvert),
@@ -559,7 +560,7 @@ internal static class Program
         externalSingle.ApplyTargetPolicy("main");
         True(externalSingle.AppManaged, "existing application-managed policy is retained");
         Equal("externalSession", externalSingle.WindowHandling, "application-managed payload handling");
-        True(!externalSingle.RestorePositionAvailable, "position option is locked out by existing policy");
+        True(externalSingle.RestorePositionAvailable, "single window can switch back to position policy");
         True(externalSingle.AppManagedAvailable, "application-managed option remains available");
         True(externalSingle.Include, "compatible existing application stays included");
 
@@ -568,13 +569,14 @@ internal static class Program
         True(!positionSingle.AppManaged, "existing position policy is retained");
         Equal("single", positionSingle.WindowHandling, "position payload handling");
         True(positionSingle.RestorePositionAvailable, "position option remains available");
-        True(!positionSingle.AppManagedAvailable, "application-managed option is locked by existing policy");
+        True(positionSingle.AppManagedAvailable, "application-managed option is available for updates");
 
         var positionMulti = preview.Applications[2];
         positionMulti.ApplyTargetPolicy("main");
-        True(!positionMulti.CanInclude, "existing single-window definition refuses a multi-window group");
-        True(!positionMulti.Include, "incompatible application is excluded");
-        True(!string.IsNullOrWhiteSpace(positionMulti.TargetNote), "incompatible application gets a policy note");
+        True(positionMulti.CanInclude, "existing single-window definition can be updated");
+        True(positionMulti.Include, "compatible application stays included");
+        True(positionMulti.ManageWindows, "multi-window update defaults to managed windows");
+        True(!string.IsNullOrWhiteSpace(positionMulti.TargetNote), "policy update is explained");
         return Task.CompletedTask;
     }
 
@@ -963,6 +965,51 @@ internal static class Program
         var afterFiles = Directory.GetFiles(Path.GetDirectoryName(configPath)!).OrderBy(path => path).ToArray();
         Equal(string.Join("|", initialFiles), string.Join("|", afterFiles), "no unexpected config files");
         True(client.HasExited, "real backend exited");
+    }
+
+    private static async Task RealBackendDeleteWorkspace()
+    {
+        var configPath = NewPath("real-delete-workspace.json");
+        var config = RealConfig();
+        config["bindings"] = new object?[]
+        {
+            new Dictionary<string, object?> { ["hotkey"] = "alt+shift+y", ["setId"] = "main" }
+        };
+        File.WriteAllText(configPath, JsonSerializer.Serialize(config), new System.Text.UTF8Encoding(false));
+        var before = Hash(configPath);
+
+        var options = new BackendLaunchOptions(
+            _pwsh,
+            _realBackend,
+            configPath,
+            TimeSpan.FromSeconds(20),
+            TimeSpan.FromSeconds(30));
+        using var client = new BackendClient(options);
+        await client.ConnectAsync();
+        using var session = new EditorSession(client);
+
+        var result = await session.ManageSetAsync(
+            "delete",
+            "main",
+            null,
+            before,
+            replacementDefault: "empty",
+            removeBindings: true);
+        True(result.Saved, "delete saved");
+        Equal("empty", result.SetId, "replacement default selected");
+        True(result.Message.Contains("Removed 1 shortcut", StringComparison.Ordinal), "shortcut removal reported");
+
+        var after = Hash(configPath);
+        var read = await client.SendAsync(
+            "read-config",
+            new Dictionary<string, object?> { ["expectedSha256"] = after });
+        var document = JsonText.Object(read.Result, "document");
+        Equal(1, ReadArrayLength(document, "sets"), "one workspace remains");
+        Equal(0, ReadArrayLength(document, "bindings"), "workspace shortcut removed");
+        Equal("empty", JsonText.String(document, "defaultSet"), "replacement default persisted");
+
+        var sets = JsonText.ArrayElements(document, "sets").ToArray();
+        Equal("empty", JsonText.String(sets[0], "id"), "deleted workspace absent");
     }
 
     private static async Task RealBackendManagedPolicySwitch()

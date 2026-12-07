@@ -369,7 +369,7 @@ public sealed class CaptureApplicationRow : ObservableObject
 
         CanInclude = true;
         TargetNote = "";
-        SetManagementAvailability(Windows.Count == 1, true, IsMultiWindow);
+        SetManagementAvailability(Windows.Count == 1, true, true);
 
         if (targetItems.Length > 1)
         {
@@ -387,25 +387,32 @@ public sealed class CaptureApplicationRow : ObservableObject
                 SetManagementAvailability(false, false, false);
                 TargetNote = "This workspace has a dedicated app definition that capture cannot reuse. Choose a new workspace.";
             }
+            else if (IsMultiWindow)
+            {
+                if (string.Equals(item.WindowHandling, "externalSession", StringComparison.OrdinalIgnoreCase))
+                {
+                    AppManaged = true;
+                }
+                else
+                {
+                    ManageWindows = true;
+
+                    if (!string.Equals(item.WindowHandling, "managedWindows", StringComparison.OrdinalIgnoreCase))
+                    {
+                        TargetNote = "Updating this workspace changes its policy for this application to managed windows.";
+                    }
+                }
+            }
             else if (string.Equals(item.WindowHandling, "externalSession", StringComparison.OrdinalIgnoreCase))
             {
-                SetManagementAvailability(false, true, false);
                 AppManaged = true;
             }
             else if (string.Equals(item.WindowHandling, "managedWindows", StringComparison.OrdinalIgnoreCase))
             {
-                SetManagementAvailability(false, false, true);
                 ManageWindows = true;
-            }
-            else if (IsMultiWindow)
-            {
-                CanInclude = false;
-                SetManagementAvailability(false, false, false);
-                TargetNote = "This workspace has a single-window definition. Choose a new workspace to manage these windows individually.";
             }
             else
             {
-                SetManagementAvailability(true, false, false);
                 RestorePosition = true;
             }
         }
@@ -413,6 +420,10 @@ public sealed class CaptureApplicationRow : ObservableObject
         {
             SetManagementAvailability(false, true, true);
             ManageWindows = true;
+        }
+        else
+        {
+            RestorePosition = true;
         }
 
         if (!CanInclude)

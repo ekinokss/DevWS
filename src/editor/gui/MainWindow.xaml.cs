@@ -899,7 +899,8 @@ public partial class MainWindow : Window
 
     private async void DeleteWorkspaceButton_Click(object sender, RoutedEventArgs e)
     {
-        var current = _viewModel.SelectedSet?.Info.Id;
+        var selected = _viewModel.SelectedSet;
+        var current = selected?.Info.Id;
 
         if (string.IsNullOrWhiteSpace(current))
         {
@@ -912,42 +913,47 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_viewModel.SelectedSet?.Info.IsDefault == true)
-        {
-            EditorDialog.ShowInfo(
-                this,
-                "Delete workspace",
-                $"'{current}' is the default workspace. Make another workspace the default first.");
-            return;
-        }
-
         var boundHotkeys = _viewModel.Draft?.GetShortcutBindings()
             .Where(binding => string.Equals(binding.SetId, current, StringComparison.OrdinalIgnoreCase))
             .Select(binding => binding.Hotkey)
             .ToArray() ?? Array.Empty<string>();
+        var replacements = _viewModel.Sets
+            .Where(set => !string.Equals(set.Info.Id, current, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
 
-        if (boundHotkeys.Length > 0)
+        var dialog = new WorkspaceDeleteDialog(
+            current,
+            selected?.Info.IsDefault == true,
+            replacements,
+            boundHotkeys)
         {
-            EditorDialog.ShowInfo(
-                this,
-                "Delete workspace",
-                $"'{current}' still has shortcut assignments: {string.Join(", ", boundHotkeys)}.\n\nRemove them in Shortcuts first.");
-            return;
-        }
+            Owner = this
+        };
 
-        var confirmed = EditorDialog.ShowConfirm(
-            this,
-            "Delete workspace",
-            $"Delete workspace '{current}' from configuration?\n\nRunning windows are not closed and no files are deleted.",
-            "Delete",
-            "Cancel");
-
-        if (!confirmed)
+        if (dialog.ShowDialog() != true)
         {
             return;
         }
 
-        await RunWorkspaceAdminAsync("delete", current, null);
+        var result = await _viewModel.ManageWorkspaceAsync(
+            "delete",
+            current,
+            null,
+            dialog.ReplacementDefault,
+            removeBindings: boundHotkeys.Length > 0);
+
+        if (result is null)
+        {
+            EditorDialog.ShowError(this, "Delete workspace failed", _viewModel.ErrorText);
+            return;
+        }
+
+        RefreshAfterAdminChange();
+
+        if (!string.IsNullOrWhiteSpace(result.BindingsWarning))
+        {
+            EditorDialog.ShowInfo(this, "Workspace deleted", result.BindingsWarning);
+        }
     }
 
     private void AddItemButton_Click(object sender, RoutedEventArgs e)
@@ -1462,6 +1468,7 @@ public partial class MainWindow : Window
     {
         return _livePreview is not null &&
                _liveCapturedAt is not null &&
+               string.Equals(_livePreview.BaseSha256, _viewModel.ConfigRevision, StringComparison.Ordinal) &&
                DateTimeOffset.Now - _liveCapturedAt.Value < TimeSpan.FromSeconds(60)
             ? _livePreview
             : null;
@@ -1523,20 +1530,27 @@ public partial class MainWindow : Window
                 _viewModel.IsDevelopmentConfig,
                 _viewModel.ConfigEffectivePath,
                 preloadedPreview,
-                _directorySuggestionCache)
+                _directorySuggestionCache,
+                _viewModel.SelectedSet?.Info.Id)
             {
                 Owner = this
             };
 
             var result = dialog.ShowDialog();
-            SetRecentCapturePreview(dialog.LastPreview);
 
             if (result != true || string.IsNullOrWhiteSpace(dialog.SavedSetId))
             {
+                SetRecentCapturePreview(dialog.LastPreview);
                 RefreshLiveBannerState();
                 return;
             }
 
+            // The preview used to build this save has the pre-save revision.
+            // Keeping it as a recent capture would make the next update fail
+            // with an avoidable stale-base refusal.
+            _livePreview = null;
+            _liveCapturedAt = null;
+            _liveWindowCount = 0;
             SwitchToSavedMode();
 
             await _viewModel.LoadAsync(dialog.SavedSetId);

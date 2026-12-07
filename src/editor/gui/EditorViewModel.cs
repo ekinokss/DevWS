@@ -1080,7 +1080,9 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
     public async Task<WorkspaceAdminResult?> ManageWorkspaceAsync(
         string action,
         string? setId,
-        string? newId)
+        string? newId,
+        string? replacementDefault = null,
+        bool removeBindings = false)
     {
         if (!CanManageWorkspace || _draft is null)
         {
@@ -1099,6 +1101,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
                 setId,
                 newId,
                 _draft.BaseSha256,
+                replacementDefault,
+                removeBindings,
                 _lifetime.Token);
             _statusMessage = result.Message;
             OnPropertyChanged(nameof(StatusMessage));
