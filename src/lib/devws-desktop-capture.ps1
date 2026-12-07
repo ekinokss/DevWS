@@ -1363,6 +1363,8 @@ function Invoke-DevWSDesktopCaptureSave {
 
     $created = [System.Collections.Generic.List[object]]::new()
     $updated = [System.Collections.Generic.List[object]]::new()
+    $ownershipRemovals = [System.Collections.Generic.List[object]]::new()
+    $ownershipRemovalKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
     foreach ($selection in @($Payload.applications)) {
         if ($null -eq $selection) { continue }
@@ -1446,10 +1448,30 @@ function Invoke-DevWSDesktopCaptureSave {
             (Test-DevWSDesktopCaptureAppMatch -App $_ -ProcessName $processName -ProcessPath $processPath)
         })
 
+        if ($existingItems.Count -gt 1) {
+            throw "Workspace '$([string]$targetSet.id)' has multiple app definitions matching '$processName'; resolve the duplicate before capturing."
+        }
+
+        $existing = if ($existingItems.Count -eq 1) { $existingItems[0] } else { $null }
+        $convertingDedicated = $null -ne $existing -and (Get-DevWSAppInstanceMode -Item $existing) -cne "shared"
+        $targetOwnerKey = if ($null -ne $existing) { "$([string]$targetSet.id)/$([string]$existing.id)" } else { "" }
+
+        if ($convertingDedicated -and -not $managed) {
+            throw "Workspace '$([string]$targetSet.id)' has '$($existing.id)' as a dedicated app. Capture can only convert it to shared managed windows."
+        }
+
         foreach ($window in $selected) {
             $ownerKey = [string]$window.ownerKey
             if ([string]::IsNullOrWhiteSpace($ownerKey)) { continue }
             if ($external -or $managed) {
+                # A dedicated app's own ownership markers are exactly what the
+                # explicit managed-window conversion removes. Ownership from any
+                # other workspace is still refused.
+                if ($convertingDedicated -and
+                    [string]::Equals($ownerKey, $targetOwnerKey, [StringComparison]::OrdinalIgnoreCase)) {
+                    continue
+                }
+
                 throw "The selected application window '$($window.hwnd)' carries DevWS ownership '$ownerKey'; a shared managed-window application cannot own individual windows."
             }
             $allowedOwner = if ($existingItems.Count -eq 1) {
@@ -1460,16 +1482,38 @@ function Invoke-DevWSDesktopCaptureSave {
             }
         }
 
-        if ($existingItems.Count -gt 1) {
-            throw "Workspace '$([string]$targetSet.id)' has multiple app definitions matching '$processName'; resolve the duplicate before capturing."
+        if ($convertingDedicated) {
+            # The item stops being dedicated, so remove its ownership marker
+            # from every window in this app group, including windows the user
+            # did not include in the managed-window selection. The removal is
+            # performed after all validation and rolled back if the config save
+            # fails.
+            foreach ($candidate in @($appByHwnd.Values | Where-Object {
+                [string]$_.App.candidateId -ceq $expectedApplication -and
+                [string]$_.Window.ownerKey -ieq $targetOwnerKey
+            })) {
+                $candidateHwnd = ConvertFrom-DevWSDesktopCaptureHwndCandidate -Value ([string]$candidate.Window.hwnd)
+
+                if ($candidateHwnd -le 0) { continue }
+
+                $removalKey = "$targetOwnerKey|$candidateHwnd"
+
+                if ($ownershipRemovalKeys.Add($removalKey)) {
+                    $ownershipRemovals.Add([pscustomobject]@{
+                        Hwnd     = [long]$candidateHwnd
+                        SetId    = [string]$targetSet.id
+                        ItemId   = [string]$existing.id
+                    }) | Out-Null
+                }
+            }
         }
 
         if ($existingItems.Count -eq 1) {
             $existing = $existingItems[0]
             $existingHandling = Get-DevWSAppWindowHandling -Item $existing
 
-            if ((Get-DevWSAppInstanceMode -Item $existing) -cne "shared") {
-                throw "Workspace '$([string]$targetSet.id)' already has '$($existing.id)' as a dedicated app; capture only updates shared apps."
+            if ($convertingDedicated) {
+                $existing | Add-Member -NotePropertyName "instanceMode" -NotePropertyValue "shared" -Force
             }
 
             if ($managed) {
@@ -1670,13 +1714,41 @@ function Invoke-DevWSDesktopCaptureSave {
         $null = Set-DevWSDefaultSet -Config $config -Reference ([string]$targetSet.id)
     }
 
-    $written = $null
-    $writtenRef = [ref]$written
-    Save-DevWSConfig `
-        -Config $config `
-        -Location $Context.Location `
-        -ExpectedSha256 $baseSha `
-        -WrittenSha256 $writtenRef
+    $removedOwnership = [System.Collections.Generic.List[object]]::new()
+
+    try {
+        foreach ($removal in $ownershipRemovals) {
+            $removed = Remove-DevWSAppOwnership `
+                -Hwnd $removal.Hwnd `
+                -SetId $removal.SetId `
+                -ItemId $removal.ItemId
+
+            if ([bool]$removed.Removed) {
+                $removedOwnership.Add($removal) | Out-Null
+            }
+        }
+
+        $written = $null
+        $writtenRef = [ref]$written
+        Save-DevWSConfig `
+            -Config $config `
+            -Location $Context.Location `
+            -ExpectedSha256 $baseSha `
+            -WrittenSha256 $writtenRef
+    }
+    catch {
+        # A failed conversion must not leave the old dedicated definition
+        # unowned while its configuration was never written.
+        foreach ($removed in $removedOwnership) {
+            try {
+                $null = Set-DevWSAppOwnership -Hwnd $removed.Hwnd -SetId $removed.SetId -ItemId $removed.ItemId
+            }
+            catch {
+            }
+        }
+
+        throw
+    }
 
     return [pscustomobject][ordered]@{
         setId     = [string]$targetSet.id

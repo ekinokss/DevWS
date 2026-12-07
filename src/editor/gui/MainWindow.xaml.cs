@@ -211,9 +211,14 @@ public partial class MainWindow : Window
         UpdateStatus();
     }
 
-    private async void CaptureDesktopButton_Click(object sender, RoutedEventArgs e)
+    private async void CaptureNewWorkspaceButton_Click(object sender, RoutedEventArgs e)
     {
-        await OpenCaptureAsync(GetRecentCapturePreview());
+        await OpenCaptureAsync(GetRecentCapturePreview(), CaptureMode.NewWorkspace);
+    }
+
+    private async void CaptureUpdateWorkspaceButton_Click(object sender, RoutedEventArgs e)
+    {
+        await OpenCaptureAsync(GetRecentCapturePreview(), CaptureMode.UpdateSelectedWorkspace);
     }
 
     private void WorkspaceActionsButton_Click(object sender, RoutedEventArgs e)
@@ -1454,14 +1459,24 @@ public partial class MainWindow : Window
         return null;
     }
 
-    private async void CaptureLiveArrangement_Click(object sender, RoutedEventArgs e)
+    private async void CaptureLiveUpdateWorkspace_Click(object sender, RoutedEventArgs e)
     {
         if (_canvasMode != CanvasMode.Live)
         {
             return;
         }
 
-        await OpenCaptureAsync(GetRecentCapturePreview());
+        await OpenCaptureAsync(GetRecentCapturePreview(), CaptureMode.UpdateSelectedWorkspace);
+    }
+
+    private async void CaptureLiveNewWorkspace_Click(object sender, RoutedEventArgs e)
+    {
+        if (_canvasMode != CanvasMode.Live)
+        {
+            return;
+        }
+
+        await OpenCaptureAsync(GetRecentCapturePreview(), CaptureMode.NewWorkspace);
     }
 
     private CapturePreviewData? GetRecentCapturePreview()
@@ -1505,7 +1520,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task OpenCaptureAsync(CapturePreviewData? preloadedPreview)
+    private async Task OpenCaptureAsync(CapturePreviewData? preloadedPreview, CaptureMode mode)
     {
         if (_viewModel.IsDraftDirty || _viewModel.HasDraftConflict)
         {
@@ -1519,6 +1534,12 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (mode == CaptureMode.UpdateSelectedWorkspace && _viewModel.SelectedSet is null)
+        {
+            EditorDialog.ShowInfo(this, "Capture unavailable", "Select a workspace to update, or use Capture new workspace.");
+            return;
+        }
+
         try
         {
             var runner = new CaptureRunner(
@@ -1527,6 +1548,7 @@ public partial class MainWindow : Window
                 _viewModel.ConfigEffectivePath);
             var dialog = new CaptureCurrentDesktopWindow(
                 runner,
+                mode,
                 _viewModel.IsDevelopmentConfig,
                 _viewModel.ConfigEffectivePath,
                 preloadedPreview,

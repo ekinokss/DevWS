@@ -64,34 +64,100 @@ public sealed class CaptureManagedWindowRow : ObservableObject
     private string _name = "";
     private string _titleMatchKind = "contains";
     private string _titleMatchValue = "";
+    private bool _suppressManualTracking;
 
     public string Hwnd { get; init; } = "";
     public string LiveTitle { get; init; } = "";
     public string MonitorLabel { get; init; } = "";
     public string ExistingWindowId { get; init; } = "";
 
+    /// <summary>
+    /// True when the user changed an included/name/title-match value after the
+    /// row was populated. Mode switches may refresh inherited definitions only
+    /// for rows the user has not edited.
+    /// </summary>
+    public bool HasManualEdits { get; private set; }
+
     public bool Included
     {
         get => _included;
-        set => Set(ref _included, value);
+        set
+        {
+            if (Set(ref _included, value) && !_suppressManualTracking)
+            {
+                HasManualEdits = true;
+            }
+        }
     }
 
     public string Name
     {
         get => _name;
-        set => Set(ref _name, value);
+        set
+        {
+            if (Set(ref _name, value) && !_suppressManualTracking)
+            {
+                HasManualEdits = true;
+            }
+        }
     }
 
     public string TitleMatchKind
     {
         get => _titleMatchKind;
-        set => Set(ref _titleMatchKind, value);
+        set
+        {
+            if (Set(ref _titleMatchKind, value) && !_suppressManualTracking)
+            {
+                HasManualEdits = true;
+            }
+        }
     }
 
     public string TitleMatchValue
     {
         get => _titleMatchValue;
-        set => Set(ref _titleMatchValue, value);
+        set
+        {
+            if (Set(ref _titleMatchValue, value) && !_suppressManualTracking)
+            {
+                HasManualEdits = true;
+            }
+        }
+    }
+
+    internal void ApplyInitialValues(bool included, string name, string titleMatchKind, string titleMatchValue)
+    {
+        _suppressManualTracking = true;
+        try
+        {
+            Included = included;
+            Name = name;
+            TitleMatchKind = titleMatchKind;
+            TitleMatchValue = titleMatchValue;
+            HasManualEdits = false;
+        }
+        finally
+        {
+            _suppressManualTracking = false;
+        }
+    }
+
+    internal void ApplyUserValues(bool included, string name, string titleMatchKind, string titleMatchValue)
+    {
+        _suppressManualTracking = true;
+        try
+        {
+            Included = included;
+            Name = name;
+            TitleMatchKind = titleMatchKind;
+            TitleMatchValue = titleMatchValue;
+            HasManualEdits = true;
+        }
+        finally
+        {
+            _suppressManualTracking = false;
+        }
     }
 
     public string Info => string.IsNullOrWhiteSpace(MonitorLabel)
@@ -108,6 +174,16 @@ public sealed class CaptureApplicationRow : ObservableObject
     private bool _appManagedAvailable = true;
     private bool _manageWindowsAvailable = true;
     private string _targetNote = "";
+    private bool _applyingPolicy;
+    private bool _excludedByPolicy;
+    private bool _includeBeforePolicy;
+    private bool _handlingManuallyChosen;
+    private bool _managedWindowsManuallyEdited;
+    private bool _dedicatedTarget;
+    private bool _dedicatedConversionConfirmed;
+    private bool _initializingManagedWindows;
+    private string? _lastPolicyTargetSetId;
+    private bool _lastPolicyCreateNew;
 
     public string CandidateId { get; init; } = "";
     public string ProcessName { get; init; } = "";
@@ -130,38 +206,64 @@ public sealed class CaptureApplicationRow : ObservableObject
         _windowHandling = string.IsNullOrWhiteSpace(windowHandling) ? "single" : windowHandling;
     }
 
-    public void InitializeManagedWindows()
+    public void InitializeManagedWindows(string? targetSetId = null, bool useExistingDefinitions = true)
     {
-        ManagedWindows.Clear();
-        var index = 1;
+        _initializingManagedWindows = true;
 
-        foreach (var window in Windows)
+        try
         {
-            var existing = MatchExistingManagedWindow(window.Title);
-            var row = new CaptureManagedWindowRow
+            ManagedWindows.Clear();
+            var index = 1;
+
+            foreach (var window in Windows)
             {
-                Hwnd = window.Hwnd,
-                LiveTitle = window.Title,
-                MonitorLabel = window.MonitorLabel,
-                ExistingWindowId = existing?.WindowId ?? "",
-                Name = existing is not null && !string.IsNullOrWhiteSpace(existing.Name)
-                    ? existing.Name
-                    : $"Window {index}",
-                TitleMatchKind = existing is not null && !string.IsNullOrWhiteSpace(existing.TitleMatchKind)
-                    ? existing.TitleMatchKind
-                    : "contains",
-                TitleMatchValue = existing?.TitleMatchValue ?? "",
-                Included = true
-            };
-            row.PropertyChanged += (_, _) => OnPropertyChanged(nameof(CanSaveRow));
-            ManagedWindows.Add(row);
-            index++;
+                var existing = useExistingDefinitions
+                    ? MatchExistingManagedWindow(window.Title, targetSetId)
+                    : null;
+                var row = new CaptureManagedWindowRow
+                {
+                    Hwnd = window.Hwnd,
+                    LiveTitle = window.Title,
+                    MonitorLabel = window.MonitorLabel,
+                    ExistingWindowId = existing?.WindowId ?? ""
+                };
+
+                row.ApplyInitialValues(
+                    included: existing?.Enabled ?? true,
+                    name: existing is not null && !string.IsNullOrWhiteSpace(existing.Name)
+                        ? existing.Name
+                        : $"Window {index}",
+                    titleMatchKind: existing is not null && !string.IsNullOrWhiteSpace(existing.TitleMatchKind)
+                        ? existing.TitleMatchKind
+                        : "contains",
+                    titleMatchValue: existing?.TitleMatchValue ?? "");
+
+                row.PropertyChanged += (_, _) =>
+                {
+                    if (!_initializingManagedWindows && !_applyingPolicy)
+                    {
+                        _managedWindowsManuallyEdited = true;
+                    }
+
+                    OnPropertyChanged(nameof(CanSaveRow));
+                };
+                ManagedWindows.Add(row);
+                index++;
+            }
+
+            _managedWindowsManuallyEdited = false;
+        }
+        finally
+        {
+            _initializingManagedWindows = false;
         }
     }
 
-    private CaptureExistingManagedWindow? MatchExistingManagedWindow(string title)
+    private CaptureExistingManagedWindow? MatchExistingManagedWindow(string title, string? targetSetId)
     {
         var matches = Existing
+            .Where(item => string.IsNullOrWhiteSpace(targetSetId) ||
+                           string.Equals(item.SetId, targetSetId, StringComparison.OrdinalIgnoreCase))
             .SelectMany(item => item.ManagedWindows)
             .Where(window =>
                 !string.IsNullOrWhiteSpace(window.TitleMatchValue) &&
@@ -192,15 +294,46 @@ public sealed class CaptureApplicationRow : ObservableObject
         {
             if (Set(ref _include, value))
             {
+                if (!_applyingPolicy)
+                {
+                    _excludedByPolicy = false;
+                }
+
                 OnPropertyChanged(nameof(CanSaveRow));
             }
         }
     }
 
     public bool CanSaveRow => !Include || (CanInclude &&
+        !RequiresDedicatedConversion &&
         (!ManageWindows ||
          (ManagedWindows.Any(window => window.Included) &&
           ManagedWindows.Where(window => window.Included).All(window => !string.IsNullOrWhiteSpace(window.Name)))));
+
+    public bool RequiresDedicatedConversion => _dedicatedTarget && !_dedicatedConversionConfirmed;
+
+    public bool ShowDedicatedConversion => _dedicatedTarget;
+
+    public bool DedicatedConversionConfirmed
+    {
+        get => _dedicatedConversionConfirmed;
+        set
+        {
+            if (!Set(ref _dedicatedConversionConfirmed, value))
+            {
+                return;
+            }
+
+            TargetNote = _dedicatedTarget && value
+                ? "Saving will convert this dedicated application to shared managed windows and remove its DevWS ownership markers."
+                : _dedicatedTarget
+                    ? "This workspace defines the application as dedicated. Confirm the conversion to shared managed windows before saving."
+                    : TargetNote;
+            OnPropertyChanged(nameof(RequiresDedicatedConversion));
+            OnPropertyChanged(nameof(CanSaveRow));
+            OnPropertyChanged(nameof(PolicyNote));
+        }
+    }
 
     public bool CanInclude
     {
@@ -267,14 +400,20 @@ public sealed class CaptureApplicationRow : ObservableObject
         }
     }
 
-    private void SetWindowHandling(string handling)
+    private void SetWindowHandling(string handling, bool fromPolicy = false)
     {
         if (string.Equals(_windowHandling, handling, StringComparison.Ordinal))
         {
             return;
         }
 
+        if (!fromPolicy)
+        {
+            _handlingManuallyChosen = true;
+        }
+
         _windowHandling = handling;
+
         OnPropertyChanged(nameof(AppManaged));
         OnPropertyChanged(nameof(RestorePosition));
         OnPropertyChanged(nameof(ManageWindows));
@@ -282,6 +421,32 @@ public sealed class CaptureApplicationRow : ObservableObject
         OnPropertyChanged(nameof(PolicyNote));
         OnPropertyChanged(nameof(WindowHandling));
         OnPropertyChanged(nameof(CanSaveRow));
+    }
+
+    private bool IsHandlingAvailable(string handling)
+    {
+        return handling switch
+        {
+            "single" => RestorePositionAvailable,
+            "externalSession" => AppManagedAvailable,
+            "managedWindows" => ManageWindowsAvailable,
+            _ => false
+        };
+    }
+
+    private void ApplyPolicyHandling(string handling)
+    {
+        if (!IsHandlingAvailable(handling))
+        {
+            return;
+        }
+
+        if (_handlingManuallyChosen && IsHandlingAvailable(_windowHandling))
+        {
+            return;
+        }
+
+        SetWindowHandling(handling, fromPolicy: true);
     }
 
     public string WindowHandling => _windowHandling;
@@ -306,6 +471,11 @@ public sealed class CaptureApplicationRow : ObservableObject
             if (Existing.Count == 0)
             {
                 return "New application";
+            }
+
+            if (_lastPolicyCreateNew)
+            {
+                return "New independent definition";
             }
 
             var sets = Existing.Select(item => item.SetId)
@@ -353,83 +523,197 @@ public sealed class CaptureApplicationRow : ObservableObject
 
     public override string ToString() => DisplayName;
 
-    public string PolicyNote => ManageWindows
-        ? "DevWS restores each selected window independently, creates missing windows, and never closes or rearranges unrelated windows."
-        : AppManaged
-            ? (IsMultiWindow
-                ? "The application keeps its own window arrangement."
-                : "DevWS ensures the app is running and leaves its window arrangement alone.")
-            : "DevWS restores this application's position and size.";
+    public string PolicyNote => RequiresDedicatedConversion
+        ? "This workspace defines the application as dedicated. Confirm 'Convert to shared managed windows' to convert it. Existing DevWS ownership markers for this app are removed during the update."
+        : ManageWindows
+            ? "DevWS restores each selected window independently, creates missing windows, and never closes or rearranges unrelated windows."
+            : AppManaged
+                ? (IsMultiWindow
+                    ? "The application keeps its own window arrangement."
+                    : "DevWS ensures the app is running and leaves its window arrangement alone.")
+                : "DevWS restores this application's position and size.";
 
-    public void ApplyTargetPolicy(string? targetSetId)
+    public void ApplyCaptureMode(string? targetSetId, bool createNewWorkspace)
     {
-        var targetItems = Existing
-            .Where(item => string.Equals(item.SetId, targetSetId, StringComparison.OrdinalIgnoreCase))
-            .ToArray();
+        var targetChanged = _lastPolicyCreateNew != createNewWorkspace ||
+            !string.Equals(_lastPolicyTargetSetId, targetSetId, StringComparison.OrdinalIgnoreCase);
+        var preserveConversionConfirmation = !targetChanged && _dedicatedTarget;
+        var previousConversionConfirmation = _dedicatedConversionConfirmed;
 
-        CanInclude = true;
-        TargetNote = "";
-        SetManagementAvailability(Windows.Count == 1, true, true);
+        _applyingPolicy = true;
 
-        if (targetItems.Length > 1)
+        try
         {
-            CanInclude = false;
-            SetManagementAvailability(false, false, false);
-            TargetNote = "This workspace has multiple definitions for this application. Resolve the duplicate first.";
-        }
-        else if (targetItems.Length == 1)
-        {
-            var item = targetItems[0];
+            // Mode is chosen before discovery. Refresh inherited managed-window
+            // definitions only when the target really changed; per-row manual
+            // edits are reapplied afterwards and always survive a mode switch.
+            if (targetChanged)
+            {
+                var manualEdits = ManagedWindows
+                    .Where(window => window.HasManualEdits)
+                    .ToDictionary(
+                        window => window.Hwnd,
+                        window => (window.Included, window.Name, window.TitleMatchKind, window.TitleMatchValue),
+                        StringComparer.OrdinalIgnoreCase);
 
-            if (!string.Equals(item.InstanceMode, "shared", StringComparison.OrdinalIgnoreCase))
-            {
-                CanInclude = false;
-                SetManagementAvailability(false, false, false);
-                TargetNote = "This workspace has a dedicated app definition that capture cannot reuse. Choose a new workspace.";
-            }
-            else if (IsMultiWindow)
-            {
-                if (string.Equals(item.WindowHandling, "externalSession", StringComparison.OrdinalIgnoreCase))
+                InitializeManagedWindows(
+                    createNewWorkspace ? null : targetSetId,
+                    useExistingDefinitions: !createNewWorkspace);
+
+                foreach (var window in ManagedWindows)
                 {
-                    AppManaged = true;
+                    if (manualEdits.TryGetValue(window.Hwnd, out var edit))
+                    {
+                        window.ApplyUserValues(edit.Included, edit.Name, edit.TitleMatchKind, edit.TitleMatchValue);
+                    }
+                }
+
+                _managedWindowsManuallyEdited = manualEdits.Count > 0;
+            }
+
+            _dedicatedTarget = false;
+            _dedicatedConversionConfirmed = preserveConversionConfirmation && previousConversionConfirmation;
+            CanInclude = true;
+            TargetNote = "";
+            SetManagementAvailability(Windows.Count == 1, true, true);
+
+            if (createNewWorkspace)
+            {
+                var owned = Windows.FirstOrDefault(window => !string.IsNullOrWhiteSpace(window.OwnerKey));
+
+                if (owned is not null)
+                {
+                    CanInclude = false;
+                    SetManagementAvailability(false, false, false);
+                    TargetNote = $"This window is owned by '{owned.OwnerKey}'. A new workspace cannot take over an owned window; release it from its current workspace first.";
+                }
+                else if (IsMultiWindow)
+                {
+                    ApplyPolicyHandling("managedWindows");
                 }
                 else
                 {
-                    ManageWindows = true;
-
-                    if (!string.Equals(item.WindowHandling, "managedWindows", StringComparison.OrdinalIgnoreCase))
-                    {
-                        TargetNote = "Updating this workspace changes its policy for this application to managed windows.";
-                    }
+                    ApplyPolicyHandling("single");
                 }
-            }
-            else if (string.Equals(item.WindowHandling, "externalSession", StringComparison.OrdinalIgnoreCase))
-            {
-                AppManaged = true;
-            }
-            else if (string.Equals(item.WindowHandling, "managedWindows", StringComparison.OrdinalIgnoreCase))
-            {
-                ManageWindows = true;
             }
             else
             {
-                RestorePosition = true;
+                var targetItems = Existing
+                    .Where(item => string.Equals(item.SetId, targetSetId, StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+
+                if (targetItems.Length > 1)
+                {
+                    CanInclude = false;
+                    SetManagementAvailability(false, false, false);
+                    TargetNote = "This workspace has multiple definitions for this application. Resolve the duplicate first.";
+                }
+                else if (targetItems.Length == 1)
+                {
+                    var item = targetItems[0];
+                    var targetKey = $"{targetSetId}/{item.ItemId}";
+                    var foreignOwner = Windows.FirstOrDefault(window =>
+                        !string.IsNullOrWhiteSpace(window.OwnerKey) &&
+                        !string.Equals(window.OwnerKey, targetKey, StringComparison.OrdinalIgnoreCase));
+
+                    if (foreignOwner is not null)
+                    {
+                        CanInclude = false;
+                        SetManagementAvailability(false, false, false);
+                        TargetNote = $"This window is owned by '{foreignOwner.OwnerKey}', not by '{targetKey}'. Release it from its current workspace before updating this one.";
+                    }
+                    else if (!string.Equals(item.InstanceMode, "shared", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Dedicated apps can be converted, but only after an
+                        // explicit confirmation. The conversion is the only
+                        // available policy and becomes shared managed windows.
+                        _dedicatedTarget = true;
+
+                        if (targetChanged)
+                        {
+                            _dedicatedConversionConfirmed = false;
+                        }
+
+                        SetManagementAvailability(false, false, true);
+                        ApplyPolicyHandling("managedWindows");
+                        TargetNote = "This workspace defines the application as dedicated. Confirm the conversion to shared managed windows before saving.";
+                    }
+                    else if (IsMultiWindow)
+                    {
+                        SetManagementAvailability(false, true, true);
+
+                        if (string.Equals(item.WindowHandling, "externalSession", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ApplyPolicyHandling("externalSession");
+                        }
+                        else
+                        {
+                            ApplyPolicyHandling("managedWindows");
+
+                            if (!string.Equals(item.WindowHandling, "managedWindows", StringComparison.OrdinalIgnoreCase))
+                            {
+                                TargetNote = "Updating this workspace changes its policy for this application to managed windows.";
+                            }
+                        }
+                    }
+                    else if (string.Equals(item.WindowHandling, "externalSession", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ApplyPolicyHandling("externalSession");
+                    }
+                    else if (string.Equals(item.WindowHandling, "managedWindows", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ApplyPolicyHandling("managedWindows");
+                    }
+                    else
+                    {
+                        ApplyPolicyHandling("single");
+                    }
+                }
+                else if (IsMultiWindow)
+                {
+                    SetManagementAvailability(false, true, true);
+                    ApplyPolicyHandling("managedWindows");
+                }
+                else
+                {
+                    ApplyPolicyHandling("single");
+                }
             }
+
+            if (!CanInclude)
+            {
+                if (Include && !_excludedByPolicy)
+                {
+                    _includeBeforePolicy = Include;
+                    _excludedByPolicy = true;
+                }
+
+                Include = false;
+            }
+            else if (_excludedByPolicy)
+            {
+                Include = _includeBeforePolicy;
+                _excludedByPolicy = false;
+                _includeBeforePolicy = false;
+            }
+
+            _lastPolicyTargetSetId = targetSetId;
+            _lastPolicyCreateNew = createNewWorkspace;
         }
-        else if (IsMultiWindow)
+        finally
         {
-            SetManagementAvailability(false, true, true);
-            ManageWindows = true;
-        }
-        else
-        {
-            RestorePosition = true;
+            _applyingPolicy = false;
         }
 
-        if (!CanInclude)
-        {
-            Include = false;
-        }
+        OnPropertyChanged(nameof(CanInclude));
+        OnPropertyChanged(nameof(CanSaveRow));
+        OnPropertyChanged(nameof(RequiresDedicatedConversion));
+        OnPropertyChanged(nameof(ShowDedicatedConversion));
+        OnPropertyChanged(nameof(DedicatedConversionConfirmed));
+        OnPropertyChanged(nameof(TargetNote));
+        OnPropertyChanged(nameof(HasTargetNote));
+        OnPropertyChanged(nameof(PolicyNote));
+        OnPropertyChanged(nameof(ExistingText));
     }
 
     private void SetManagementAvailability(bool restorePosition, bool appManaged, bool manageWindows)

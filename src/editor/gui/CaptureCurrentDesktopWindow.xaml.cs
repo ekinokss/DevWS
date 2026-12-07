@@ -11,6 +11,12 @@ using System.Windows.Threading;
 
 namespace DevWS.Editor;
 
+public enum CaptureMode
+{
+    NewWorkspace,
+    UpdateSelectedWorkspace
+}
+
 public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChanged
 {
     private readonly CaptureRunner _runner;
@@ -40,6 +46,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
     public CaptureCurrentDesktopWindow(
         CaptureRunner runner,
+        CaptureMode mode = CaptureMode.UpdateSelectedWorkspace,
         bool isDevelopmentConfig = false,
         string? configPath = null,
         CapturePreviewData? initialPreview = null,
@@ -47,6 +54,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         string? preferredSetId = null)
     {
         _runner = runner;
+        _createNewWorkspace = mode == CaptureMode.NewWorkspace;
         _isDevelopmentConfig = isDevelopmentConfig;
         _configPath = configPath ?? "";
         _initialPreview = initialPreview;
@@ -61,6 +69,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             _directoryCts?.Cancel();
             _discoveryCts?.Cancel();
         };
+        UpdateWindowTitle();
     }
 
     public CapturePreviewData? LastPreview => _preview;
@@ -93,7 +102,13 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
             NotifySaveState();
             OnPropertyChanged(nameof(ShowNewSetName));
+            OnPropertyChanged(nameof(CaptureModeTitle));
+            OnPropertyChanged(nameof(CaptureModeSummary));
+            OnPropertyChanged(nameof(CaptureModePill));
+            OnPropertyChanged(nameof(TargetWorkspaceLabel));
+            OnPropertyChanged(nameof(TargetWorkspaceValue));
             UpdateNewSetBox();
+            UpdateWindowTitle();
 
             if (!_loading)
             {
@@ -159,6 +174,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         {
             if (Set(ref _newSetId, value))
             {
+                OnPropertyChanged(nameof(TargetWorkspaceValue));
                 NotifySaveState();
             }
         }
@@ -239,8 +255,20 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             OnPropertyChanged(nameof(UpdateExistingWorkspace));
             OnPropertyChanged(nameof(ShowNewSetName));
             OnPropertyChanged(nameof(PrimaryButtonText));
+            OnPropertyChanged(nameof(CaptureModeTitle));
+            OnPropertyChanged(nameof(CaptureModeSummary));
+            OnPropertyChanged(nameof(CaptureModePill));
+            OnPropertyChanged(nameof(TargetWorkspaceLabel));
+            OnPropertyChanged(nameof(TargetWorkspaceValue));
             NotifySaveState();
+
+            if (!value && SelectedTarget is null)
+            {
+                SelectPreferredTarget();
+            }
+
             UpdateNewSetBox();
+            UpdateWindowTitle();
 
             if (!_loading)
             {
@@ -264,6 +292,23 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
     public string PrimaryButtonText => CreateNewWorkspace ? "Create workspace" : "Update workspace";
     public bool ShowNewSetName => CanConfigure && CreateNewWorkspace;
+
+    public string CaptureModeTitle => CreateNewWorkspace
+        ? "Capture new workspace"
+        : "Update selected workspace";
+
+    public string CaptureModeSummary => CreateNewWorkspace
+        ? "Creates an independent workspace. Existing workspace policies, dedicated definitions and managed-window definitions are not inherited."
+        : SelectedTarget is null
+            ? "Updates the selected workspace. Choose a target workspace."
+            : $"Updates '{SelectedTarget.Id}'. Its existing policies and definitions apply.";
+
+    public string CaptureModePill => CreateNewWorkspace ? "NEW" : "UPDATE";
+
+    public string TargetWorkspaceLabel => CreateNewWorkspace ? "New workspace name" : "Selected workspace";
+    public string TargetWorkspaceValue => CreateNewWorkspace
+        ? (string.IsNullOrWhiteSpace(NewSetId) ? "(name required)" : NewSetId)
+        : SelectedTarget?.Id ?? "(choose a workspace)";
 
     public bool CanSave
     {
@@ -362,14 +407,14 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                 return "Save is disabled: monitor topology is unavailable. Retry the capture.";
             }
 
-            if (SelectedTarget.IsNew && !Regex.IsMatch(NewSetId.Trim(), "^[A-Za-z0-9._-]+$"))
+            if (CreateNewWorkspace && !Regex.IsMatch(NewSetId.Trim(), "^[A-Za-z0-9._-]+$"))
             {
                 return "Save is disabled: enter a workspace name using letters, digits, '.', '_' or '-'.";
             }
 
-            if (SelectedTarget is { IsNew: false, Id: var id } && string.IsNullOrWhiteSpace(id))
+            if (!CreateNewWorkspace && SelectedTarget is null)
             {
-                return "Save is disabled: choose an existing workspace or name a new one.";
+                return "Save is disabled: choose the workspace to update.";
             }
 
             var apps = Applications.Where(row => row.Include).ToArray();
@@ -378,6 +423,11 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             if (apps.Length == 0 && includedTerminals.Length == 0)
             {
                 return "Save is disabled: include at least one application or terminal.";
+            }
+
+            if (apps.Any(row => row.RequiresDedicatedConversion))
+            {
+                return "Save is disabled: confirm 'Convert to shared managed windows' for the dedicated application.";
             }
 
             if (apps.Any(row => !row.CanInclude))
@@ -526,19 +576,12 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                 TargetSets.Add(new CaptureSetOption { Id = _preferredSetId });
             }
 
-            var preferred = !string.IsNullOrWhiteSpace(_preferredSetId)
-                ? TargetSets.FirstOrDefault(set => string.Equals(set.Id, _preferredSetId, StringComparison.OrdinalIgnoreCase))
-                : null;
-            preferred ??= TargetSets.FirstOrDefault();
-
-            if (preferred is not null)
+            if (!CreateNewWorkspace)
             {
-                _createNewWorkspace = false;
-                SelectedTarget = preferred;
+                SelectPreferredTarget();
             }
             else
             {
-                _createNewWorkspace = true;
                 SelectedTarget = null;
             }
 
@@ -546,6 +589,11 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             OnPropertyChanged(nameof(UpdateExistingWorkspace));
             OnPropertyChanged(nameof(ShowNewSetName));
             OnPropertyChanged(nameof(PrimaryButtonText));
+            OnPropertyChanged(nameof(CaptureModeTitle));
+            OnPropertyChanged(nameof(CaptureModeSummary));
+            OnPropertyChanged(nameof(CaptureModePill));
+            OnPropertyChanged(nameof(TargetWorkspaceLabel));
+            UpdateWindowTitle();
             NewSetId = preview.SuggestedSetId;
 
             foreach (var application in preview.Applications)
@@ -758,6 +806,27 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         UpdateNewSetBox();
     }
 
+    private void SelectPreferredTarget()
+    {
+        if (TargetSets.Count == 0)
+        {
+            return;
+        }
+
+        var preferred = !string.IsNullOrWhiteSpace(_preferredSetId)
+            ? TargetSets.FirstOrDefault(set => string.Equals(set.Id, _preferredSetId, StringComparison.OrdinalIgnoreCase))
+            : null;
+        preferred ??= TargetSets.FirstOrDefault();
+
+        if (preferred is null)
+        {
+            return;
+        }
+
+        _selectedTarget = preferred;
+        OnPropertyChanged(nameof(SelectedTarget));
+    }
+
     private void UpdateNewSetBox()
     {
         if (NewSetIdBox is null)
@@ -768,15 +837,28 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         NewSetIdBox.IsEnabled = CreateNewWorkspace;
     }
 
+    private void UpdateWindowTitle()
+    {
+        Title = CreateNewWorkspace
+            ? "Capture New Workspace — DevWS"
+            : $"Update Workspace — {SelectedTarget?.Id ?? "choose a workspace"} — DevWS";
+    }
+
     private void ApplyTargetPolicies()
     {
         var targetSetId = CreateNewWorkspace ? null : SelectedTarget?.Id;
 
         foreach (var application in Applications)
         {
-            application.ApplyTargetPolicy(targetSetId);
+            application.ApplyCaptureMode(targetSetId, CreateNewWorkspace);
         }
 
+        OnPropertyChanged(nameof(CaptureModeTitle));
+        OnPropertyChanged(nameof(CaptureModeSummary));
+        OnPropertyChanged(nameof(CaptureModePill));
+        OnPropertyChanged(nameof(TargetWorkspaceLabel));
+        OnPropertyChanged(nameof(TargetWorkspaceValue));
+        UpdateWindowTitle();
         NotifySaveState();
         RefreshPreviewCanvas();
     }

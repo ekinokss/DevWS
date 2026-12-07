@@ -459,6 +459,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         (_selectedScope?.Kind != GeometryScopeKind.ProfileEntry || !_relativeCommitBlocked);
     public bool CanPreview => HasDraft && !HasDraftConflict && !_isBusy;
     public bool CanCaptureCurrentDesktop => !_isBusy && !IsDraftDirty && !HasDraftConflict && Writable;
+    public bool CanCaptureNewWorkspace => CanCaptureCurrentDesktop;
+    public bool CanCaptureSelectedWorkspace => CanCaptureCurrentDesktop && SelectedSet is not null;
     public bool CanExecuteWorkspace => !_isBusy && !IsDraftDirty && !HasDraftConflict && Writable && !IsDevelopmentConfig;
     public bool CanManageWorkspace => HasDraft && !IsDraftDirty && !HasDraftConflict && !_isBusy && _writable && !_saveOutcomeUncertain;
     public bool CanManageShortcuts => CanManageWorkspace;
@@ -663,6 +665,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             if (Set(ref _selectedSet, value))
             {
                 OnPropertyChanged(nameof(SelectedSet));
+                OnPropertyChanged(nameof(CanCaptureSelectedWorkspace));
             }
         }
     }
@@ -2852,6 +2855,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(DraftBadgeText));
         OnPropertyChanged(nameof(CanDiscardDraft));
         OnPropertyChanged(nameof(CanCaptureCurrentDesktop));
+        OnPropertyChanged(nameof(CanCaptureNewWorkspace));
+        OnPropertyChanged(nameof(CanCaptureSelectedWorkspace));
         OnPropertyChanged(nameof(CanExecuteWorkspace));
         OnPropertyChanged(nameof(CanManageWorkspace));
         OnPropertyChanged(nameof(CanManageShortcuts));
@@ -2889,6 +2894,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(CanConvertToAbsolute));
             OnPropertyChanged(nameof(CanPreview));
             OnPropertyChanged(nameof(CanCaptureCurrentDesktop));
+            OnPropertyChanged(nameof(CanCaptureNewWorkspace));
+            OnPropertyChanged(nameof(CanCaptureSelectedWorkspace));
             OnPropertyChanged(nameof(CanExecuteWorkspace));
             OnPropertyChanged(nameof(CanManageWorkspace));
             OnPropertyChanged(nameof(CanManageShortcuts));

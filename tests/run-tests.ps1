@@ -9265,6 +9265,168 @@ public sealed class DevWSPhase61BFakeTabCollection
         Assert-Equal $before (Get-DevWSFileSha256 -Path $target) "refused multi-window placement leaves config unchanged"
     }
 
+    Test-Case "capture new workspace ignores a dedicated definition in another workspace" {
+        $dir = Join-Path $TestRoot "desktop-capture-new-independent"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        Copy-Item -LiteralPath $WorkspaceFixturePath -Destination $target
+        $location = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target
+        $config = Get-DevWSConfig -Location $location
+        $context = [pscustomobject]@{ Location = $location; Config = $config }
+        $baseSha = Get-DevWSFileSha256 -Path $target
+        $topology = [pscustomobject]@{ Available = $true; Fingerprint = "test-topology"; Monitors = @() }
+        $preview = [pscustomobject]@{
+            applications = @([pscustomobject]@{
+                candidateId = "app:firefox-independent"
+                processName = "firefox.exe"
+                processPath = "C:\Program Files\Mozilla Firefox\firefox.exe"
+                displayName = "firefox"
+                windows     = @(
+                    [pscustomobject]@{ hwnd = "hwnd:7101"; pid = 9101; title = "Firefox One"; rect = [pscustomobject]@{ x = 0; y = 0; w = 700; h = 500 }; ownerKey = ""; ownerError = "" },
+                    [pscustomobject]@{ hwnd = "hwnd:7102"; pid = 9101; title = "Firefox Two"; rect = [pscustomobject]@{ x = 720; y = 0; w = 700; h = 500 }; ownerKey = ""; ownerError = "" }
+                )
+                existing    = @([pscustomobject]@{ setId = "main"; itemId = "firefox"; windowHandling = "single"; instanceMode = "dedicated"; managedWindows = @() })
+            })
+            terminals    = @()
+        }
+        $payload = [pscustomobject]@{
+            baseSha256          = $baseSha
+            topologyFingerprint = "test-topology"
+            setId               = $null
+            newSetId            = "new-firefox-independent"
+            makeDefault         = $false
+            applications        = @([pscustomobject]@{
+                candidateId    = "app:firefox-independent"
+                windows        = @(
+                    [pscustomobject]@{ hwnd = "hwnd:7101"; pid = 9101 },
+                    [pscustomobject]@{ hwnd = "hwnd:7102"; pid = 9101 }
+                )
+                windowHandling = "managedWindows"
+                managedWindows = @(
+                    [pscustomobject]@{ hwnd = "hwnd:7101"; windowId = ""; name = "Firefox One"; titleMatchKind = "contains"; titleMatchValue = "Firefox One" },
+                    [pscustomobject]@{ hwnd = "hwnd:7102"; windowId = ""; name = "Firefox Two"; titleMatchKind = "contains"; titleMatchValue = "Firefox Two" }
+                )
+            })
+            terminals           = @()
+        }
+
+        $null = Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        $after = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+        $newSet = @($after.sets | Where-Object { $_.id -eq "new-firefox-independent" })[0]
+        $newApp = @($newSet.windows | Where-Object { $_.type -eq "app" })[0]
+        Assert-Equal "shared" ([string]$newApp.instanceMode) "new workspace app is independent and shared"
+        Assert-Equal "managedWindows" ([string]$newApp.windowHandling) "new workspace app uses managed windows"
+        Assert-Equal 2 (@($newApp.managedWindows).Count) "new workspace gets both Firefox windows"
+        $original = @(@($after.sets | Where-Object { $_.id -eq "main" })[0].windows | Where-Object { $_.id -eq "firefox" })[0]
+        Assert-Equal "dedicated" ([string]$original.instanceMode) "selected workspace dedicated definition is unchanged"
+        Assert-True (-not (Test-DevWSProperty -Object $original -Name "managedWindows")) "selected workspace definition did not inherit new managed windows"
+    }
+
+    Test-Case "capture update converts a dedicated app to shared managed windows and clears its ownership" {
+        $dir = Join-Path $TestRoot "desktop-capture-dedicated-conversion"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        Copy-Item -LiteralPath $WorkspaceFixturePath -Destination $target
+        $location = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target
+        $config = Get-DevWSConfig -Location $location
+        $context = [pscustomobject]@{ Location = $location; Config = $config }
+        $baseSha = Get-DevWSFileSha256 -Path $target
+        $topology = [pscustomobject]@{ Available = $true; Fingerprint = "test-topology"; Monitors = @() }
+        $preview = [pscustomobject]@{
+            applications = @([pscustomobject]@{
+                candidateId = "app:firefox-convert"
+                processName = "firefox.exe"
+                processPath = "C:\Program Files\Mozilla Firefox\firefox.exe"
+                displayName = "firefox"
+                windows     = @(
+                    [pscustomobject]@{ hwnd = "hwnd:7201"; pid = 9201; title = "Firefox One"; rect = [pscustomobject]@{ x = 0; y = 0; w = 700; h = 500 }; ownerKey = "main/firefox"; ownerError = "" },
+                    [pscustomobject]@{ hwnd = "hwnd:7202"; pid = 9201; title = "Firefox Two"; rect = [pscustomobject]@{ x = 720; y = 0; w = 700; h = 500 }; ownerKey = "main/firefox"; ownerError = "" },
+                    [pscustomobject]@{ hwnd = "hwnd:7203"; pid = 9201; title = "Firefox Three"; rect = [pscustomobject]@{ x = 0; y = 520; w = 700; h = 500 }; ownerKey = "main/firefox"; ownerError = "" }
+                )
+                existing    = @([pscustomobject]@{ setId = "main"; itemId = "firefox"; windowHandling = "single"; instanceMode = "dedicated"; managedWindows = @() })
+            })
+            terminals    = @()
+        }
+        $payload = [pscustomobject]@{
+            baseSha256          = $baseSha
+            topologyFingerprint = "test-topology"
+            setId               = "main"
+            newSetId            = $null
+            makeDefault         = $false
+            applications        = @([pscustomobject]@{
+                candidateId    = "app:firefox-convert"
+                windows        = @(
+                    [pscustomobject]@{ hwnd = "hwnd:7201"; pid = 9201 },
+                    [pscustomobject]@{ hwnd = "hwnd:7202"; pid = 9201 }
+                )
+                windowHandling = "managedWindows"
+                managedWindows = @(
+                    [pscustomobject]@{ hwnd = "hwnd:7201"; windowId = ""; name = "Firefox One"; titleMatchKind = "contains"; titleMatchValue = "Firefox One" },
+                    [pscustomobject]@{ hwnd = "hwnd:7202"; windowId = ""; name = "Firefox Two"; titleMatchKind = "contains"; titleMatchValue = "Firefox Two" }
+                )
+            })
+            terminals           = @()
+        }
+
+        $removedOwnershipCalls = [System.Collections.Generic.List[string]]::new()
+        function Remove-DevWSAppOwnership {
+            param($Hwnd, $SetId, $ItemId)
+            $removedOwnershipCalls.Add("$SetId/$ItemId@$Hwnd") | Out-Null
+            return [pscustomobject]@{ Removed = $true }
+        }
+
+        $null = Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        $after = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+        $app = @(@($after.sets | Where-Object { $_.id -eq "main" })[0].windows | Where-Object { $_.id -eq "firefox" })[0]
+        Assert-Equal "shared" ([string]$app.instanceMode) "dedicated app was converted to shared"
+        Assert-Equal "managedWindows" ([string]$app.windowHandling) "dedicated app was converted to managed windows"
+        Assert-Equal 2 (@($app.managedWindows).Count) "converted app has the reviewed managed windows"
+        Assert-Equal 3 $removedOwnershipCalls.Count "ownership was removed from selected and unselected owned windows"
+        Assert-True ($removedOwnershipCalls -contains "main/firefox@29187") "unselected owned window was released"
+    }
+
+    Test-Case "capture update refuses foreign ownership during dedicated conversion" {
+        $dir = Join-Path $TestRoot "desktop-capture-dedicated-foreign-owner"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        Copy-Item -LiteralPath $WorkspaceFixturePath -Destination $target
+        $location = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target
+        $config = Get-DevWSConfig -Location $location
+        $context = [pscustomobject]@{ Location = $location; Config = $config }
+        $before = Get-DevWSFileSha256 -Path $target
+        $topology = [pscustomobject]@{ Available = $true; Fingerprint = "test-topology"; Monitors = @() }
+        $preview = [pscustomobject]@{
+            applications = @([pscustomobject]@{
+                candidateId = "app:firefox-foreign"
+                processName = "firefox.exe"
+                processPath = "C:\Program Files\Mozilla Firefox\firefox.exe"
+                displayName = "firefox"
+                windows     = @([pscustomobject]@{ hwnd = "hwnd:7301"; pid = 9301; title = "Firefox"; rect = [pscustomobject]@{ x = 0; y = 0; w = 700; h = 500 }; ownerKey = "other/firefox"; ownerError = "" })
+                existing    = @([pscustomobject]@{ setId = "main"; itemId = "firefox"; windowHandling = "single"; instanceMode = "dedicated"; managedWindows = @() })
+            })
+            terminals    = @()
+        }
+        $payload = [pscustomobject]@{
+            baseSha256          = $before
+            topologyFingerprint = "test-topology"
+            setId               = "main"
+            newSetId            = $null
+            makeDefault         = $false
+            applications        = @([pscustomobject]@{
+                candidateId    = "app:firefox-foreign"
+                windows        = @([pscustomobject]@{ hwnd = "hwnd:7301"; pid = 9301 })
+                windowHandling = "managedWindows"
+                managedWindows = @([pscustomobject]@{ hwnd = "hwnd:7301"; windowId = ""; name = "Firefox"; titleMatchKind = "contains"; titleMatchValue = "Firefox" })
+            })
+            terminals           = @()
+        }
+
+        Assert-Throws {
+            Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        } "other/firefox" "foreign ownership is refused"
+        Assert-Equal $before (Get-DevWSFileSha256 -Path $target) "refused conversion leaves config unchanged"
+    }
+
     Test-Case "desktop capture requires topology and reviewed window identity" {
         $dir = Join-Path $TestRoot "desktop-capture-identity"
         New-Item -ItemType Directory -Path $dir -Force | Out-Null

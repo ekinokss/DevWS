@@ -194,13 +194,23 @@
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                     <Button Style="{StaticResource PrimaryButton}"
-                            Click="CaptureDesktopButton_Click"
-                            IsEnabled="{Binding CanCaptureCurrentDesktop}"
-                            ToolTip="Create or update a workspace from the open desktop, and optionally make it the default. Finish or discard changes first."
-                            AutomationProperties.Name="Capture current desktop">
+                            Click="CaptureNewWorkspaceButton_Click"
+                            IsEnabled="{Binding CanCaptureNewWorkspace}"
+                            ToolTip="Capture the open desktop into a new, independent workspace. Existing workspace policies and dedicated definitions are not inherited. Finish or discard changes first."
+                            AutomationProperties.Name="Capture new workspace">
                         <StackPanel>
-                            <TextBlock Text="Capture Current Desktop" FontWeight="SemiBold" />
-                            <TextBlock Text="Create or update a workspace" FontSize="10" Foreground="#D6F8F4" />
+                            <TextBlock Text="Capture new workspace" FontWeight="SemiBold" />
+                            <TextBlock Text="Independent definitions" FontSize="10" Foreground="#D6F8F4" />
+                        </StackPanel>
+                    </Button>
+                    <Button Click="CaptureUpdateWorkspaceButton_Click"
+                            IsEnabled="{Binding CanCaptureSelectedWorkspace}"
+                            Margin="8,0,0,0"
+                            ToolTip="Capture the open desktop into the selected workspace. Its existing policies and definitions apply; dedicated apps can be explicitly converted to managed windows. Finish or discard changes first."
+                            AutomationProperties.Name="Update selected workspace">
+                        <StackPanel>
+                            <TextBlock Text="Update selected workspace" FontWeight="SemiBold" />
+                            <TextBlock Text="Use existing policies" FontSize="10" Foreground="{StaticResource MutedTextBrush}" />
                         </StackPanel>
                     </Button>
                     <Button Content="Save changes" Click="SaveButton_Click"
@@ -481,11 +491,17 @@
                                        TextWrapping="Wrap" Margin="0,2,0,0"
                                        Text="Read-only snapshot. Windows cannot be moved or resized from this view." />
                         </StackPanel>
-                        <Button Grid.Column="2" Content="Capture this arrangement"
-                                Click="CaptureLiveArrangement_Click"
-                                VerticalAlignment="Center"
-                                ToolTip="Open the existing capture workflow using this live discovery result."
-                                AutomationProperties.Name="Capture this arrangement" />
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button Content="Update selected workspace"
+                                    Click="CaptureLiveUpdateWorkspace_Click"
+                                    ToolTip="Use this live discovery result to update the selected workspace."
+                                    AutomationProperties.Name="Update selected workspace from live desktop" />
+                            <Button Content="New workspace"
+                                    Click="CaptureLiveNewWorkspace_Click"
+                                    Margin="6,0,0,0"
+                                    ToolTip="Use this live discovery result to create a new, independent workspace."
+                                    AutomationProperties.Name="Capture new workspace from live desktop" />
+                        </StackPanel>
                     </Grid>
                 </Border>
 

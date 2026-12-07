@@ -33,11 +33,17 @@
                     <TextBlock Text="Capture Current Desktop" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center" />
                     <Border Style="{StaticResource Pill}" Margin="12,0,0,0" Background="{StaticResource AccentDeepBrush}"
                             BorderBrush="{StaticResource AccentDarkBrush}">
-                        <TextBlock Text="Read-only discovery" FontSize="10" Foreground="{StaticResource AccentBrush}" />
+                        <TextBlock Text="{Binding CaptureModePill}" FontSize="10" FontWeight="SemiBold"
+                                   Foreground="{StaticResource AccentBrush}" />
+                    </Border>
+                    <Border Style="{StaticResource Pill}" Margin="8,0,0,0">
+                        <TextBlock Text="Read-only discovery" FontSize="10" Foreground="{StaticResource MutedTextBrush}" />
                     </Border>
                 </StackPanel>
-                <TextBlock Text="Choose what this workspace should restore. Nothing is moved or closed while capturing."
-                           Margin="0,5,0,0" Foreground="{StaticResource MutedTextBrush}" FontSize="12" />
+                <TextBlock Text="{Binding CaptureModeTitle}" Margin="0,6,0,0"
+                           FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" />
+                <TextBlock Text="{Binding CaptureModeSummary}" Margin="0,3,0,0"
+                           Foreground="{StaticResource MutedTextBrush}" FontSize="12" TextWrapping="Wrap" />
             </StackPanel>
             <TextBlock Grid.Column="1" Text="Only configuration is written."
                        VerticalAlignment="Bottom" Foreground="{StaticResource FaintTextBrush}" FontSize="11" />
@@ -241,11 +247,17 @@
                                                 </ItemsControl>
                                             </StackPanel>
 
-                                            <TextBlock Grid.Row="2" Grid.Column="2" Grid.ColumnSpan="2"
-                                                       Text="{Binding TargetNote}"
-                                                       Visibility="{Binding HasTargetNote, Converter={StaticResource BoolToVisibility}}"
-                                                       Foreground="{StaticResource WarningBrush}" FontSize="11"
-                                                       TextWrapping="Wrap" Margin="0,6,0,0" />
+                                            <StackPanel Grid.Row="2" Grid.Column="2" Grid.ColumnSpan="2" Margin="0,6,0,0">
+                                                <CheckBox Content="Convert to shared managed windows"
+                                                          IsChecked="{Binding DedicatedConversionConfirmed, Mode=TwoWay}"
+                                                          Visibility="{Binding ShowDedicatedConversion, Converter={StaticResource BoolToVisibility}}"
+                                                          Foreground="{StaticResource WarningBrush}"
+                                                          AutomationProperties.Name="Convert to shared managed windows" />
+                                                <TextBlock Text="{Binding TargetNote}"
+                                                           Visibility="{Binding HasTargetNote, Converter={StaticResource BoolToVisibility}}"
+                                                           Foreground="{StaticResource WarningBrush}" FontSize="11"
+                                                           TextWrapping="Wrap" Margin="0,4,0,0" />
+                                            </StackPanel>
                                         </Grid>
                                     </Border>
                                 </DataTemplate>
@@ -550,16 +562,19 @@
 
                 <StackPanel Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="5" Orientation="Horizontal"
                             Visibility="{Binding CanConfigure, Converter={StaticResource BoolToVisibility}}">
-                    <RadioButton Content="Update existing workspace"
+                    <RadioButton Content="Update selected workspace"
                                  IsChecked="{Binding UpdateExistingWorkspace, Mode=TwoWay}"
                                  Margin="0,0,18,0"
-                                 AutomationProperties.Name="Update existing workspace" />
-                    <RadioButton Content="Create new workspace"
+                                 AutomationProperties.Name="Update selected workspace" />
+                    <RadioButton Content="Capture into a new workspace"
                                  IsChecked="{Binding CreateNewWorkspace, Mode=TwoWay}"
-                                 AutomationProperties.Name="Create new workspace" />
+                                 AutomationProperties.Name="Capture into a new workspace" />
+                    <TextBlock Text="{Binding TargetWorkspaceValue}" Margin="18,0,0,0"
+                               VerticalAlignment="Center" FontWeight="SemiBold"
+                               Foreground="{StaticResource AccentBrush}" />
                 </StackPanel>
 
-                <TextBlock Grid.Row="1" Grid.Column="0" Text="Target workspace" VerticalAlignment="Center"
+                <TextBlock Grid.Row="1" Grid.Column="0" Text="{Binding TargetWorkspaceLabel}" VerticalAlignment="Center"
                            Foreground="{StaticResource MutedTextBrush}"
                            FontSize="11" Margin="0,8,8,0"
                            Visibility="{Binding CanConfigure, Converter={StaticResource BoolToVisibility}}" />
