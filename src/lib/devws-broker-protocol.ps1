@@ -17,6 +17,8 @@
 #   {"version":1,"command":"abort-launch","requestId":<int>}
 #   {"version":1,"command":"focus-terminals","requestId":<int>,"setId":<string>}
 #   {"version":1,"command":"capture-terminals","requestId":<int>,"setId":<string>}
+#   {"version":1,"command":"discover-cwds","requestId":<int>,
+#    "terminals":[{"hwnd":"hwnd:1a2b","pid":1234}]}
 #   {"version":1,"command":"shutdown"}
 #
 # terminalPlacements carries FINAL normal-side geometry decisions only (what
@@ -27,7 +29,7 @@
 #
 #   pong | ready | prepare-failed | go-ack | replan-required | final |
 #   operation-accepted | operation-final | operation-rejected |
-#   aborted | bye | restart-required | error
+#   cwd-discovery | aborted | bye | restart-required | error
 #
 # No arbitrary script execution, no active-workspace state, one pending plan.
 
@@ -90,6 +92,59 @@ function New-DevWSElevatedBrokerPipeServer {
         $safeHandle)
 }
 
+function Test-DevWSCwdDiscoveryWindowRecords {
+    # Strict shape validation for the read-only `discover-cwds` request. The
+    # broker re-reads every live fact itself; these records only say WHICH
+    # already-visible top-level windows the caller wants inspected.
+    param([AllowNull()]$Records)
+
+    if ($null -eq $Records -or $Records -isnot [System.Collections.IEnumerable] -or $Records -is [string]) {
+        return [pscustomobject]@{ Ok = $false; Error = "terminals must be an array of window records"; Windows = @() }
+    }
+
+    $normalized = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($record in @($Records)) {
+        if ($null -eq $record -or $record -isnot [System.Management.Automation.PSCustomObject]) {
+            return [pscustomobject]@{ Ok = $false; Error = "each terminals entry must be an object"; Windows = @() }
+        }
+
+        foreach ($property in @($record.PSObject.Properties)) {
+            if (@("hwnd", "pid") -notcontains [string]$property.Name) {
+                return [pscustomobject]@{ Ok = $false; Error = "unsupported terminals field '$($property.Name)'"; Windows = @() }
+            }
+        }
+
+        $hwndProperty = $record.PSObject.Properties["hwnd"]
+        $pidProperty = $record.PSObject.Properties["pid"]
+
+        if ($null -eq $hwndProperty -or $hwndProperty.Value -isnot [string] -or
+            ([string]$hwndProperty.Value) -notmatch '^(?:hwnd:[0-9a-fA-F]{1,16}|[0-9]{1,10})$') {
+            return [pscustomobject]@{ Ok = $false; Error = "terminal hwnd must be a bounded hexadecimal window handle"; Windows = @() }
+        }
+
+        if ($null -eq $pidProperty -or -not (Test-DevWSInteger $pidProperty.Value) -or
+            [long]$pidProperty.Value -le 0 -or [long]$pidProperty.Value -gt [int]::MaxValue) {
+            return [pscustomobject]@{ Ok = $false; Error = "terminal pid must be a positive 32-bit integer"; Windows = @() }
+        }
+
+        $normalized.Add([pscustomobject]@{
+            hwnd = [string]$hwndProperty.Value
+            pid  = [int]$pidProperty.Value
+        }) | Out-Null
+    }
+
+    if ($normalized.Count -eq 0) {
+        return [pscustomobject]@{ Ok = $false; Error = "terminals must contain at least one window"; Windows = @() }
+    }
+
+    if ($normalized.Count -gt 64) {
+        return [pscustomobject]@{ Ok = $false; Error = "terminals is limited to 64 windows per request"; Windows = @() }
+    }
+
+    return [pscustomobject]@{ Ok = $true; Error = $null; Windows = @($normalized.ToArray()) }
+}
+
 function Test-DevWSBrokerProtocolRequest {
     # Strict validation of one JSON request line. Unknown fields, wrong
     # versions, unsupported commands, malformed ids and oversized lines are
@@ -121,7 +176,7 @@ function Test-DevWSBrokerProtocolRequest {
     }
 
     foreach ($property in @($parsed.PSObject.Properties)) {
-        if (@("version", "command", "requestId", "planId", "setId", "terminalPlacements") -notcontains [string]$property.Name) {
+        if (@("version", "command", "requestId", "planId", "setId", "terminalPlacements", "terminals") -notcontains [string]$property.Name) {
             return [pscustomobject]@{ Ok = $false; Error = "unsupported request field '$($property.Name)'"; Request = $null }
         }
     }
@@ -136,7 +191,7 @@ function Test-DevWSBrokerProtocolRequest {
     $commandProperty = $parsed.PSObject.Properties["command"]
     $command = if ($null -ne $commandProperty) { [string]$commandProperty.Value } else { "" }
 
-    if ($command -notin @("ping", "status", "prepare-launch", "go-launch", "abort-launch", "focus-terminals", "capture-terminals", "shutdown")) {
+    if ($command -notin @("ping", "status", "prepare-launch", "go-launch", "abort-launch", "focus-terminals", "capture-terminals", "discover-cwds", "shutdown")) {
         return [pscustomobject]@{ Ok = $false; Error = "unsupported command '$command'"; Request = $null }
     }
 
@@ -144,7 +199,7 @@ function Test-DevWSBrokerProtocolRequest {
     $planId = $null
     $setId = $null
 
-    if ($command -in @("prepare-launch", "go-launch", "abort-launch", "focus-terminals", "capture-terminals")) {
+    if ($command -in @("prepare-launch", "go-launch", "abort-launch", "focus-terminals", "capture-terminals", "discover-cwds")) {
         $requestIdProperty = $parsed.PSObject.Properties["requestId"]
 
         if ($null -eq $requestIdProperty -or -not (Test-DevWSInteger $requestIdProperty.Value) -or [long]$requestIdProperty.Value -lt 1) {
@@ -206,6 +261,29 @@ function Test-DevWSBrokerProtocolRequest {
         $terminalPlacements = @($terminalPlacementsProperty.Value)
     }
 
+    # terminals is a discover-cwds-only payload. It identifies only the
+    # already-visible windows to inspect; all live identity and directories are
+    # re-read by the elevated host.
+    $discoveryTerminals = $null
+    $terminalsProperty = $parsed.PSObject.Properties["terminals"]
+
+    if ($null -ne $terminalsProperty) {
+        if ($command -ne "discover-cwds") {
+            return [pscustomobject]@{ Ok = $false; Error = "command '$command' does not accept terminals"; Request = $null }
+        }
+
+        $terminalsValidation = Test-DevWSCwdDiscoveryWindowRecords -Records $terminalsProperty.Value
+
+        if (-not $terminalsValidation.Ok) {
+            return [pscustomobject]@{ Ok = $false; Error = $terminalsValidation.Error; Request = $null }
+        }
+
+        $discoveryTerminals = @($terminalsValidation.Windows)
+    }
+    elseif ($command -eq "discover-cwds") {
+        return [pscustomobject]@{ Ok = $false; Error = "discover-cwds requires terminals"; Request = $null }
+    }
+
     return [pscustomobject]@{
         Ok      = $true
         Error   = $null
@@ -215,6 +293,7 @@ function Test-DevWSBrokerProtocolRequest {
             PlanId             = $planId
             SetId              = $setId
             TerminalPlacements = $terminalPlacements
+            Terminals          = $discoveryTerminals
         }
     }
 }
@@ -679,6 +758,126 @@ function Invoke-DevWSElevatedBrokerTerminalOperation {
         Error       = ""
         Publication = [string]$final.publication
     }
+}
+
+function Invoke-DevWSElevatedBrokerCwdDiscovery {
+    # Read-only, batched live-directory discovery through the persistent High
+    # broker. The caller is normally the Medium capture child; the broker
+    # re-reads window identities and elevated process directories itself.
+    #
+    # Returns { Ok; Suggestions (hashtable keyed by hwnd); Error }. It never
+    # throws: the caller may fall back to its own unprivileged discovery. The
+    # request is safe to repeat because it has no side effects.
+    param(
+        [AllowEmptyCollection()][object[]]$TerminalWindows = @(),
+        [string]$PipeName = (Get-DevWSElevatedBrokerPipeName),
+        [int]$ConnectTimeoutMilliseconds = 1500,
+        [int]$ResponseTimeoutMilliseconds = 20000
+    )
+
+    $records = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($window in @($TerminalWindows)) {
+        if ($null -eq $window) { continue }
+
+        $hwnd = [string](Get-DevWSProperty -Object $window -Name "hwnd")
+        $processId = 0
+
+        if ([string]::IsNullOrWhiteSpace($hwnd)) { continue }
+        if (-not [int]::TryParse([string](Get-DevWSProperty -Object $window -Name "pid"), [ref]$processId) -or $processId -le 0) { continue }
+
+        $records.Add([ordered]@{ hwnd = $hwnd; pid = [int]$processId }) | Out-Null
+    }
+
+    if ($records.Count -eq 0) {
+        return [pscustomobject]@{ Ok = $true; Suggestions = @{}; Error = $null }
+    }
+
+    $requestId = [long]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+    $lastError = "the elevated broker did not answer"
+    $started = $false
+
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        if (-not (Test-DevWSElevatedBrokerPipeExists -PipeName $PipeName)) {
+            if (-not $started) {
+                Request-DevWSElevatedBrokerRestartBestEffort
+                $started = $true
+            }
+
+            $deadline = (Get-Date).AddSeconds(5)
+
+            while ((Get-Date) -lt $deadline -and -not (Test-DevWSElevatedBrokerPipeExists -PipeName $PipeName)) {
+                Start-Sleep -Milliseconds 200
+            }
+
+            if (-not (Test-DevWSElevatedBrokerPipeExists -PipeName $PipeName)) {
+                $lastError = "the elevated broker pipe is unavailable"
+                continue
+            }
+        }
+
+        $connection = $null
+
+        try {
+            $connection = New-DevWSElevatedBrokerConnection -PipeName $PipeName -TimeoutMilliseconds $ConnectTimeoutMilliseconds
+
+            Send-DevWSBrokerRequestLine -Connection $connection -Request ([ordered]@{
+                version   = (Get-DevWSBrokerProtocolVersion)
+                command   = "discover-cwds"
+                requestId = [long]$requestId
+                terminals = @($records.ToArray())
+            })
+
+            $response = Read-DevWSBrokerResponseLine -Reader $connection.Reader -TimeoutMilliseconds $ResponseTimeoutMilliseconds
+
+            if ([string]$response.type -eq "restart-required") {
+                Close-DevWSElevatedBrokerConnection -Connection $connection
+                $connection = $null
+                Request-DevWSElevatedBrokerRestartBestEffort
+                $started = $true
+                Start-Sleep -Milliseconds 500
+                $lastError = "the elevated broker restarted"
+                continue
+            }
+
+            if ([string]$response.type -ne "cwd-discovery" -or
+                -not [bool]$response.ok -or
+                -not ([string]$response.requestId -match '^\d+$') -or
+                [long]$response.requestId -ne [long]$requestId) {
+                $detail = ""
+
+                if ($null -ne $response.error -and -not [string]::IsNullOrWhiteSpace([string]$response.error)) {
+                    $detail = [string]$response.error
+                }
+
+                $lastError = ("the elevated broker returned an unexpected cwd response" +
+                    $(if ($detail) { ": $detail" } else { "" }))
+                continue
+            }
+
+            $suggestions = @{}
+
+            foreach ($suggestion in @($response.suggestions)) {
+                if ($null -eq $suggestion) { continue }
+
+                $hwnd = [string](Get-DevWSProperty -Object $suggestion -Name "hwnd")
+
+                if ([string]::IsNullOrWhiteSpace($hwnd)) { continue }
+
+                $suggestions[$hwnd] = $suggestion
+            }
+
+            return [pscustomobject]@{ Ok = $true; Suggestions = $suggestions; Error = $null }
+        }
+        catch {
+            $lastError = $_.Exception.Message
+        }
+        finally {
+            Close-DevWSElevatedBrokerConnection -Connection $connection
+        }
+    }
+
+    return [pscustomobject]@{ Ok = $false; Suggestions = @{}; Error = $lastError }
 }
 
 function Test-DevWSElevatedBrokerAvailable {

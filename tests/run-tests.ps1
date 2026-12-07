@@ -8739,6 +8739,168 @@ public sealed class DevWSPhase61BFakeTabCollection
         Assert-Equal "other" (Get-DevWSDesktopCaptureTabKind -Command "vim") "unknown command kind"
     }
 
+    Test-Case "live cwd discovery uses exact runtime identity before process titles" {
+        $a = Join-Path $TestRoot "live-cwd-a"
+        $b = Join-Path $TestRoot "live-cwd-b"
+        $c = Join-Path $TestRoot "live-cwd-c"
+        $d = Join-Path $TestRoot "live-cwd-d"
+        foreach ($dir in @($a, $b, $c, $d)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+
+        $windows = @(
+            [pscustomobject]@{ hwnd = "hwnd:a"; pid = 100; title = "OC | A"; isOpenCode = $true; tabs = @() },
+            [pscustomobject]@{ hwnd = "hwnd:b"; pid = 100; title = "OC | B"; isOpenCode = $true; tabs = @() }
+        )
+        $identities = @{
+            10 = [pscustomobject]@{ Ok = $true; Complete = $true; WindowRuntimeId = "W1"; TabRuntimeIds = @("1", "2"); TabNames = @("OC | A", "Administrator: PowerShell"); TabCount = 2 }
+            11 = [pscustomobject]@{ Ok = $true; Complete = $true; WindowRuntimeId = "W2"; TabRuntimeIds = @("3", "4"); TabNames = @("OC | B", "Administrator: PowerShell"); TabCount = 2 }
+        }
+        $state = [pscustomobject]@{ terminals = [ordered]@{
+            "s/a" = [pscustomobject]@{ windowId = "wa"; hwnd = 10; processId = 100; processStartTimeUtc = ""; windowRuntimeId = "W1"; tabRuntimeIds = @("1", "2") }
+            "s/b" = [pscustomobject]@{ windowId = "wb"; hwnd = 11; processId = 100; processStartTimeUtc = ""; windowRuntimeId = "W2"; tabRuntimeIds = @("3", "4") }
+        } }
+        $processes = @(
+            [pscustomobject]@{ ProcessId = 11; ParentProcessId = 100; Name = "pwsh.exe"; CommandLine = "pwsh -File cwd-shell-bootstrap.ps1 -SetId s -TerminalId a -WindowId wa -TabIndex 0"; CreationDate = $null },
+            [pscustomobject]@{ ProcessId = 12; ParentProcessId = 100; Name = "pwsh.exe"; CommandLine = "pwsh -File cwd-shell-bootstrap.ps1 -SetId s -TerminalId a -WindowId wa -TabIndex 1"; CreationDate = $null },
+            [pscustomobject]@{ ProcessId = 13; ParentProcessId = 100; Name = "pwsh.exe"; CommandLine = "pwsh -File cwd-shell-bootstrap.ps1 -SetId s -TerminalId b -WindowId wb -TabIndex 0"; CreationDate = $null },
+            [pscustomobject]@{ ProcessId = 14; ParentProcessId = 100; Name = "pwsh.exe"; CommandLine = "pwsh -File cwd-shell-bootstrap.ps1 -SetId s -TerminalId b -WindowId wb -TabIndex 1"; CreationDate = $null }
+        )
+        $cwds = @{ 11 = $a; 12 = $b; 13 = $c; 14 = $d }
+        $titles = @{ 11 = "wrong title"; 12 = "wrong title"; 13 = "wrong title"; 14 = "wrong title" }
+        $trackedPaths = @{ "s|a|0" = $a; "s|a|1" = $b; "s|b|0" = $c; "s|b|1" = $d }
+
+        $result = Get-DevWSCwdLiveDiscovery `
+            -TerminalWindows $windows `
+            -ProcessProvider { $processes } `
+            -WindowIdentityProvider { param($hwnd) $identities[[int]$hwnd] } `
+            -ProcessCwdProvider { param($processId) $cwds[[int]$processId] } `
+            -ConsoleTitleProvider { param($processIds) $titles } `
+            -RuntimeStateProvider { $state } `
+            -TrackedCwdProvider {
+                param($setId, $terminalId, $tabIndex)
+                $path = $trackedPaths["$setId|$terminalId|$tabIndex"]
+                if ($path) { [pscustomobject]@{ Status = "available"; Cwd = $path } }
+                else { [pscustomobject]@{ Status = "unavailable" } }
+            } `
+            -ProcessStartProvider { param($processId) [datetime]::UtcNow } `
+            -SelectedTabProvider { param($hwnd) 0 }
+
+        Assert-Equal "verified-live" $result["hwnd:a"].cwdStatus "tracked window is verified live"
+        Assert-Equal "tracked" $result["hwnd:a"].cwdReason "tracked reason wins over process titles"
+        Assert-Equal $a $result["hwnd:a"].tabCwd[0].path "tab 0 uses its tracked publication"
+        Assert-Equal $b $result["hwnd:a"].tabCwd[1].path "tab 1 uses its tracked publication"
+        Assert-Equal 1 $result["hwnd:a"].tabCwd[1].sourceIndex "configured index is preserved"
+        Assert-Equal "Tracked" $result["hwnd:a"].tabCwd[1].source "tracked source"
+        Assert-Equal $c $result["hwnd:b"].tabCwd[0].path "second tracked window tab 0"
+        Assert-Equal $d $result["hwnd:b"].tabCwd[1].path "second tracked window tab 1"
+    }
+
+    Test-Case "live cwd discovery keeps duplicate console titles ambiguous and maps exact bootstrap tabs" {
+        $a = Join-Path $TestRoot "live-cwd-fallback-a"
+        $b = Join-Path $TestRoot "live-cwd-fallback-b"
+        $c = Join-Path $TestRoot "live-cwd-fallback-c"
+        $d = Join-Path $TestRoot "live-cwd-fallback-d"
+        foreach ($dir in @($a, $b, $c, $d)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+
+        $windows = @(
+            [pscustomobject]@{ hwnd = "hwnd:a"; pid = 100; title = "OC | A"; isOpenCode = $true; tabs = @() },
+            [pscustomobject]@{ hwnd = "hwnd:b"; pid = 100; title = "OC | B"; isOpenCode = $true; tabs = @() }
+        )
+        $identities = @{
+            10 = [pscustomobject]@{ Ok = $true; Complete = $true; WindowRuntimeId = "W1"; TabRuntimeIds = @("1", "2"); TabNames = @("OC | A", "Administrator: PowerShell"); TabCount = 2 }
+            11 = [pscustomobject]@{ Ok = $true; Complete = $true; WindowRuntimeId = "W2"; TabRuntimeIds = @("3", "4"); TabNames = @("OC | B", "Administrator: PowerShell"); TabCount = 2 }
+        }
+        $processes = @(
+            [pscustomobject]@{ ProcessId = 11; ParentProcessId = 100; Name = "pwsh.exe"; CommandLine = "pwsh"; CreationDate = $null },
+            [pscustomobject]@{ ProcessId = 12; ParentProcessId = 100; Name = "pwsh.exe"; CommandLine = "pwsh"; CreationDate = $null },
+            [pscustomobject]@{ ProcessId = 13; ParentProcessId = 100; Name = "pwsh.exe"; CommandLine = "pwsh"; CreationDate = $null },
+            [pscustomobject]@{ ProcessId = 14; ParentProcessId = 100; Name = "pwsh.exe"; CommandLine = "pwsh"; CreationDate = $null }
+        )
+        $cwds = @{ 11 = $a; 12 = $b; 13 = $c; 14 = $d }
+        $titles = @{ 11 = "OC | A"; 12 = "Administrator: PowerShell"; 13 = "OC | B"; 14 = "Administrator: PowerShell" }
+
+        $fallback = Get-DevWSCwdLiveDiscovery `
+            -TerminalWindows $windows `
+            -ProcessProvider { $processes } `
+            -WindowIdentityProvider { param($hwnd) $identities[[int]$hwnd] } `
+            -ProcessCwdProvider { param($processId) $cwds[[int]$processId] } `
+            -ConsoleTitleProvider { param($processIds) $titles } `
+            -RuntimeStateProvider { [pscustomobject]@{ terminals = [ordered]@{} } } `
+            -TrackedCwdProvider { param($setId, $terminalId, $tabIndex) [pscustomobject]@{ Status = "unavailable" } } `
+            -ProcessStartProvider { param($processId) [datetime]::UtcNow } `
+            -SelectedTabProvider { param($hwnd) 0 }
+
+        Assert-Equal $a $fallback["hwnd:a"].tabCwd[0].path "unique console title maps the OpenCode tab"
+        Assert-Equal $c $fallback["hwnd:b"].tabCwd[0].path "unique console title maps the second OpenCode tab"
+        Assert-Equal "multiple" $fallback["hwnd:a"].tabCwd[1].status "duplicate shell title stays ambiguous"
+        Assert-Equal "" $fallback["hwnd:a"].tabCwd[1].path "duplicate shell title never receives a guessed directory"
+
+        $state = [pscustomobject]@{ terminals = [ordered]@{
+            "s/a" = [pscustomobject]@{ windowId = "wa"; hwnd = 10; processId = 100; processStartTimeUtc = ""; windowRuntimeId = "W1"; tabRuntimeIds = @("1", "2") }
+            "s/b" = [pscustomobject]@{ windowId = "wb"; hwnd = 11; processId = 100; processStartTimeUtc = ""; windowRuntimeId = "W2"; tabRuntimeIds = @("3", "4") }
+        } }
+        $bootstrapProcesses = @(
+            [pscustomobject]@{ ProcessId = 11; ParentProcessId = 100; Name = "pwsh.exe"; CommandLine = "pwsh -File cwd-shell-bootstrap.ps1 -SetId s -TerminalId a -WindowId wa -TabIndex 0"; CreationDate = $null },
+            [pscustomobject]@{ ProcessId = 12; ParentProcessId = 100; Name = "pwsh.exe"; CommandLine = "pwsh -File cwd-shell-bootstrap.ps1 -SetId s -TerminalId a -WindowId wa -TabIndex 1"; CreationDate = $null },
+            [pscustomobject]@{ ProcessId = 13; ParentProcessId = 100; Name = "pwsh.exe"; CommandLine = "pwsh -File cwd-shell-bootstrap.ps1 -SetId s -TerminalId b -WindowId wb -TabIndex 0"; CreationDate = $null },
+            [pscustomobject]@{ ProcessId = 14; ParentProcessId = 100; Name = "pwsh.exe"; CommandLine = "pwsh -File cwd-shell-bootstrap.ps1 -SetId s -TerminalId b -WindowId wb -TabIndex 1"; CreationDate = $null }
+        )
+
+        $bootstrap = Get-DevWSCwdLiveDiscovery `
+            -TerminalWindows $windows `
+            -ProcessProvider { $bootstrapProcesses } `
+            -WindowIdentityProvider { param($hwnd) $identities[[int]$hwnd] } `
+            -ProcessCwdProvider { param($processId) $cwds[[int]$processId] } `
+            -ConsoleTitleProvider { param($processIds) $titles } `
+            -RuntimeStateProvider { $state } `
+            -TrackedCwdProvider { param($setId, $terminalId, $tabIndex) [pscustomobject]@{ Status = "unavailable" } } `
+            -ProcessStartProvider { param($processId) [datetime]::UtcNow } `
+            -SelectedTabProvider { param($hwnd) 0 }
+
+        Assert-Equal $a $bootstrap["hwnd:a"].tabCwd[0].path "bootstrap identity maps tab 0 without a publication"
+        Assert-Equal $b $bootstrap["hwnd:a"].tabCwd[1].path "bootstrap identity maps the duplicate-title shell tab"
+        Assert-Equal 1 $bootstrap["hwnd:a"].tabCwd[1].sourceIndex "bootstrap configured index is preserved"
+        Assert-Equal $d $bootstrap["hwnd:b"].tabCwd[1].path "bootstrap identity maps the second window shell tab"
+    }
+
+    Test-Case "discover-cwds broker protocol is bounded, read-only, and routed by capture --cwd" {
+        $valid = '{"version":1,"command":"discover-cwds","requestId":7,"terminals":[{"hwnd":"hwnd:1087c","pid":25404}]}'
+        $parsed = Test-DevWSBrokerProtocolRequest -Line $valid
+
+        Assert-Equal $true $parsed.Ok "discover-cwds request is accepted"
+        Assert-Equal "discover-cwds" $parsed.Request.Command "command is retained"
+        Assert-Equal 1 @($parsed.Request.Terminals).Count "one normalized window is retained"
+        Assert-Equal "hwnd:1087c" $parsed.Request.Terminals[0].hwnd "hwnd is unchanged"
+        Assert-Equal 25404 $parsed.Request.Terminals[0].pid "pid is normalized"
+
+        foreach ($invalid in @(
+            '{"version":1,"command":"discover-cwds","requestId":7}',
+            '{"version":1,"command":"discover-cwds","requestId":7,"terminals":[]}',
+            '{"version":1,"command":"discover-cwds","requestId":7,"terminals":[{"hwnd":"bad","pid":1}]}',
+            '{"version":1,"command":"discover-cwds","requestId":7,"terminals":[{"hwnd":"hwnd:1","pid":1,"extra":true}]}',
+            '{"version":1,"command":"ping","terminals":[{"hwnd":"hwnd:1","pid":1}]}'
+        )) {
+            Assert-Equal $false (Test-DevWSBrokerProtocolRequest -Line $invalid).Ok "invalid discover-cwds request is rejected"
+        }
+
+        $broker = Get-SourceOf "src\workers\elevated-broker.ps1"
+        Assert-Contains $broker "discover-cwds" "broker handles the read-only discovery command"
+        Assert-Contains $broker "Get-DevWSCwdLiveDiscovery" "broker executes the shared discovery"
+        Assert-Contains $broker "Test-DevWSTerminalTopLevelHwnd" "broker re-validates every requested window"
+
+        $ws = Get-SourceOf "src\ws.ps1"
+        Assert-Contains $ws "Invoke-DevWSElevatedBrokerCwdDiscovery" "capture --cwd asks the high broker first"
+        Assert-Contains $ws "Get-DevWSDesktopCaptureDirectorySuggestions" "capture --cwd retains the unprivileged fallback"
+
+        $cwdModeLoad = $ws.IndexOf('elseif ($captureFastMode -eq "cwd")')
+        $brokerLoad = $ws.IndexOf('devws-broker-protocol.ps1', $cwdModeLoad)
+        Assert-True ($brokerLoad -gt $cwdModeLoad) "capture --cwd loads the broker client"
+
+        $operations = Get-SourceOf "src\lib\devws-terminal-operations.ps1"
+        Assert-Contains $operations "EncodedCommand" "console-title probing uses an encoded command without a script file"
+        Assert-Contains $operations "FreeConsole" "console-title probing detaches its own console"
+        Assert-NotContains $operations "bootstrap-errors.log" "discovery writes no diagnostic files"
+    }
+
     Test-Case "desktop capture saves an external group and a managed terminal without changing other sets" {
         $dir = Join-Path $TestRoot "desktop-capture-save"
         New-Item -ItemType Directory -Path $dir -Force | Out-Null

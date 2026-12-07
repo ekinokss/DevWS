@@ -250,6 +250,80 @@ try {
                     continue
                 }
 
+                if ($request.Command -eq "discover-cwds") {
+                    # Read-only live-directory discovery for the Medium capture
+                    # child. The broker validates that every requested handle is
+                    # still the exact top-level Windows Terminal window it was
+                    # told about, then re-derives all identities/directories
+                    # itself. No terminal is selected, focused or modified.
+                    try {
+                        $validatedWindows = [System.Collections.Generic.List[object]]::new()
+
+                        foreach ($window in @($request.Terminals)) {
+                            $hwnd = ConvertFrom-DevWSCwdDiscoveryHwnd -Value ([string]$window.hwnd)
+
+                            # A window that closed/changed since the preview is
+                            # simply skipped; the caller keeps its own fallback
+                            # for that row. A live batch is never failed by an
+                            # unrelated stale row.
+                            if ($hwnd -le 0 -or -not (Test-DevWSTerminalTopLevelHwnd -Hwnd $hwnd)) {
+                                continue
+                            }
+
+                            $actualPid = [int](Get-DevWSWindowProcessId -Hwnd $hwnd)
+
+                            if ($actualPid -ne [int]$window.pid) {
+                                continue
+                            }
+
+                            $validatedWindows.Add([pscustomobject]@{ hwnd = [string]$window.hwnd; pid = [int]$window.pid }) | Out-Null
+                        }
+
+                        if ($validatedWindows.Count -eq 0) {
+                            throw "none of the requested terminal windows are still the same live Windows Terminal window"
+                        }
+
+                        $suggestions = Get-DevWSCwdLiveDiscovery -TerminalWindows @($validatedWindows.ToArray())
+                        $published = [System.Collections.Generic.List[object]]::new()
+
+                        foreach ($key in @($suggestions.Keys)) {
+                            $suggestion = $suggestions[$key]
+                            $published.Add([ordered]@{
+                                hwnd          = [string]$key
+                                isOpenCode    = [bool]$suggestion.isOpenCode
+                                suggestedPath = [string]$suggestion.suggestedPath
+                                cwdStatus     = [string]$suggestion.cwdStatus
+                                cwdReason     = [string]$suggestion.cwdReason
+                                cwdCandidates = @($suggestion.cwdCandidates)
+                                tabCwd        = @($suggestion.tabCwd)
+                            }) | Out-Null
+                        }
+
+                        $response = [ordered]@{
+                            version     = 1
+                            type        = "cwd-discovery"
+                            requestId   = [long]$request.RequestId
+                            ok          = $true
+                            suggestions = @($published.ToArray())
+                            error       = $null
+                        }
+                    }
+                    catch {
+                        $response = [ordered]@{
+                            version     = 1
+                            type        = "cwd-discovery"
+                            requestId   = [long]$request.RequestId
+                            ok          = $false
+                            suggestions = @()
+                            error       = $_.Exception.Message
+                        }
+                    }
+
+                    $writer.WriteLine(($response | ConvertTo-Json -Compress -Depth 10))
+                    $writer.Flush()
+                    continue
+                }
+
                 if ($request.Command -eq "prepare-launch") {
                     $prepareStart = [Environment]::TickCount64
                     $response = $null

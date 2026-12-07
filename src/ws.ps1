@@ -54,6 +54,7 @@ elseif ($captureFastMode -eq "cwd") {
     . (Join-Path $LibDir "devws-cwd.ps1")
     . (Join-Path $LibDir "devws-monitor.ps1")
     . (Join-Path $LibDir "devws-desktop-capture.ps1")
+    . (Join-Path $LibDir "devws-broker-protocol.ps1")
     . (Join-Path $LibDir "devws-help.ps1")
 }
 else {
@@ -4057,12 +4058,55 @@ try {
 
                     $suggestions = @{}
                     $cwdError = $null
+                    $privilegedError = $null
 
+                    # The editor/capture child normally runs at Medium. Windows
+                    # Terminal tabs launched by DevWS are High, so their PEBs
+                    # and protected tracking publications cannot be read from
+                    # that child. Ask the persistent High broker for one
+                    # batched, read-only discovery first. It re-validates every
+                    # window and returns data only.
                     try {
-                        $suggestions = Get-DevWSDesktopCaptureDirectorySuggestions -TerminalWindows $terminalWindows
+                        $privileged = Invoke-DevWSElevatedBrokerCwdDiscovery -TerminalWindows $terminalWindows
+
+                        if ([bool]$privileged.Ok) {
+                            $suggestions = $privileged.Suggestions
+                        }
+                        else {
+                            $privilegedError = [string]$privileged.Error
+                        }
                     }
                     catch {
-                        $cwdError = $_.Exception.Message
+                        $privilegedError = $_.Exception.Message
+                    }
+
+                    $requestedKeys = @($terminalWindows | ForEach-Object { [string](Get-DevWSProperty -Object $_ -Name "hwnd") } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                    $missingKeys = @($requestedKeys | Where-Object { -not $suggestions.ContainsKey($_) })
+
+                    if ($missingKeys.Count -gt 0) {
+                        try {
+                            $missingWindows = @($terminalWindows | Where-Object {
+                                $missingKeys -contains [string](Get-DevWSProperty -Object $_ -Name "hwnd")
+                            })
+                            $fallback = Get-DevWSDesktopCaptureDirectorySuggestions -TerminalWindows $missingWindows
+
+                            foreach ($key in @($fallback.Keys)) {
+                                if (-not $suggestions.ContainsKey([string]$key)) {
+                                    $suggestions[[string]$key] = $fallback[$key]
+                                }
+                            }
+                        }
+                        catch {
+                            if ([string]::IsNullOrWhiteSpace($cwdError)) {
+                                $cwdError = $_.Exception.Message
+                            }
+                        }
+                    }
+
+                    if ([string]::IsNullOrWhiteSpace($cwdError) -and
+                        $suggestions.Count -eq 0 -and
+                        -not [string]::IsNullOrWhiteSpace($privilegedError)) {
+                        $cwdError = $privilegedError
                     }
 
                     $items = [System.Collections.Generic.List[object]]::new()

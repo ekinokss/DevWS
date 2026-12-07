@@ -601,6 +601,163 @@ function Get-DevWSCwdProcessIdentity {
     }
 }
 
+function Initialize-DevWSCwdProcessReader {
+    # Read-only process working-directory reader. It opens the target with
+    # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ (0x0410), reads the PEB's
+    # current-directory UNICODE_STRING and returns the path. Failures are
+    # ordinary "unknown" results: discovery must never infer a directory from
+    # a title, a configured path or another process.
+    if ($script:DevWSCwdProcessReaderReady) {
+        return
+    }
+
+    $script:DevWSCwdProcessReaderReady = $true
+
+    if ($null -ne ('DevWSCwdProcessReader' -as [type])) {
+        return
+    }
+
+    try {
+        Add-Type -Language CSharp -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class DevWSCwdProcessReader
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessBasicInformation
+    {
+        public IntPtr ExitStatus;
+        public IntPtr PebBaseAddress;
+        public IntPtr AffinityMask;
+        public IntPtr BasePriority;
+        public IntPtr UniqueProcessId;
+        public IntPtr InheritedFromUniqueProcessId;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(
+        IntPtr processHandle,
+        int processInformationClass,
+        ref ProcessBasicInformation processInformation,
+        int processInformationLength,
+        out int returnLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, int processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadProcessMemory(
+        IntPtr process,
+        IntPtr baseAddress,
+        byte[] buffer,
+        int size,
+        out IntPtr bytesRead);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static string Get(int processId)
+    {
+        var handle = OpenProcess(0x0410, false, processId);
+        if (handle == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            var information = new ProcessBasicInformation();
+            int returned;
+            if (NtQueryInformationProcess(
+                    handle,
+                    0,
+                    ref information,
+                    Marshal.SizeOf(typeof(ProcessBasicInformation)),
+                    out returned) != 0)
+            {
+                return null;
+            }
+
+            var peb = new byte[0x40];
+            IntPtr read;
+            if (!ReadProcessMemory(handle, information.PebBaseAddress, peb, peb.Length, out read))
+            {
+                return null;
+            }
+
+            var parameters = (IntPtr)BitConverter.ToInt64(peb, 0x20);
+            if (parameters == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            var currentDirectory = new byte[0x18];
+            if (!ReadProcessMemory(
+                    handle,
+                    IntPtr.Add(parameters, 0x38),
+                    currentDirectory,
+                    currentDirectory.Length,
+                    out read))
+            {
+                return null;
+            }
+
+            var length = (ushort)(currentDirectory[0] | (currentDirectory[1] << 8));
+            if (length == 0)
+            {
+                return "";
+            }
+
+            var buffer = (IntPtr)BitConverter.ToInt64(currentDirectory, 8);
+            var bytes = new byte[length];
+            if (!ReadProcessMemory(handle, buffer, bytes, length, out read))
+            {
+                return null;
+            }
+
+            return Encoding.Unicode.GetString(bytes).TrimEnd('\0');
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            CloseHandle(handle);
+        }
+    }
+}
+'@
+    }
+    catch {
+        # Working-directory detection is an optional convenience. Discovery
+        # remains usable when the read-only reader cannot be compiled.
+    }
+}
+
+function Get-DevWSCwdProcessCwd {
+    param([Parameter(Mandatory)][int]$ProcessId)
+
+    if ($ProcessId -le 0) {
+        return $null
+    }
+
+    Initialize-DevWSCwdProcessReader
+
+    if ($null -eq ('DevWSCwdProcessReader' -as [type])) {
+        return $null
+    }
+
+    try {
+        return [DevWSCwdProcessReader]::Get($ProcessId)
+    }
+    catch {
+        return $null
+    }
+}
+
 function Test-DevWSCwdExpectedGeneration {
     # Shared Pass 6D expected-side identity contract for ONE controller-owned
     # expected record of one set/terminal/configured tab. The pair validators
