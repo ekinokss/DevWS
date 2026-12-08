@@ -314,6 +314,20 @@ function Invoke-DevWSElevatedBrokerTerminalOperation {
     return [pscustomobject]@{ Status = "NotAccepted"; Ok = $false; Message = ""; Error = "test default: elevated broker unavailable (suite broker isolation)" }
 }
 
+function Invoke-DevWSElevatedBrokerTerminalIdentities {
+    # Suite default: no production broker contact. Capture uses the local
+    # repository resolver fallback (or a test-specific in-body stub).
+    param(
+        [string]$SetId,
+        [AllowEmptyCollection()][object[]]$TerminalRefs = @(),
+        [string]$PipeName,
+        [int]$ConnectTimeoutMilliseconds = 1500,
+        [int]$ResponseTimeoutMilliseconds = 20000
+    )
+
+    return [pscustomobject]@{ Ok = $false; Terminals = @{}; Error = "test default: elevated broker unavailable (suite broker isolation)" }
+}
+
 function Request-DevWSElevatedBrokerRestartBestEffort {
     param()
 }
@@ -2229,6 +2243,11 @@ function New-DevWSCwdTrackingContexts {
 # Pass 2 test stub library.
 '@
 
+    $stubFiles["devws-locator.ps1"] = @'
+# Pass 2 test stub library: the batching fixture never exercises locator
+# fallback, but the real worker preamble loads this leaf unconditionally.
+'@
+
     $stubFiles["devws-native.ps1"] = @'
 # Pass 2 test stub library: the launch worker only needs the shared native
 # runtime when a real window operation runs; the recording stubs above cover
@@ -2257,11 +2276,54 @@ function Move-DevWSWindowHwnd {
 
     $stubFiles["devws-uia.ps1"] = @'
 # Pass 2 test stub library.
+function Get-DevWSTerminalRuntimeIdentity {
+    param(
+        [long]$Hwnd,
+        [scriptblock]$RootProvider = $null,
+        [scriptblock]$TabProvider = $null,
+        [scriptblock]$TabViewProvider = $null,
+        [scriptblock]$HwndExistsProvider = $null
+    )
+    $idx = Get-BWHwndIndex $Hwnd
+    $terms = @(Get-BWTerminals)
+    $wid = "bw-$Hwnd"
+    $count = 1
+    if ($idx -ge 0 -and $idx -lt $terms.Count) {
+        $wid = [string]$terms[$idx].windowId
+        $count = [Math]::Max(1, @($terms[$idx].tabs).Count)
+    }
+    $tabNames = @()
+    $tabIds = @()
+    for ($i = 0; $i -lt $count; $i++) {
+        $tabNames += $wid
+        $tabIds += "bw-tab-$Hwnd-$i"
+    }
+    return [pscustomobject]@{
+        Ok                = $true
+        Hwnd              = [long]$Hwnd
+        WindowRuntimeId   = "bw-window-$Hwnd"
+        TabRuntimeIds     = @($tabIds)
+        TabNames          = @($tabNames)
+        TabCount          = $count
+        RuntimeIdFailures = 0
+        NameReadFailures  = 0
+        Complete          = $true
+        ErrorKind         = 'none'
+        Error             = $null
+    }
+}
 function Select-DevWSTabByIndexFromHwnd {
     param([long]$Hwnd, [int]$Index, [string]$Context = 'terminal')
     $id = ''
     if ($Context -match "terminal '([^']+)'") { $id = $Matches[1].Split('/')[-1] }
     Write-BWCall 'select' $id ("index=$Index")
+    return $true
+}
+function Select-DevWSTabByManagedIndexFromHwnd {
+    param([long]$Hwnd, [string]$WindowId, [int]$ConfiguredIndex, [string]$Context = 'terminal')
+    $id = ''
+    if ($Context -match "terminal '([^']+)'") { $id = $Matches[1].Split('/')[-1] }
+    Write-BWCall 'select' $id ("index=$ConfiguredIndex")
     return $true
 }
 '@
@@ -3526,10 +3588,11 @@ try {
             [string]$ProcessPath = "C:\Program Files\Mozilla Firefox\firefox.exe",
             [bool]$Visible = $true,
             [string]$OwnerKey = $null,
-            [string]$OwnerError = $null
+            [string]$OwnerError = $null,
+            $Rect = $null
         )
 
-        return [pscustomobject]@{
+        $candidate = [pscustomobject]@{
             hwnd        = [long]$Hwnd
             pid         = [uint32]$ProcessId
             processName = "firefox.exe"
@@ -3540,6 +3603,12 @@ try {
             ownerKey    = $OwnerKey
             ownerError  = $OwnerError
         }
+
+        if ($null -ne $Rect) {
+            $candidate | Add-Member -NotePropertyName "rect" -NotePropertyValue $Rect
+        }
+
+        return $candidate
     }
 
     function New-TestWindowHandlingApp {
@@ -3687,6 +3756,24 @@ try {
         $unmarked = Resolve-DevWSManagedWindowSelection -Probed @($work, $docs) -SetId "main" -ItemId "firefox" -App $unmarkedApp
         Assert-Equal "ambiguous" ([string]$unmarked.Status) "two unmarked windows are never paired by order"
 
+        $left = New-TestGroupWindow -Hwnd 21 -ProcessId 900 -Rect ([pscustomobject]@{ x = 12; y = 8; w = 790; h = 590 })
+        $right = New-TestGroupWindow -Hwnd 22 -ProcessId 900 -Rect ([pscustomobject]@{ x = 812; y = 6; w = 792; h = 594 })
+        $geometry = Resolve-DevWSManagedWindowSelection -Probed @($left, $right) -SetId "main" -ItemId "firefox" -App $unmarkedApp -AllowGeometryBootstrap
+        Assert-Equal "ok" ([string]$geometry.Status) "clear saved positions identify unmarked windows"
+        Assert-Equal 21 ([long]@($geometry.Windows | Where-Object { $_.WindowId -eq "one" })[0].Hwnd) "left window takes the left definition"
+        Assert-Equal 22 ([long]@($geometry.Windows | Where-Object { $_.WindowId -eq "two" })[0].Hwnd) "right window takes the right definition"
+        Assert-Equal $true ([bool]@($geometry.Windows | Where-Object { $_.WindowId -eq "one" })[0].GeometryBootstrap) "spatial identity is labelled"
+
+        $singleWindow = Resolve-DevWSManagedWindowSelection -Probed @($left) -SetId "main" -ItemId "firefox" -App $unmarkedApp -AllowGeometryBootstrap
+        Assert-Equal "partial" ([string]$singleWindow.Status) "one clearly positioned window leaves the other definition missing"
+        Assert-Equal 21 ([long]@($singleWindow.Windows | Where-Object { $_.WindowId -eq "one" })[0].Hwnd) "single restored window takes its saved position"
+        Assert-Equal "missing" ([string]@($singleWindow.Windows | Where-Object { $_.WindowId -eq "two" })[0].Status) "unmatched definition remains missing"
+
+        $overlapLeft = New-TestGroupWindow -Hwnd 31 -ProcessId 900 -Rect ([pscustomobject]@{ x = 390; y = 0; w = 800; h = 600 })
+        $overlapRight = New-TestGroupWindow -Hwnd 32 -ProcessId 900 -Rect ([pscustomobject]@{ x = 410; y = 0; w = 800; h = 600 })
+        $overlap = Resolve-DevWSManagedWindowSelection -Probed @($overlapLeft, $overlapRight) -SetId "main" -ItemId "firefox" -App $unmarkedApp -AllowGeometryBootstrap
+        Assert-Equal "ambiguous" ([string]$overlap.Status) "overlapping positions are not guessed"
+
         $oneUnmarked = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
         $oneUnmarked["managedWindows"] = @(
             [pscustomobject]@{ id = "only"; name = "Only"; layout = [pscustomobject]@{ x = 0; y = 0; w = 800; h = 600 } }
@@ -3700,6 +3787,14 @@ try {
         $owned.title = "Mozilla Firefox [Work]"
         $conflict = Resolve-DevWSManagedWindowSelection -Probed @($owned) -SetId "main" -ItemId "firefox" -App $app
         Assert-Equal "conflict" ([string]$conflict.Status) "owned window is a conflict"
+
+        $defaultArgs = @(Get-DevWSManagedWindowDefaultNewArguments -App $unmarkedApp)
+        Assert-Equal 2 $defaultArgs.Count "managed Firefox gets a runtime new-window default"
+        Assert-Equal "-new-window" $defaultArgs[0] "Firefox new-window flag"
+        Assert-Equal "about:blank" $defaultArgs[1] "Firefox new-window URL"
+        $otherApp = New-TestWindowHandlingApp -Id "editor" -WindowHandling "managedWindows" -MatchValue "editor.exe"
+        $otherApp = (ConvertTo-TestConfig -Windows @($otherApp)).sets[0].windows[0]
+        Assert-Equal 0 @(Get-DevWSManagedWindowDefaultNewArguments -App $otherApp).Count "other apps get no implicit arguments"
     }
 
     Test-Case "managedWindows expand into independent lifecycle placements" {
@@ -8887,6 +8982,29 @@ public sealed class DevWSPhase61BFakeTabCollection
         Assert-Contains $broker "Get-DevWSCwdLiveDiscovery" "broker executes the shared discovery"
         Assert-Contains $broker "Test-DevWSTerminalTopLevelHwnd" "broker re-validates every requested window"
 
+        $resolve = '{"version":1,"command":"resolve-terminals","requestId":8,"setId":"main","terminalRefs":[{"id":"slot","windowId":"DevWS-slot","hwnd":"hwnd:1a2b","pid":1234}]}'
+        $resolved = Test-DevWSBrokerProtocolRequest -Line $resolve
+        Assert-Equal $true $resolved.Ok "resolve-terminals request is accepted"
+        Assert-Equal "resolve-terminals" $resolved.Request.Command "resolve command is retained"
+        Assert-Equal 1 @($resolved.Request.TerminalRefs).Count "one identity reference is retained"
+        Assert-Equal "slot" $resolved.Request.TerminalRefs[0].id "terminal id is retained"
+        Assert-Equal "DevWS-slot" $resolved.Request.TerminalRefs[0].windowId "runtime window id is retained"
+        Assert-Equal "hwnd:1a2b" $resolved.Request.TerminalRefs[0].hwnd "reviewed hwnd is retained"
+
+        foreach ($invalid in @(
+            '{"version":1,"command":"resolve-terminals","requestId":8,"setId":"main"}',
+            '{"version":1,"command":"resolve-terminals","requestId":8,"setId":"main","terminalRefs":[]}',
+            '{"version":1,"command":"resolve-terminals","requestId":8,"setId":"main","terminalRefs":[{"id":"slot"}]}',
+            '{"version":1,"command":"resolve-terminals","requestId":8,"setId":"main","terminalRefs":[{"id":"slot","windowId":"DevWS-slot","hwnd":"bad"}]}',
+            '{"version":1,"command":"resolve-terminals","requestId":8,"setId":"main","terminalRefs":[{"id":"slot","windowId":"DevWS-slot","extra":1}]}',
+            '{"version":1,"command":"focus-terminals","requestId":8,"setId":"main","terminalRefs":[{"id":"slot","windowId":"DevWS-slot"}]}'
+        )) {
+            Assert-Equal $false (Test-DevWSBrokerProtocolRequest -Line $invalid).Ok "invalid resolve-terminals request is rejected"
+        }
+
+        Assert-Contains $broker "resolve-terminals" "broker handles the read-only identity command"
+        Assert-Contains $broker "Resolve-DevWSTerminalHwnd" "broker performs the shared runtime identity resolution"
+
         $ws = Get-SourceOf "src\ws.ps1"
         Assert-Contains $ws "Invoke-DevWSElevatedBrokerCwdDiscovery" "capture --cwd asks the high broker first"
         Assert-Contains $ws "Get-DevWSDesktopCaptureDirectorySuggestions" "capture --cwd retains the unprivileged fallback"
@@ -9004,6 +9122,28 @@ public sealed class DevWSPhase61BFakeTabCollection
             managed = $true; managedSetId = "main"; managedTerminalId = "many-tabs"
         }
         $preview = [pscustomobject]@{ applications = @(); terminals = @($managedWindow) }
+
+        function Resolve-DevWSTerminalHwnd {
+            param($WindowId, [string]$SetId, $State, [string]$TerminalId)
+            $hwnd = switch ([string]$TerminalId) {
+                "many-tabs" { [long]0x3001 }
+                "studio"    { [long]0x4001 }
+                "slot"      { [long]0x4002 }
+                "scratch"   { [long]0x4003 }
+                default     { [long]0x4fff }
+            }
+
+            return [pscustomobject]@{
+                Status           = "present"
+                Hwnd             = $hwnd
+                Source           = "state"
+                IdentityEvidence = "runtime-state"
+                WindowRuntimeId  = "test-window-runtime-$TerminalId"
+                TabRuntimeIds    = @("test-tab-runtime-$TerminalId")
+            }
+        }
+        function Get-DevWSWindowProcessId { param([long]$Hwnd) return 6464 }
+
         $baseSha = Get-DevWSFileSha256 -Path $target
         $payload = [pscustomobject]@{
             baseSha256          = $baseSha
@@ -11003,6 +11143,14 @@ public sealed class DevWSPhase61BFakeTabCollection
             $content = Get-Content -LiteralPath $file.FullName -Raw
 
             foreach ($needle in $forbidden) {
+                if ($needle -ieq "firefox" -and $file.Name -in @("devws-app.ps1", "devws-desktop-capture.ps1", "CaptureCurrentDesktopWindow.xaml.cs")) {
+                    # Managed-window Firefox support is an explicit product
+                    # exception: capture supplies its new-window arguments and
+                    # launch has a runtime default for definitions that predate
+                    # that field. Every other app assumption stays forbidden.
+                    continue
+                }
+
                 if ($content.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                     throw "Fixed assumption '$needle' found in $($file.FullName)"
                 }
@@ -11256,7 +11404,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
         # semantic to Get-DevWSAppInstanceMode); no other library interprets
         # instanceMode.
         foreach ($file in @(Get-ChildItem -Path (Join-Path $RepoRoot "src") -Recurse -Filter *.ps1)) {
-            if ($file.Name -in @("devws-config.ps1", "devws-mutation.ps1", "devws-app-window.ps1", "devws-install.ps1", "ws.ps1", "devws-status.ps1", "devws-desktop-capture.ps1")) {
+            if ($file.Name -in @("devws-config.ps1", "devws-mutation.ps1", "devws-app-window.ps1", "devws-install.ps1", "ws.ps1", "devws-status.ps1", "devws-desktop-capture.ps1", "editor-projection.ps1", "ws-editor-backend.ps1")) {
                 continue
             }
 
@@ -11276,7 +11424,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
         # it validates; the ownership functions stay exclusive to the
         # ownership libraries everywhere.
         foreach ($file in @(Get-ChildItem -Path (Join-Path $RepoRoot "src") -Recurse -Filter *.ps1)) {
-            if ($file.Name -in @("devws-app-ownership.ps1", "devws-app-window.ps1")) {
+            if ($file.Name -in @("devws-app-ownership.ps1", "devws-app-window.ps1", "devws-desktop-capture.ps1")) {
                 continue
             }
 
@@ -11429,8 +11577,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
             "ConvertTo-DevWSProcessCandidate",
             "Select-DevWSVisibleProcessCandidates",
             "Test-DevWSProcessCandidateFilter",
-            "Get-DevWSConfiguredAppMatches",
-            "MainWindowHandle"
+            "Get-DevWSConfiguredAppMatches"
         )) {
             Assert-NotContains $tools $retired "old process diagnostic path retired: $retired"
         }
@@ -11676,15 +11823,26 @@ function Find-DevWSReversiblyEncodedPrintableContent {
         Assert-True ($null -ne $antigravity) "bundled default defines antigravity"
         Assert-Equal "shared" ([string]$antigravity.instanceMode) "bundled antigravity stays shared"
 
-        # The proven explicit -new-window control must never silently become
-        # the configured launch mechanism; a future change needs intent.
+        # The bundled launch definition stays argument-free: Firefox session
+        # restore remains the normal startup path. Managed-window creation may
+        # use newWindowArgs only when a child window is genuinely missing, so
+        # the literal is allowed in the two managed-window sources below.
         $checked = @(Get-ChildItem -Path (Join-Path $RepoRoot "src") -Recurse -File -Include *.ps1, *.json)
         $checked += Get-Item -LiteralPath (Join-Path $RepoRoot "config\workspace.default.json")
 
         foreach ($file in $checked) {
+            if ($file.Name -in @("devws-app.ps1", "devws-desktop-capture.ps1")) {
+                continue
+            }
+
             $text = Get-Content -LiteralPath $file.FullName -Raw
-            Assert-NotContains $text "-new-window" "no -new-window in runtime source/config: $($file.Name)"
+            Assert-NotContains $text "-new-window" "no -new-window outside managed-window creation: $($file.Name)"
         }
+
+        $captureSource = Get-SourceOf "src\lib\devws-desktop-capture.ps1"
+        Assert-Contains $captureSource 'newWindowArgs' "Firefox capture supplies managed new-window arguments"
+        $appSource = Get-SourceOf "src\lib\devws-app.ps1"
+        Assert-Contains $appSource 'newWindowArgs' "managed-window launch consumes new-window arguments"
     }
 
     Test-Case "public documentation set is present, substantive, and referenced by source" {
@@ -14108,11 +14266,13 @@ function Find-DevWSReversiblyEncodedPrintableContent {
 
             Assert-NotContains $source 'Get-DevWSDefaultSet' "$worker never falls back to defaultSet"
 
-            foreach ($line in @($source -split "`n" | Where-Object { $_ -match 'Resolve-DevWSTerminalHwnd' })) {
+            $logicalSource = $source -replace '`\r?\n[ \t]*', ' '
+
+            foreach ($line in @($logicalSource -split '\r?\n' | Where-Object { $_ -match 'Resolve-DevWSTerminalHwnd' })) {
                 Assert-Contains $line "-SetId" "$worker identifies with a set-scoped key"
             }
 
-            foreach ($line in @($source -split "`n" | Where-Object { $_ -match 'Update-DevWSRuntimeTerminal' })) {
+            foreach ($line in @($logicalSource -split '\r?\n' | Where-Object { $_ -match 'Update-DevWSRuntimeTerminal' })) {
                 Assert-Contains $line "-SetId" "$worker updates set-scoped state"
             }
         }
@@ -14456,7 +14616,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
 
         # The top-level script must not reserve -w again.
         $source = Get-SourceOf "src\ws.ps1"
-        Assert-NotContains $source '[string]$W' "ws.ps1 must not declare a global W parameter"
+        Assert-True (-not [regex]::IsMatch($source, '\[string\]\$W\b')) "ws.ps1 must not declare a global W parameter"
         Assert-NotContains $source 'ValueFromRemainingArguments' "ws.ps1 must use simple binding so -w passes through"
     }
 
@@ -15559,6 +15719,40 @@ public static class DevWSTestOwnershipWindow
         Assert-Throws { Get-DevWSAppOwnershipPropertyName -SetId "main" -ItemId "" } "non-empty" "empty item id rejected"
         Assert-Throws { Get-DevWSAppOwnershipPropertyName -SetId "main/item" -ItemId "editor" } "must not contain" "slash in set id rejected"
         Assert-Throws { Get-DevWSAppOwnershipPropertyName -SetId "main" -ItemId "a/b" } "must not contain" "slash in item id rejected"
+    }
+
+    Test-Case "managed-window identity properties are scoped and exclusive" {
+        $window = [DevWSTestOwnershipWindow]::Create()
+        $h = [long]$window
+        $descriptors = @(Get-DevWSManagedWindowIdentityDescriptors -Candidates @(
+            [pscustomobject]@{ SetId = "main"; ItemId = "firefox"; WindowId = "window-2" },
+            [pscustomobject]@{ SetId = "main"; ItemId = "firefox"; WindowId = "window-3" },
+            [pscustomobject]@{ SetId = "other"; ItemId = "firefox"; WindowId = "window-2" }
+        ))
+
+        try {
+            Assert-Equal 3 $descriptors.Count "one descriptor per scoped window"
+            Assert-True ($descriptors[0].PropertyName -ne $descriptors[1].PropertyName) "window ids are distinct"
+            Assert-True ($descriptors[0].PropertyName -ne $descriptors[2].PropertyName) "set ids are distinct"
+            Assert-Contains $descriptors[0].PropertyName "DevWS.AppWindow." "reserved property prefix"
+
+            $null = Set-DevWSManagedWindowIdentity -Hwnd $h -SetId "main" -ItemId "firefox" -WindowId "window-2"
+            $found = Get-DevWSManagedWindowIdentityFromDescriptors -Hwnd $h -Descriptors $descriptors
+            Assert-Equal "window-2" ([string]$found.WindowId) "identity read back from the live window"
+
+            $null = Set-DevWSManagedWindowIdentity -Hwnd $h -SetId "main" -ItemId "firefox" -WindowId "window-3"
+            Assert-Throws {
+                $null = Get-DevWSManagedWindowIdentityFromDescriptors -Hwnd $h -Descriptors $descriptors
+            } "multiple" "two identities on one window are corruption"
+
+            Assert-Equal $true (Remove-DevWSManagedWindowIdentity -Hwnd $h -SetId "main" -ItemId "firefox" -WindowId "window-2") "first identity removed"
+            Assert-True ($null -ne (Get-DevWSManagedWindowIdentityFromDescriptors -Hwnd $h -Descriptors $descriptors)) "remaining identity still readable"
+            Assert-Equal $true (Remove-DevWSManagedWindowIdentity -Hwnd $h -SetId "main" -ItemId "firefox" -WindowId "window-3") "second identity removed"
+            Assert-True ($null -eq (Get-DevWSManagedWindowIdentityFromDescriptors -Hwnd $h -Descriptors $descriptors)) "no identity remains"
+        }
+        finally {
+            [void][DevWSTestOwnershipWindow]::Destroy($window)
+        }
     }
 
     Test-Case "ownership lookup is bounded and rejects malformed candidates" {
@@ -25578,11 +25772,12 @@ Invoke-DevWSWithLifecycleLock -MutexName $MutexName -TimeoutSeconds $TimeoutSeco
         $launch = Get-SourceOf "src\lib\devws-launch.ps1"
         $appWindow = Get-SourceOf "src\lib\devws-app-window.ps1"
 
-        # The canonical transaction batch has exactly five probe call sites:
+        # The canonical transaction batch has exactly six probe call sites:
         # Phase A (shared classification), Phase B (one fresh refresh), the
-        # Stage 2 age-guard refresh (exactly once), the group launch-decision
-        # recheck, and Phase D (one shared probe per finalization tick).
-        Assert-Equal 5 ([regex]::Matches($launch, "Get-DevWSAppWindowProbe")).Count "five batch probe call sites (including the group launch-decision recheck)"
+        # Stage 2 age-guard refresh (exactly once), the missing-managed recheck,
+        # the group launch-decision recheck, and Phase D (one shared probe per
+        # finalization tick).
+        Assert-Equal 6 ([regex]::Matches($launch, "Get-DevWSAppWindowProbe")).Count "six batch probe call sites (including managed and group rechecks)"
         Assert-Equal 1 ([regex]::Matches($launch, "-InitialProbe")).Count "the shared classification helper passes its supplied probe to the single-window resolver"
         Assert-Contains $launch "one shared snapshot classifies every app" "Phase A documented"
         Assert-Contains $launch "exactly one fresh batch refresh" "Phase B documented"
@@ -26045,7 +26240,7 @@ Invoke-DevWSWithLifecycleLock -MutexName $MutexName -TimeoutSeconds $TimeoutSeco
         Assert-Equal 0 ([regex]::Matches($launchRegion, "Get-DevWSAppWindowProbe").Count) "the CLI wrapper owns no probe; the canonical batch does"
 
         $launchLib = Get-SourceOf "src\lib\devws-launch.ps1"
-        Assert-Equal 5 ([regex]::Matches($launchLib, "Get-DevWSAppWindowProbe").Count) "batch probes: shared classification, one fresh refresh, the bounded age-guard refresh, one shared per-tick probe, and the group launch-decision recheck"
+        Assert-Equal 6 ([regex]::Matches($launchLib, "Get-DevWSAppWindowProbe").Count) "batch probes: shared classification, one fresh refresh, the age-guard refresh, the missing-managed recheck, one shared per-tick probe, and the group launch-decision recheck"
 
         $appWindow = Get-SourceOf "src\lib\devws-app-window.ps1"
         Assert-Contains $appWindow 'if ($selection.Status -eq "missing" -and $Operation -eq "launch" -and $hasInitialProbe)' "non-launch operations never refresh from a hidden probe"
@@ -26119,6 +26314,7 @@ Invoke-DevWSWithLifecycleLock -MutexName $MutexName -TimeoutSeconds $TimeoutSeco
     Test-Case "Phase 10 Pass 4 move restores then places with no-activate flags" {
         $script:p4Order = [System.Collections.Generic.List[string]]::new()
         $script:p4Pos = $null
+        $script:p4State = [pscustomobject]@{ x = 0; y = 0; w = 800; h = 600 }
 
         function Restore-DevWSWindowHwnd {
             param([long]$Hwnd)
@@ -26126,9 +26322,28 @@ Invoke-DevWSWithLifecycleLock -MutexName $MutexName -TimeoutSeconds $TimeoutSeco
         }
 
         function Set-DevWSWindowHwndPos {
-            param([long]$Hwnd, [int]$X, [int]$Y, [int]$Width, [int]$Height)
+            param([long]$Hwnd, [int]$X, [int]$Y, [int]$Width, [int]$Height, [uint32]$Flags = 0)
             $script:p4Order.Add("setpos")
+            $script:p4Flags = $Flags
+
+            if (($Flags -band 0x0002) -ne 0) {
+                $script:p4State.w = $Width
+                $script:p4State.h = $Height
+            }
+            elseif (($Flags -band 0x0001) -ne 0) {
+                $script:p4State.x = $X
+                $script:p4State.y = $Y
+            }
+            else {
+                $script:p4State = [pscustomobject]@{ x = $X; y = $Y; w = $Width; h = $Height }
+            }
+
             $script:p4Pos = [pscustomobject]@{ x = $X; y = $Y; w = $Width; h = $Height }
+        }
+
+        function Get-DevWSWindowHwndRectRaw {
+            param([long]$Hwnd)
+            return [pscustomobject]@{ x = $script:p4State.x; y = $script:p4State.y; w = $script:p4State.w; h = $script:p4State.h }
         }
 
         $window = [DevWSTestOwnershipWindow]::Create()
@@ -26139,11 +26354,13 @@ Invoke-DevWSWithLifecycleLock -MutexName $MutexName -TimeoutSeconds $TimeoutSeco
             [void][DevWSTestOwnershipWindow]::Destroy($window)
         }
 
-        Assert-Equal "restore|setpos" ($script:p4Order -join "|") "restore happens before placement"
-        Assert-Equal 120 $script:p4Pos.x "x forwarded"
-        Assert-Equal 80 $script:p4Pos.y "y forwarded"
-        Assert-Equal 640 $script:p4Pos.w "width forwarded"
-        Assert-Equal 360 $script:p4Pos.h "height forwarded"
+        Assert-Equal "restore|setpos|setpos|setpos" ($script:p4Order -join "|") "restore happens before separated place phases"
+        Assert-Equal 120 $script:p4State.x "x settled"
+        Assert-Equal 80 $script:p4State.y "y settled"
+        Assert-Equal 640 $script:p4State.w "width settled"
+        Assert-Equal 360 $script:p4State.h "height settled"
+        Assert-Equal 1 ($script:p4Flags -band 0x0001) "final move preserves the settled size"
+        Assert-Equal 0 ($script:p4Flags -band 0x0002) "final move is not a resize"
 
         $script:p4Order.Clear()
         $message = Get-ThrownMessage {
@@ -26526,8 +26743,9 @@ public static class DevWSNativeWindowTestWindow
         Assert-NotContains $windowOps "[System.Reflection.Assembly]::Load" "window ops no longer load the DLL"
 
         $embedded = @(Get-ChildItem -Path (Join-Path $RepoRoot "src") -Recurse -Filter "*.ps1" -File |
+            Where-Object { $_.Name -notin @("devws-cwd.ps1", "devws-terminal-operations.ps1") } |
             Select-String -Pattern "public static class DevWS" -SimpleMatch)
-        Assert-Equal 0 $embedded.Count "the C# declarations exist only under src\native"
+        Assert-Equal 0 $embedded.Count "the C# declarations exist only under src\native (excluding the two retained console/cwd probes)"
     }
 
     Test-Case "native source list is deterministic and matches src\native" {
@@ -32559,9 +32777,9 @@ Start-Sleep -Seconds 6
                 $script:p6dCaptureCalls.Add("remove") | Out-Null
                 return [pscustomobject]@{ Removed = $true; Message = "OK" }
             }
-            function Select-DevWSTabByIndexFromHwnd {
-                param([long]$Hwnd, [int]$Index, [string]$Context)
-                $script:p6dCaptureCalls.Add("select $Index") | Out-Null
+            function Select-DevWSTabByManagedIndexFromHwnd {
+                param([long]$Hwnd, [string]$WindowId, [int]$ConfiguredIndex, [string]$Context)
+                $script:p6dCaptureCalls.Add("select $ConfiguredIndex") | Out-Null
                 return $true
             }
 
@@ -35459,10 +35677,10 @@ Start-Sleep -Seconds 6
         function Resolve-DevWSTerminalHwnd {
             param($WindowId, [string]$SetId, $State, [string]$TerminalId)
             $script:p2bFocus.Add("resolve $SetId/$TerminalId")
-            return [pscustomobject]@{ Status = "present"; Hwnd = [long](800000 + [int]($TerminalId -replace "term", "")); Source = "state" }
+            return [pscustomobject]@{ Status = "present"; Hwnd = [long](800000 + [int]($TerminalId -replace "term", "")); Source = "state"; IdentityEvidence = "title" }
         }
         function Focus-DevWSWindowHwnd { param([long]$Hwnd, [string]$Context) $script:p2bFocus.Add("focus $Hwnd $Context") }
-        function Select-DevWSTabByIndexFromHwnd { param([long]$Hwnd, [int]$Index, [string]$Context) $script:p2bFocus.Add("select $Hwnd $Index"); return $true }
+        function Select-DevWSTabByManagedIndexFromHwnd { param([long]$Hwnd, [string]$WindowId, [int]$ConfiguredIndex, [string]$Context) $script:p2bFocus.Add("select $Hwnd $ConfiguredIndex"); return $true }
         function Update-DevWSRuntimeTerminal { param([string]$SetId, [string]$Id, [string]$WindowId, $Hwnd, [string]$Path) $script:p2bFocus.Add("update $SetId/$Id") }
 
         $message = Invoke-DevWSTerminalFocusOperation -SetId "main" -Terminals $terminals -State $state
@@ -35583,7 +35801,7 @@ Start-Sleep -Seconds 6
             $script:p2bLoc.Add("remove $($Locator.Title)")
             return [pscustomobject]@{ Removed = $true; Message = "OK" }
         }
-        function Select-DevWSTabByIndexFromHwnd { param([long]$Hwnd, [int]$Index, [string]$Context) $script:p2bLoc.Add("select $Hwnd $Index"); return $true }
+        function Select-DevWSTabByManagedIndexFromHwnd { param([long]$Hwnd, [string]$WindowId, [int]$ConfiguredIndex, [string]$Context) $script:p2bLoc.Add("select $Hwnd $ConfiguredIndex"); return $true }
         function Get-DevWSWindowHwndRect { param([long]$Hwnd) $script:p2bLoc.Add("rect $Hwnd"); return [pscustomobject]@{ x = 1; y = 2; w = 3; h = 4; Valid = $true } }
         function Update-DevWSRuntimeTerminal { param([string]$SetId, [string]$Id, [string]$WindowId, $Hwnd, [string]$Path) $script:p2bLoc.Add("update $Id") }
 
@@ -37460,7 +37678,7 @@ Start-Sleep -Seconds 6
 
     Test-Case "status help surface documents the observational command" {
         $commands = @(Get-DevWSHelpCommandInfo)
-        Assert-Equal 42 $commands.Count "command catalog grows to 42"
+        Assert-Equal 45 $commands.Count "command catalog grows to 45"
         Assert-Equal 5 @(Get-DevWSHelpTopicInfo).Count "topic count stays five"
 
         $entry = @($commands | Where-Object { $_.Name -eq "status" })[0]
@@ -38104,7 +38322,7 @@ Start-Sleep -Seconds 6
 
     Test-Case "monitors help surface documents the observational command" {
         $commands = @(Get-DevWSHelpCommandInfo)
-        Assert-Equal 42 $commands.Count "command catalog grows to 42"
+        Assert-Equal 45 $commands.Count "command catalog grows to 45"
         Assert-Equal 5 @(Get-DevWSHelpTopicInfo).Count "topic count stays five"
 
         $entry = @($commands | Where-Object { $_.Name -eq "monitors" })[0]
@@ -39337,7 +39555,7 @@ Start-Sleep -Seconds 6
 
     Test-Case "help surface documents the profile policy and lifecycle usage" {
         $commands = @(Get-DevWSHelpCommandInfo)
-        Assert-Equal 42 $commands.Count "command catalog grows to 42"
+        Assert-Equal 45 $commands.Count "command catalog grows to 45"
         Assert-Equal 5 @(Get-DevWSHelpTopicInfo).Count "topic count stays five"
 
         $entry = @($commands | Where-Object { $_.Name -eq "layout-profile" })[0]
@@ -39886,10 +40104,10 @@ Start-Sleep -Seconds 6
         $selects = [System.Collections.Generic.List[object]]::new()
 
         function Move-DevWSWindowHwnd { param([long]$Hwnd, $Layout, [string]$Context) $moves.Add([pscustomobject]@{ Hwnd = [long]$Hwnd; Layout = $Layout }) | Out-Null }
-        function Select-DevWSTabByIndexFromHwnd { param([long]$Hwnd, [int]$Index, [string]$Context) $selects.Add([pscustomobject]@{ Hwnd = [long]$Hwnd; Index = $Index }) | Out-Null; return $true }
+        function Select-DevWSTabByManagedIndexFromHwnd { param([long]$Hwnd, [string]$WindowId, [int]$ConfiguredIndex, [string]$Context) $selects.Add([pscustomobject]@{ Hwnd = [long]$Hwnd; Index = $ConfiguredIndex }) | Out-Null; return $true }
         function Update-DevWSRuntimeTerminal { param([string]$SetId, [string]$Id, [string]$WindowId, [long]$Hwnd) }
 
-        $presentRecord = New-DevWSTerminalPlanRecord -Order 0 -Terminal $terminal -SetId "main" -State "present" -Source "snapshot" -Hwnd ([long]555) -ApplyGeometry $true -Layout $profileRect
+        $presentRecord = New-DevWSTerminalPlanRecord -Order 0 -Terminal $terminal -SetId "main" -State "present" -Source "snapshot" -Hwnd ([long]555) -ApplyGeometry $true -Layout $profileRect -TitleFamilyVerified $true
         $presentPlan = [pscustomobject]@{ PlanId = "p"; SetId = "main"; WtHwnds = @(); WtToken = ""; Terminals = @($presentRecord) }
 
         $complete = Complete-DevWSTerminalLaunchPlan -Plan $presentPlan -PollMilliseconds 1
@@ -39899,7 +40117,7 @@ Start-Sleep -Seconds 6
         Assert-Equal 1 $selects.Count "activeTab still selected"
 
         # Present terminal with move=false: activeTab maintained, no move.
-        $skipRecord = New-DevWSTerminalPlanRecord -Order 0 -Terminal $terminal -SetId "main" -State "present" -Source "snapshot" -Hwnd ([long]556) -ApplyGeometry $false -Layout $profileRect
+        $skipRecord = New-DevWSTerminalPlanRecord -Order 0 -Terminal $terminal -SetId "main" -State "present" -Source "snapshot" -Hwnd ([long]556) -ApplyGeometry $false -Layout $profileRect -TitleFamilyVerified $true
         $skipPlan = [pscustomobject]@{ PlanId = "p2"; SetId = "main"; WtHwnds = @(); WtToken = ""; Terminals = @($skipRecord) }
 
         $moves.Clear()

@@ -174,12 +174,18 @@ function Set-DevWSWindowHwndPos {
         [Parameter(Mandatory)][int]$X,
         [Parameter(Mandatory)][int]$Y,
         [Parameter(Mandatory)][int]$Width,
-        [Parameter(Mandatory)][int]$Height
+        [Parameter(Mandatory)][int]$Height,
+        [uint32]$Flags = 0
     )
 
     Initialize-DevWSWindowOpsNative
-    $flags = [uint32]([DevWSWindowOpsNative]::SWP_NOZORDER -bor [DevWSWindowOpsNative]::SWP_NOACTIVATE)
-    $moved = [DevWSWindowOpsNative]::SetWindowPos([IntPtr]$Hwnd, [IntPtr]::Zero, $X, $Y, $Width, $Height, $flags)
+    $effectiveFlags = [uint32]([DevWSWindowOpsNative]::SWP_NOZORDER -bor [DevWSWindowOpsNative]::SWP_NOACTIVATE)
+
+    if ($Flags -ne 0) {
+        $effectiveFlags = [uint32]($effectiveFlags -bor $Flags)
+    }
+
+    $moved = [DevWSWindowOpsNative]::SetWindowPos([IntPtr]$Hwnd, [IntPtr]::Zero, $X, $Y, $Width, $Height, $effectiveFlags)
 
     if (-not $moved) {
         $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
@@ -188,6 +194,19 @@ function Set-DevWSWindowHwndPos {
 }
 
 function Move-DevWSWindowHwnd {
+    # Windows Terminal (and some XAML applications) constrain a combined
+    # position+size SetWindowPos when the requested outer rectangle crosses a
+    # monitor edge: the application can answer with a much larger minimum size
+    # (observed live as a two-monitor-tall terminal). A plain Win32 window
+    # accepts the same rectangle, so the correction is to separate the phases:
+    #
+    #   1. move to a safe anchor while preserving the current size;
+    #   2. resize at that anchor;
+    #   3. move to the requested position while preserving the size.
+    #
+    # The final rectangle is then observed until it is stable. A successful
+    # SetWindowPos call alone is not accepted as proof: application-driven
+    # resizing and Windows Terminal state restoration can still change it.
     param(
         [Parameter(Mandatory)][long]$Hwnd,
         [Parameter(Mandatory)]$Layout,
@@ -207,14 +226,80 @@ function Move-DevWSWindowHwnd {
         throw "Could not position $Context by HWND $Hwnd (invalid geometry)."
     }
 
+    $flagsNoSize = [uint32]0x0001
+    $flagsNoMove = [uint32]0x0002
+    $tolerance = 1
+    $lastRect = $null
+    $originalRect = Get-DevWSWindowHwndRectRaw -Hwnd $Hwnd
+
     Restore-DevWSWindowHwnd -Hwnd $Hwnd
 
-    try {
-        Set-DevWSWindowHwndPos -Hwnd $Hwnd -X $x -Y $y -Width $w -Height $h
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        try {
+            # The anchor is the primary desktop origin. It is guaranteed to be
+            # a normal, non-edge position for the resize phase.
+            Set-DevWSWindowHwndPos -Hwnd $Hwnd -X 0 -Y 0 -Width 0 -Height 0 -Flags $flagsNoSize
+            Set-DevWSWindowHwndPos -Hwnd $Hwnd -X 0 -Y 0 -Width $w -Height $h -Flags $flagsNoMove
+            Set-DevWSWindowHwndPos -Hwnd $Hwnd -X $x -Y $y -Width 0 -Height 0 -Flags $flagsNoSize
+        }
+        catch {
+            throw "Could not position $Context by HWND $Hwnd ($($_.Exception.Message))."
+        }
+
+        $stable = 0
+
+        for ($sample = 0; $sample -lt 16; $sample++) {
+            Start-Sleep -Milliseconds 100
+            $rect = Get-DevWSWindowHwndRectRaw -Hwnd $Hwnd
+
+            if ($null -eq $rect) {
+                $stable = 0
+                continue
+            }
+
+            $lastRect = $rect
+            $matches = (
+                [Math]::Abs([int]$rect.x - $x) -le $tolerance -and
+                [Math]::Abs([int]$rect.y - $y) -le $tolerance -and
+                [Math]::Abs([int]$rect.w - $w) -le $tolerance -and
+                [Math]::Abs([int]$rect.h - $h) -le $tolerance
+            )
+
+            if ($matches) {
+                $stable++
+
+                if ($stable -ge 3) {
+                    return
+                }
+            }
+            else {
+                $stable = 0
+            }
+        }
+
+        Restore-DevWSWindowHwnd -Hwnd $Hwnd
     }
-    catch {
-        throw "Could not position $Context by HWND $Hwnd ($($_.Exception.Message))."
+
+    $actual = if ($null -ne $lastRect) {
+        "x=$([int]$lastRect.x) y=$([int]$lastRect.y) w=$([int]$lastRect.w) h=$([int]$lastRect.h)"
     }
+    else {
+        "unavailable"
+    }
+
+    if ($null -ne $originalRect) {
+        try {
+            Set-DevWSWindowHwndPos `
+                -Hwnd $Hwnd `
+                -X ([int]$originalRect.x) `
+                -Y ([int]$originalRect.y) `
+                -Width ([int]$originalRect.w) `
+                -Height ([int]$originalRect.h)
+        }
+        catch { }
+    }
+
+    throw "Could not settle $Context by HWND $Hwnd at x=$x y=$y w=$w h=$h (final $actual)."
 }
 
 function Find-DevWSVisibleWindowHwndByExactTitle {
@@ -238,6 +323,43 @@ function Find-DevWSVisibleWindowHwndByExactTitle {
     }
 
     return [long]$hwnd
+}
+
+function Get-DevWSWindowHwndRectRaw {
+    # Geometry-only rectangle for placement verification. Unlike
+    # Get-DevWSWindowHwndRect (a capture API that deliberately rejects hidden,
+    # minimized and off-screen windows), this reads the current outer rectangle
+    # for any live top-level window so a placement can be observed even while
+    # the application is temporarily hidden during a state transition.
+    param([Parameter(Mandatory)][long]$Hwnd)
+
+    if (-not (Test-DevWSWindowHwnd -Hwnd $Hwnd)) {
+        return $null
+    }
+
+    Initialize-DevWSWindowOpsNative
+    $rect = New-Object 'DevWSWindowOpsNative+RECT'
+
+    if (-not [DevWSWindowOpsNative]::GetWindowRect([IntPtr]$Hwnd, [ref]$rect)) {
+        return $null
+    }
+
+    $x = $rect.Left
+    $y = $rect.Top
+    $w = $rect.Right - $rect.Left
+    $h = $rect.Bottom - $rect.Top
+
+    if ($w -le 0 -or $h -le 0) {
+        return $null
+    }
+
+    return [pscustomobject]@{
+        Valid = $true
+        x     = $x
+        y     = $y
+        w     = $w
+        h     = $h
+    }
 }
 
 function Get-DevWSWindowHwndRect {

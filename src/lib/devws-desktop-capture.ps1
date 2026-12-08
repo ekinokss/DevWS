@@ -205,6 +205,183 @@ function Get-DevWSDesktopCaptureMonitorPlacement {
     }
 }
 
+function Get-DevWSTerminalIdentityRecords {
+    # One identity implementation for preview and save. The High broker is
+    # authoritative when available (the editor normally runs at Medium and
+    # cannot read elevated Windows Terminal UI Automation); the local resolver
+    # remains the repository/test and non-elevated fallback.
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][string]$SetId,
+        [AllowNull()]$ExpectedByTerminalId = $null
+    )
+
+    $target = @(Get-DevWSSets -Config $Config | Where-Object { [string]$_.id -ieq $SetId }) | Select-Object -First 1
+
+    if ($null -eq $target) {
+        return @{}
+    }
+
+    $terminals = @($target.windows | Where-Object { $null -ne $_ -and [string]$_.type -eq "terminal" })
+    $map = @{}
+
+    if ($terminals.Count -eq 0) {
+        return $map
+    }
+
+    $brokerOk = $false
+    $brokerRecords = @{}
+
+    if ($null -ne (Get-Command Invoke-DevWSElevatedBrokerTerminalIdentities -ErrorAction SilentlyContinue)) {
+        $refs = [System.Collections.Generic.List[object]]::new()
+
+        foreach ($terminal in $terminals) {
+            $id = [string]$terminal.id
+            $expected = $null
+
+            if ([string]::IsNullOrWhiteSpace([string]$terminal.windowId)) {
+                continue
+            }
+
+            if ($null -ne $ExpectedByTerminalId -and $ExpectedByTerminalId.ContainsKey($id)) {
+                $expected = $ExpectedByTerminalId[$id]
+            }
+
+            $ref = [ordered]@{
+                id       = $id
+                windowId = [string]$terminal.windowId
+            }
+
+            if ($null -ne $expected) {
+                $hwnd = [string](Get-DevWSProperty -Object $expected -Name "hwnd")
+
+                if (-not [string]::IsNullOrWhiteSpace($hwnd)) { $ref.hwnd = $hwnd }
+
+                $pidValue = 0
+
+                if ([int]::TryParse([string](Get-DevWSProperty -Object $expected -Name "pid"), [ref]$pidValue) -and $pidValue -gt 0) {
+                    $ref.pid = [int]$pidValue
+                }
+            }
+
+            $refs.Add($ref) | Out-Null
+        }
+
+        try {
+            $result = Invoke-DevWSElevatedBrokerTerminalIdentities -SetId $SetId -TerminalRefs @($refs.ToArray())
+
+            if ([bool]$result.Ok) {
+                $brokerOk = $true
+                $brokerRecords = $result.Terminals
+            }
+        }
+        catch {
+            $brokerOk = $false
+        }
+    }
+
+    $state = $null
+    $stateLoaded = $false
+
+    foreach ($terminal in $terminals) {
+        $id = [string]$terminal.id
+        $windowId = [string]$terminal.windowId
+
+        if ($brokerOk -and $brokerRecords.ContainsKey($id)) {
+            $record = $brokerRecords[$id]
+            $map[$id] = [pscustomobject]@{
+                Id              = $id
+                WindowId        = $windowId
+                Status          = [string]$record.status
+                Source          = [string]$record.source
+                Evidence        = [string]$record.evidence
+                Hwnd            = [long]$record.hwnd
+                WindowRuntimeId = [string]$record.windowRuntimeId
+                TabRuntimeIds   = @($record.tabRuntimeIds)
+                Error           = [string]$record.error
+            }
+            continue
+        }
+
+        if (-not $stateLoaded) {
+            $state = Read-DevWSRuntimeState
+            $stateLoaded = $true
+        }
+
+        try {
+            $resolved = Resolve-DevWSTerminalHwnd `
+                -WindowId $windowId `
+                -SetId $SetId `
+                -State $state `
+                -TerminalId $id
+        }
+        catch {
+            $resolved = $null
+        }
+
+        $status = if ($null -ne $resolved -and [string]$resolved.Status -eq "present") { "present" } elseif ($null -ne $resolved) { [string]$resolved.Status } else { "error" }
+        $errorText = if ($null -ne $resolved) { "" } else { "terminal identity was unavailable" }
+        $resolvedHwnd = if ($null -ne $resolved -and [long]$resolved.Hwnd -gt 0) { [long]$resolved.Hwnd } else { [long]0 }
+        $expected = $null
+
+        if ($null -ne $ExpectedByTerminalId -and $ExpectedByTerminalId.ContainsKey($id)) {
+            $expected = $ExpectedByTerminalId[$id]
+        }
+
+        if ($status -eq "present" -and $null -ne $expected) {
+            $expectedHwndText = [string](Get-DevWSProperty -Object $expected -Name "hwnd")
+            $expectedHwnd = [long]0
+
+            if ($expectedHwndText -match '^\s*hwnd:([0-9a-fA-F]+)\s*$') {
+                $expectedHwnd = [long][Convert]::ToInt64([string]$matches[1], 16)
+            }
+            elseif (-not [long]::TryParse($expectedHwndText, [ref]$expectedHwnd)) {
+                $expectedHwnd = [long]0
+            }
+
+            if ($expectedHwnd -gt 0 -and $resolvedHwnd -ne $expectedHwnd) {
+                $status = "mismatch"
+                $errorText = "resolved HWND $resolvedHwnd does not match reviewed HWND $expectedHwnd"
+            }
+
+            $expectedPid = [long](Get-DevWSProperty -Object $expected -Name "pid")
+
+            if ($status -eq "present" -and $expectedPid -gt 0) {
+                $actualPid = [int](Get-DevWSWindowProcessId -Hwnd $resolvedHwnd)
+
+                if ($actualPid -ne [int]$expectedPid) {
+                    $status = "mismatch"
+                    $errorText = "resolved HWND $resolvedHwnd belongs to PID $actualPid, not reviewed PID $expectedPid"
+                }
+            }
+        }
+
+        $map[$id] = [pscustomobject]@{
+            Id              = $id
+            WindowId        = $windowId
+            Status          = $status
+            Source          = $(if ($null -ne $resolved) { [string]$resolved.Source } else { "" })
+            Evidence        = $(if ($null -ne $resolved) { [string]$resolved.IdentityEvidence } else { "" })
+            Hwnd            = $resolvedHwnd
+            WindowRuntimeId = $(if ($null -ne $resolved) { [string]$resolved.WindowRuntimeId } else { "" })
+            TabRuntimeIds   = $(if ($null -ne $resolved) { @($resolved.TabRuntimeIds) } else { @() })
+            Error           = $errorText
+        }
+    }
+
+    # One live HWND can never represent two terminal definitions. The High
+    # broker marks duplicates itself; this is the equivalent local guard for
+    # preview/save when the broker is unavailable.
+    foreach ($group in @($map.Values | Where-Object { [string]$_.Status -eq "present" } | Group-Object { [long]$_.Hwnd } | Where-Object { $_.Count -gt 1 })) {
+        foreach ($record in @($group.Group)) {
+            $record.Status = "ambiguous"
+            $record.Error = "multiple terminal definitions resolve to the same live HWND $($record.Hwnd)"
+        }
+    }
+
+    return $map
+}
+
 function Get-DevWSDesktopCaptureManagedTerminals {
     param(
         [Parameter(Mandatory)]$Config,
@@ -217,17 +394,15 @@ function Get-DevWSDesktopCaptureManagedTerminals {
     foreach ($set in $sets) {
         if ($null -eq $set) { continue }
 
+        $identityMap = Get-DevWSTerminalIdentityRecords -Config $Config -SetId ([string]$set.id)
+
         foreach ($terminal in @($set.windows)) {
             if ($null -eq $terminal -or [string]$terminal.type -ne "terminal") { continue }
 
             $windowId = [string](Get-DevWSProperty -Object $terminal -Name "windowId")
             if ([string]::IsNullOrWhiteSpace($windowId)) { continue }
 
-            $resolved = Resolve-DevWSTerminalHwnd `
-                -WindowId $windowId `
-                -SetId ([string]$set.id) `
-                -State $State `
-                -TerminalId ([string]$terminal.id)
+            $resolved = $identityMap[[string]$terminal.id]
 
             if ($null -eq $resolved -or [string]$resolved.Status -ne "present" -or [long]$resolved.Hwnd -le 0) {
                 continue
@@ -1095,6 +1270,7 @@ function Set-DevWSDesktopCaptureTerminalTabs {
 function Set-DevWSDesktopCaptureManagedWindows {
     param(
         [Parameter(Mandatory)]$App,
+        [Parameter(Mandatory)]$Config,
         [AllowEmptyCollection()][object[]]$Selections = @(),
         [Parameter(Mandatory)]$SelectedByHwnd,
         [Parameter(Mandatory)]$Topology,
@@ -1111,6 +1287,7 @@ function Set-DevWSDesktopCaptureManagedWindows {
     $usedChildIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $usedHwnds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $result = [System.Collections.Generic.List[object]]::new()
+    $identityAssignments = @{}
     $matchedExistingCount = 0
     $suffix = 1
 
@@ -1231,6 +1408,7 @@ function Set-DevWSDesktopCaptureManagedWindows {
         }
 
         $usedChildIds.Add($windowId) | Out-Null
+        $identityAssignments[[string]$window.hwnd] = [string]$windowId
         $result.Add($target) | Out-Null
     }
 
@@ -1260,6 +1438,57 @@ function Set-DevWSDesktopCaptureManagedWindows {
         # definitions instead of accumulating duplicates, and remove their
         # sparse profile keys.
         Remove-DevWSDesktopCaptureManagedWindowProfiles -App $App -Set $Set
+    }
+
+    # Attach the exact live window to the reviewed managed definition. This is
+    # the application-window equivalent of terminal runtime state: it survives
+    # title changes and application-driven window reordering for as long as the
+    # window exists, without relying on enumeration order.
+    if ($null -ne $Set) {
+        $configuredIdentities = @(Get-DevWSConfiguredManagedWindowIdentities -Config $Config)
+
+        foreach ($entry in $identityAssignments.GetEnumerator()) {
+            $identityWindow = $SelectedByHwnd[[string]$entry.Key]
+
+            if ($null -eq $identityWindow) { continue }
+
+            $identityHwnd = ConvertFrom-DevWSDesktopCaptureHwndCandidate -Value ([string]$identityWindow.hwnd)
+
+            if ($identityHwnd -le 0) { continue }
+
+            # A reviewed window must carry exactly one managed-window identity.
+            # Clear every configured identity that could already attach it
+            # (same set, another set, or an older app definition) before
+            # assigning the reviewed child.
+            foreach ($configuredIdentity in $configuredIdentities) {
+                [void](Remove-DevWSManagedWindowIdentity `
+                    -Hwnd $identityHwnd `
+                    -SetId ([string]$configuredIdentity.SetId) `
+                    -ItemId ([string]$configuredIdentity.ItemId) `
+                    -WindowId ([string]$configuredIdentity.WindowId))
+            }
+
+            try {
+                [void](Set-DevWSManagedWindowIdentity `
+                    -Hwnd $identityHwnd `
+                    -SetId ([string]$Set.id) `
+                    -ItemId ([string]$App.id) `
+                    -WindowId ([string]$entry.Value))
+            }
+            catch {
+                # Identity is auxiliary evidence for later launches. A window
+                # can disappear or reject a property during a capture save; the
+                # reviewed configuration and geometry are still valid, and the
+                # next launch falls back to its persistent marker or position.
+                Write-DevWSLaunchTrace -Event "managed-window-identity-skip" -Data ([ordered]@{
+                    hwnd   = [long]$identityHwnd
+                    set    = [string]$Set.id
+                    app    = [string]$App.id
+                    window = [string]$entry.Value
+                    error  = $_.Exception.Message
+                })
+            }
+        }
     }
 
     $App | Add-Member -NotePropertyName "managedWindows" -NotePropertyValue @($result.ToArray()) -Force
@@ -1516,9 +1745,18 @@ function Invoke-DevWSDesktopCaptureSave {
                 $existing | Add-Member -NotePropertyName "instanceMode" -NotePropertyValue "shared" -Force
             }
 
+            if ($managed -and $processName -ieq "firefox.exe") {
+                $existingArgs = @(Get-DevWSAppNewWindowArguments -Item $existing)
+
+                if ($existingArgs.Count -eq 0) {
+                    $existing | Add-Member -NotePropertyName "newWindowArgs" -NotePropertyValue @("-new-window", "about:blank") -Force
+                }
+            }
+
             if ($managed) {
                 Set-DevWSDesktopCaptureManagedWindows `
                     -App $existing `
+                    -Config $config `
                     -Selections $managedSelections `
                     -SelectedByHwnd $selectedByHwnd `
                     -Topology $topology `
@@ -1560,6 +1798,13 @@ function Invoke-DevWSDesktopCaptureSave {
         else {
             $appId = Get-DevWSDesktopCaptureAppId -Config $config -TargetSet $targetSet -DisplayName ([string]$appGroup.displayName)
             $launchValue = if (-not [string]::IsNullOrWhiteSpace($processPath)) { $processPath } else { $processName }
+            $newWindowArgs = if ($managed -and $processName -ieq "firefox.exe") {
+                @("-new-window", "about:blank")
+            }
+            else {
+                @()
+            }
+
             $item = Add-DevWSApp `
                 -Config $config `
                 -Id $appId `
@@ -1569,16 +1814,19 @@ function Invoke-DevWSDesktopCaptureSave {
                 -MatchValue $processName `
                 -InstanceMode "shared" `
                 -WindowHandling $handling `
+                -NewWindowArgs @($newWindowArgs) `
                 -Set $targetSet
             Set-DevWSLayout -Item $item -Rect $layout
 
             if ($managed) {
                 Set-DevWSDesktopCaptureManagedWindows `
                     -App $item `
+                    -Config $config `
                     -Selections $managedSelections `
                     -SelectedByHwnd $selectedByHwnd `
                     -Topology $topology `
-                    -ProcessName $processName
+                    -ProcessName $processName `
+                    -Set $targetSet
             }
 
             $created.Add([pscustomobject]@{ setId = [string]$targetSet.id; itemId = [string]$item.id; type = "app" }) | Out-Null
@@ -1664,13 +1912,22 @@ function Invoke-DevWSDesktopCaptureSave {
         }
 
         $verifiedCandidates = [System.Collections.Generic.List[object]]::new()
+        $expectedById = @{}
 
         foreach ($candidate in $terminalCandidates) {
-            $resolved = Resolve-DevWSTerminalHwnd `
-                -WindowId ([string](Get-DevWSProperty -Object $candidate -Name "windowId")) `
-                -SetId ([string]$targetSet.id) `
-                -State $state `
-                -TerminalId ([string]$candidate.id)
+            $expectedById[[string]$candidate.id] = [pscustomobject]@{
+                hwnd = [string]$selection.hwnd
+                pid  = [long](Get-DevWSProperty -Object $selection -Name "pid")
+            }
+        }
+
+        $identityMap = Get-DevWSTerminalIdentityRecords `
+            -Config $config `
+            -SetId ([string]$targetSet.id) `
+            -ExpectedByTerminalId $expectedById
+
+        foreach ($candidate in $terminalCandidates) {
+            $resolved = $identityMap[[string]$candidate.id]
 
             if ($null -ne $resolved -and [string]$resolved.Status -eq "present" -and
                 [long]$resolved.Hwnd -eq $selectedHwnd) {

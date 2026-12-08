@@ -546,14 +546,17 @@ function Get-DevWSLiveLayoutCapture {
     # app fails before config changes. External-session groups never enter this
     # loop and are never resolved to one HWND.
     $appGeometry = @{}
+    $initialAppProbe = $null
+
+    if (($geometryApps.Count + $managedWindowApps.Count) -gt 0) {
+        # One shared steady-state probe per capture invocation: every managed
+        # window is resolved from one coherent snapshot instead of
+        # re-enumerating all live windows per app.
+        $initialAppProbe = @(Get-DevWSAppWindowProbe -Config $context.Config)
+    }
 
     if ($geometryApps.Count -gt 0) {
         Assert-DevWSAppInstanceModeExplicit -Apps $apps -SetId $target.SetId
-
-        # One shared steady-state probe per capture invocation: every managed
-        # app is resolved from one coherent snapshot instead of re-enumerating
-        # all live windows per app.
-        $initialAppProbe = @(Get-DevWSAppWindowProbe -Config $context.Config)
 
         foreach ($app in $geometryApps) {
             $appRef = "$($target.SetId)/$($app.id)"
@@ -584,17 +587,14 @@ function Get-DevWSLiveLayoutCapture {
     $managedWindowGeometry = @{}
 
     if ($managedWindowApps.Count -gt 0) {
-        if ($null -eq $initialAppProbe) {
-            $initialAppProbe = @(Get-DevWSAppWindowProbe -Config $context.Config)
-        }
-
         foreach ($app in $managedWindowApps) {
             $appRef = "$($target.SetId)/$([string]$app.id)"
             $selection = Resolve-DevWSManagedWindowSelection `
                 -Probed $initialAppProbe `
                 -SetId $target.SetId `
                 -ItemId ([string]$app.id) `
-                -App $app
+                -App $app `
+                -AllowGeometryBootstrap
 
             if ($selection.Status -in @("ambiguous", "conflict", "error")) {
                 throw $selection.Message

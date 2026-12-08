@@ -1227,11 +1227,25 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
 
         var targetName = CreateNewWorkspace ? newSetId : SelectedTarget!.Id;
         var actionText = CreateNewWorkspace ? "Create" : "Update";
+        var unmarkedManagedApps = applications
+            .Where(application => application.ManageWindows)
+            .Where(application => application.ManagedWindows.Count(window => window.Included) > 1)
+            .Where(application => application.ManagedWindows
+                .Where(window => window.Included)
+                .Any(window => string.IsNullOrWhiteSpace(window.TitleMatchValue)))
+            .Select(application => string.IsNullOrWhiteSpace(application.DisplayName)
+                ? application.ProcessName
+                : application.DisplayName)
+            .ToArray();
+        var identityNote = unmarkedManagedApps.Length == 0
+            ? ""
+            : $"\n\nWarning: {string.Join(", ", unmarkedManagedApps)} has multiple managed windows without persistent title markers. DevWS will match them by saved screen position only; if they are moved or overlap, restore refuses instead of guessing. For a durable identity across restarts, set a unique title marker per window where the application supports one (for Firefox, a window-title extension such as Window Titler).";
         var confirmed = EditorDialog.ShowConfirm(
             this,
             $"{actionText} workspace",
             $"{actionText} workspace '{targetName}' with {applications.Length} application(s) and {terminals.Length} terminal(s)?\n\n" +
-            "Only the configuration file is written. Live windows are not launched, closed, focused or moved.",
+            "Only the configuration file is written. Live windows are not launched, closed, focused or moved." +
+            identityNote,
             $"{actionText} workspace",
             "Cancel");
 

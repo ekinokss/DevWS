@@ -87,10 +87,35 @@ function Get-DevWSAppLaunchCommandLine {
     }
 }
 
+function Get-DevWSManagedWindowDefaultNewArguments {
+    # Existing managed-window definitions may predate the automatic
+    # newWindowArgs emitted by capture. A managed Firefox window cannot be
+    # created by launching the executable normally (that only activates an
+    # existing window), so use Firefox's supported new-window invocation as a
+    # runtime default. The configuration is never rewritten here.
+    param([Parameter(Mandatory)]$App)
+
+    if ((Get-DevWSAppWindowHandling -Item $App) -ne "managedWindows") {
+        return @()
+    }
+
+    $match = Get-DevWSProperty -Object $App -Name "match"
+
+    if ([string]$match.kind -ieq "exe" -and [string]$match.value -ieq "firefox.exe") {
+        return @("-new-window", "about:blank")
+    }
+
+    return @()
+}
+
 function Invoke-DevWSManagedWindowLaunchCommand {
     param(
         [Parameter(Mandatory)]
-        $App
+        $App,
+        [AllowEmptyString()][string]$SetId = "",
+        [AllowEmptyString()][string]$ItemId = "",
+        [AllowEmptyString()][string]$WindowId = "",
+        [AllowEmptyCollection()][long[]]$PreHwnds = @()
     )
 
     # Create one additional application window through the application's
@@ -101,8 +126,12 @@ function Invoke-DevWSManagedWindowLaunchCommand {
     $newWindowArgs = @(Get-DevWSAppNewWindowArguments -Item $App)
 
     if ($newWindowArgs.Count -eq 0) {
+        $newWindowArgs = @(Get-DevWSManagedWindowDefaultNewArguments -App $App)
+    }
+
+    if ($newWindowArgs.Count -eq 0) {
         Invoke-DevWSAppLaunchCommand -App $App
-        return
+        return 0
     }
 
     $null = Get-DevWSAppLaunchCommandLine -App $App
@@ -114,6 +143,55 @@ function Invoke-DevWSManagedWindowLaunchCommand {
     $value = [string]$App.launch.value
     $argumentString = (@($newWindowArgs | ForEach-Object { ConvertTo-DevWSWindowsArgument ([string]$_) }) -join " ")
     Start-Process -FilePath $value -ArgumentList $argumentString | Out-Null
+
+    # A newly created application window has no durable title marker yet. If
+    # exactly one matching window appeared, attach the scoped managed-window
+    # identity property immediately so the next resolution is exact even for
+    # a shared browser process with several otherwise identical windows.
+    if ([string]::IsNullOrWhiteSpace($SetId) -or
+        [string]::IsNullOrWhiteSpace($ItemId) -or
+        [string]::IsNullOrWhiteSpace($WindowId) -or
+        $null -eq (Get-Command Get-DevWSAppWindowCandidates -ErrorAction SilentlyContinue)) {
+        return 0
+    }
+
+    $preSet = [System.Collections.Generic.HashSet[long]]::new()
+    foreach ($entry in @($PreHwnds)) { [void]$preSet.Add([long]$entry) }
+    $deadline = (Get-Date).AddSeconds(8)
+
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 200
+
+        $newWindows = @(
+            Get-DevWSAppWindowCandidates |
+                Where-Object {
+                    -not $preSet.Contains([long]$_.hwnd) -and
+                    [bool]$_.visible -and
+                    (Test-DevWSAppWindowMatch -Candidate $_ -Match $App.match)
+                }
+        )
+
+        if ($newWindows.Count -eq 1) {
+            try {
+                $null = Set-DevWSManagedWindowIdentity `
+                    -Hwnd ([long]$newWindows[0].hwnd) `
+                    -SetId $SetId `
+                    -ItemId $ItemId `
+                    -WindowId $WindowId
+
+                return [long]$newWindows[0].hwnd
+            }
+            catch {
+                return 0
+            }
+        }
+
+        if ($newWindows.Count -gt 1) {
+            return 0
+        }
+    }
+
+    return 0
 }
 
 function Invoke-DevWSAppLaunchCommand {

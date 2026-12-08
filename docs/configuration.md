@@ -293,7 +293,11 @@ is equivalent to `"single"`.
 
 - `managedWindows` — the shared application has independently managed child windows. Each
   child is named, may carry a persistent title marker, and has its own geometry, relative
-  intent and inclusion flag:
+  intent and inclusion flag. Firefox capture defaults `newWindowArgs` to
+  `[ "-new-window", "about:blank" ]`. A window-title extension such as Window Titler can supply
+  a durable marker (`titleMatch`) that survives restarts. Without markers, launch can match
+  windows to their saved positions only when the assignment is unambiguous; the editor warns
+  before saving such a configuration:
 
 ```json
 {

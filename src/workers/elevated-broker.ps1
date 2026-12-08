@@ -324,6 +324,113 @@ try {
                     continue
                 }
 
+                if ($request.Command -eq "resolve-terminals") {
+                    # Read-only terminal identity observation. The caller is the
+                    # Medium capture/editor process; this High host performs the
+                    # exact runtime-state + UI Automation validation that the
+                    # caller cannot do itself across integrity.
+                    try {
+                        $state = Read-DevWSRuntimeState
+                        $observed = [System.Collections.Generic.List[object]]::new()
+
+                        foreach ($ref in @($request.TerminalRefs)) {
+                            $id = [string]$ref.id
+                            $windowId = [string]$ref.windowId
+                            $expectedHwnd = ConvertFrom-DevWSCwdDiscoveryHwnd -Value ([string]$ref.hwnd)
+                            $status = "missing"
+                            $source = $null
+                            $evidence = $null
+                            $hwnd = [long]0
+                            $windowRuntimeId = ""
+                            $tabRuntimeIds = @()
+                            $errorText = $null
+
+                            try {
+                                $resolved = Resolve-DevWSTerminalHwnd `
+                                    -WindowId $windowId `
+                                    -SetId ([string]$request.SetId) `
+                                    -State $state `
+                                    -TerminalId $id
+
+                                if ($null -ne $resolved -and [string]$resolved.Status -eq "present" -and [long]$resolved.Hwnd -gt 0) {
+                                    $hwnd = [long]$resolved.Hwnd
+                                    $source = [string]$resolved.Source
+                                    $evidence = [string]$resolved.IdentityEvidence
+                                    $windowRuntimeId = [string]$resolved.WindowRuntimeId
+                                    $tabRuntimeIds = @($resolved.TabRuntimeIds)
+                                    $status = "present"
+
+                                    if ($expectedHwnd -gt 0 -and $hwnd -ne $expectedHwnd) {
+                                        $status = "mismatch"
+                                        $errorText = "resolved HWND $hwnd does not match reviewed HWND $expectedHwnd"
+                                    }
+
+                                    if ([int]$ref.pid -gt 0) {
+                                        $actualPid = [int](Get-DevWSWindowProcessId -Hwnd $hwnd)
+
+                                        if ($actualPid -ne [int]$ref.pid) {
+                                            $status = "mismatch"
+                                            $errorText = "resolved HWND $hwnd belongs to PID $actualPid, not reviewed PID $($ref.pid)"
+                                        }
+                                    }
+                                }
+                            }
+                            catch {
+                                $status = "error"
+                                $errorText = $_.Exception.Message
+                            }
+
+                            $observed.Add([ordered]@{
+                                id              = $id
+                                windowId        = $windowId
+                                status          = $status
+                                source          = $source
+                                evidence        = $evidence
+                                hwnd            = $hwnd
+                                windowRuntimeId = $windowRuntimeId
+                                tabRuntimeIds   = @($tabRuntimeIds)
+                                error           = $errorText
+                            }) | Out-Null
+                        }
+
+                        # Duplicate live identities are ambiguous, never
+                        # silently shared. Mark every participant.
+                        $groups = @($observed | Where-Object { [string]$_.status -eq "present" } | Group-Object { [long]$_.hwnd } | Where-Object { $_.Count -gt 1 })
+
+                        foreach ($group in $groups) {
+                            foreach ($duplicate in @($group.Group)) {
+                                $duplicate["status"] = "ambiguous"
+                                $duplicate["error"] = "multiple terminal definitions resolve to the same live HWND $($duplicate.hwnd)"
+                            }
+                        }
+
+                        $response = [ordered]@{
+                            version   = 1
+                            type      = "terminal-identities"
+                            requestId = [long]$request.RequestId
+                            ok        = $true
+                            setId     = [string]$request.SetId
+                            terminals = @($observed.ToArray())
+                            error     = $null
+                        }
+                    }
+                    catch {
+                        $response = [ordered]@{
+                            version   = 1
+                            type      = "terminal-identities"
+                            requestId = [long]$request.RequestId
+                            ok        = $false
+                            setId     = [string]$request.SetId
+                            terminals = @()
+                            error     = $_.Exception.Message
+                        }
+                    }
+
+                    $writer.WriteLine(($response | ConvertTo-Json -Compress -Depth 8))
+                    $writer.Flush()
+                    continue
+                }
+
                 if ($request.Command -eq "prepare-launch") {
                     $prepareStart = [Environment]::TickCount64
                     $response = $null

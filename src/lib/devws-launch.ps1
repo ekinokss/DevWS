@@ -47,7 +47,9 @@ function Get-DevWSAppLaunchClassification {
         [Parameter(Mandatory)]$App,
         [AllowNull()]
         [AllowEmptyCollection()]
-        [object[]]$Probed = @()
+        [object[]]$Probed = @(),
+        [AllowNull()]$Placements = $null,
+        [switch]$AllowGeometryBootstrap
     )
 
     $handling = Get-DevWSAppWindowHandling -Item $App
@@ -57,7 +59,9 @@ function Get-DevWSAppLaunchClassification {
             -Probed $Probed `
             -SetId $SetId `
             -ItemId ([string]$App.id) `
-            -App $App
+            -App $App `
+            -Placements $Placements `
+            -AllowGeometryBootstrap:$AllowGeometryBootstrap
 
         if ($selection.Status -in @("ok", "partial", "missing")) {
             return [pscustomobject]@{
@@ -198,7 +202,8 @@ function New-DevWSAppLaunchPlan {
         [AllowEmptyCollection()]
         [object[]]$Apps,
         [AllowNull()]
-        [System.Collections.IDictionary]$Placements = $null
+        [System.Collections.IDictionary]$Placements = $null,
+        [switch]$AllowGeometryBootstrap
     )
 
     $appList = @($Apps)
@@ -227,7 +232,7 @@ function New-DevWSAppLaunchPlan {
     foreach ($app in $appList) {
         $appRef = "$SetId/$([string]$app.id)"
 
-        $classification = Get-DevWSAppLaunchClassification -Config $Config -SetId $SetId -App $app -Probed $sharedProbe
+        $classification = Get-DevWSAppLaunchClassification -Config $Config -SetId $SetId -App $app -Probed $sharedProbe -Placements $placementMap -AllowGeometryBootstrap:$AllowGeometryBootstrap
 
         switch ([string]$classification.Status) {
             "present" {
@@ -269,7 +274,7 @@ function New-DevWSAppLaunchPlan {
         foreach ($app in $pending) {
             $appRef = "$SetId/$([string]$app.id)"
 
-            $classification = Get-DevWSAppLaunchClassification -Config $Config -SetId $SetId -App $app -Probed $freshProbe
+            $classification = Get-DevWSAppLaunchClassification -Config $Config -SetId $SetId -App $app -Probed $freshProbe -Placements $placementMap -AllowGeometryBootstrap:$AllowGeometryBootstrap
 
             switch ([string]$classification.Status) {
                 "present" {
@@ -328,7 +333,8 @@ function Update-DevWSAppLaunchPlan {
     param(
         [Parameter(Mandatory)]$Plan,
         [Parameter(Mandatory)]$Config,
-        [Parameter(Mandatory)][string]$SetId
+        [Parameter(Mandatory)][string]$SetId,
+        [switch]$AllowGeometryBootstrap
     )
 
     $failures = [System.Collections.Generic.List[object]]::new()
@@ -353,7 +359,7 @@ function Update-DevWSAppLaunchPlan {
         foreach ($app in @($Plan.Missing)) {
             $appRef = "$SetId/$([string]$app.id)"
 
-            $classification = Get-DevWSAppLaunchClassification -Config $Config -SetId $SetId -App $app -Probed $freshProbe
+            $classification = Get-DevWSAppLaunchClassification -Config $Config -SetId $SetId -App $app -Probed $freshProbe -Placements $Plan.Placements -AllowGeometryBootstrap:$AllowGeometryBootstrap
 
             switch ([string]$classification.Status) {
                 "present" {
@@ -532,6 +538,25 @@ function Start-DevWSAppLaunchPlan {
                     else {
                         $skipped.Add("$($entry.Ref)/$($child.WindowId)") | Out-Null
                     }
+
+                    if ([string]::IsNullOrWhiteSpace([string]$child.ManagedIdentityKey) -and
+                        $null -ne (Get-Command Set-DevWSManagedWindowIdentity -ErrorAction SilentlyContinue)) {
+                        try {
+                            $null = Set-DevWSManagedWindowIdentity `
+                                -Hwnd ([long]$child.Hwnd) `
+                                -SetId ([string]$Plan.SetId) `
+                                -ItemId ([string]$entry.App.id) `
+                                -WindowId ([string]$child.WindowId)
+                        }
+                        catch {
+                            Write-DevWSLaunchTrace -Event "managed-window-identity-failed" -Data ([ordered]@{
+                                set    = [string]$Plan.SetId
+                                app    = [string]$entry.App.id
+                                window = [string]$child.WindowId
+                                error  = $_.Exception.Message
+                            })
+                        }
+                    }
                 }
                 catch {
                     $failures.Add([pscustomobject]@{ Ref = "$($entry.Ref)/$($child.WindowId)"; Kind = "move"; Message = $_.Exception.Message }) | Out-Null
@@ -602,7 +627,7 @@ function Start-DevWSAppLaunchPlan {
         $fresh = $null
 
         if ($null -ne $managedProbe) {
-            $fresh = Get-DevWSAppLaunchClassification -Config $Config -SetId $Plan.SetId -App $entry.App -Probed $managedProbe
+            $fresh = Get-DevWSAppLaunchClassification -Config $Config -SetId $Plan.SetId -App $entry.App -Probed $managedProbe -Placements $Plan.Placements -AllowGeometryBootstrap
 
             if ([string]$fresh.Status -ne "missing") {
                 if ([string]$fresh.Status -eq "present") {
@@ -640,7 +665,7 @@ function Start-DevWSAppLaunchPlan {
                 Deadline             = (Get-Date).AddSeconds($LaunchTimeoutSeconds)
                 LaunchTimeoutSeconds = $LaunchTimeoutSeconds
                 AppLaunched          = $true
-                SettledUntil         = (Get-Date).AddSeconds(8)
+                SettledUntil         = (Get-Date).AddSeconds(15)
                 Attempts             = @{}
             }) | Out-Null
 
@@ -868,7 +893,9 @@ function Complete-DevWSAppLaunchPlan {
                     -Probed $postProbe `
                     -SetId $Plan.SetId `
                     -ItemId ([string]$record.App.id) `
-                    -App $record.App
+                    -App $record.App `
+                    -Placements $Plan.Placements `
+                    -AllowGeometryBootstrap
 
                 if ($selection.Status -in @("ambiguous", "conflict", "error")) {
                     $failures.Add([pscustomobject]@{
@@ -907,6 +934,25 @@ function Complete-DevWSAppLaunchPlan {
                                 -Hwnd ([long]$child.Hwnd) `
                                 -Layout $placement.Layout `
                                 -Context "app '$($record.Ref)' window '$windowId'"
+                        }
+
+                        if ([string]::IsNullOrWhiteSpace([string]$child.ManagedIdentityKey) -and
+                            $null -ne (Get-Command Set-DevWSManagedWindowIdentity -ErrorAction SilentlyContinue)) {
+                            try {
+                                $null = Set-DevWSManagedWindowIdentity `
+                                    -Hwnd ([long]$child.Hwnd) `
+                                    -SetId ([string]$Plan.SetId) `
+                                    -ItemId ([string]$record.App.id) `
+                                    -WindowId $windowId
+                            }
+                            catch {
+                                Write-DevWSLaunchTrace -Event "managed-window-identity-failed" -Data ([ordered]@{
+                                    set    = [string]$Plan.SetId
+                                    app    = [string]$record.App.id
+                                    window = $windowId
+                                    error  = $_.Exception.Message
+                                })
+                            }
                         }
 
                         $record.Moved.Add("$windowId|$([long]$child.Hwnd)") | Out-Null
@@ -977,7 +1023,12 @@ function Complete-DevWSAppLaunchPlan {
                     $preCreateHwnds = @($postProbe | ForEach-Object { [long]$_.hwnd })
 
                     try {
-                        Invoke-DevWSManagedWindowLaunchCommand -App $record.App
+                        Invoke-DevWSManagedWindowLaunchCommand `
+                            -App $record.App `
+                            -SetId ([string]$Plan.SetId) `
+                            -ItemId ([string]$record.App.id) `
+                            -WindowId $windowId `
+                            -PreHwnds @($preCreateHwnds)
                         $record.Attempts[$windowId] = [pscustomobject]@{
                             Deadline  = $now.AddSeconds($recordTimeout)
                             PreHwnds  = @($preCreateHwnds)
@@ -1354,7 +1405,7 @@ function Invoke-DevWSLaunchTransaction {
 
         if ($apps.Count -gt 0) {
             try {
-                $appPlan = New-DevWSAppLaunchPlan -Config $Config -SetId $target.SetId -Apps $apps -Placements $appPlacements
+                $appPlan = New-DevWSAppLaunchPlan -Config $Config -SetId $target.SetId -Apps $apps -Placements $appPlacements -AllowGeometryBootstrap
             }
             catch {
                 $state.AppFailures = @($_.Exception.Message)
@@ -1395,7 +1446,7 @@ function Invoke-DevWSLaunchTransaction {
         if ($brokerUsable -and $null -ne $appPlan -and
             ([DateTimeOffset]::UtcNow - $appPlan.ReadyAtUtc).TotalMilliseconds -gt 500) {
             try {
-                $appPlan = Update-DevWSAppLaunchPlan -Plan $appPlan -Config $Config -SetId $target.SetId
+                $appPlan = Update-DevWSAppLaunchPlan -Plan $appPlan -Config $Config -SetId $target.SetId -AllowGeometryBootstrap
             }
             catch {
                 $state.AppFailures = @($state.AppFailures) + @($_.Exception.Message)

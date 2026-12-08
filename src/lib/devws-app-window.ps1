@@ -347,6 +347,37 @@ function Format-DevWSSetRenameOwnershipRefusal {
     return ($lines -join [Environment]::NewLine)
 }
 
+function Get-DevWSConfiguredManagedWindowIdentities {
+    param([Parameter(Mandatory)]$Config)
+
+    $identities = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($set in @(Get-DevWSSets -Config $Config)) {
+        if ($null -eq $set) { continue }
+
+        foreach ($app in @($set.windows)) {
+            if ($null -eq $app -or [string]$app.type -ne "app") { continue }
+            if ((Get-DevWSAppWindowHandling -Item $app) -ne "managedWindows") { continue }
+
+            foreach ($managedWindow in @(Get-DevWSManagedWindows -Item $app)) {
+                if (-not (Get-DevWSManagedWindowEnabled -Window $managedWindow)) { continue }
+
+                $windowId = [string](Get-DevWSProperty -Object $managedWindow -Name "id")
+
+                if ([string]::IsNullOrWhiteSpace($windowId)) { continue }
+
+                $identities.Add([pscustomobject]@{
+                    SetId    = [string]$set.id
+                    ItemId   = [string]$app.id
+                    WindowId = $windowId
+                }) | Out-Null
+            }
+        }
+    }
+
+    return $identities.ToArray()
+}
+
 function Get-DevWSAppWindowProbe {
     param(
         [Parameter(Mandatory)]
@@ -367,11 +398,15 @@ function Get-DevWSAppWindowProbe {
 
     $identities  = @(Get-DevWSConfiguredDedicatedAppIdentities -Config $Config)
     $descriptors = @(Get-DevWSAppOwnershipDescriptors -Candidates $identities)
+    $managedIdentities = @(Get-DevWSConfiguredManagedWindowIdentities -Config $Config)
+    $managedDescriptors = @(Get-DevWSManagedWindowIdentityDescriptors -Candidates $managedIdentities)
     $probed = [System.Collections.Generic.List[object]]::new()
 
     foreach ($candidate in @($Candidates)) {
         $owner      = $null
         $ownerError = $null
+        $managedIdentity = $null
+        $managedIdentityError = $null
 
         try {
             $owner = Get-DevWSAppOwnershipFromDescriptors -Hwnd ([long]$candidate.hwnd) -Descriptors $descriptors
@@ -382,6 +417,13 @@ function Get-DevWSAppWindowProbe {
             }
 
             $ownerError = $_.Exception.Message
+        }
+
+        try {
+            $managedIdentity = Get-DevWSManagedWindowIdentityFromDescriptors -Hwnd ([long]$candidate.hwnd) -Descriptors $managedDescriptors
+        }
+        catch {
+            $managedIdentityError = $_.Exception.Message
         }
 
         $probed.Add([pscustomobject]@{
@@ -396,6 +438,11 @@ function Get-DevWSAppWindowProbe {
             ownerItemId  = if ($owner) { [string]$owner.ItemId } else { $null }
             ownerKey     = if ($owner) { "$($owner.SetId)/$($owner.ItemId)" } else { $null }
             ownerError   = $ownerError
+            managedSetId = if ($managedIdentity) { [string]$managedIdentity.SetId } else { $null }
+            managedItemId = if ($managedIdentity) { [string]$managedIdentity.ItemId } else { $null }
+            managedWindowId = if ($managedIdentity) { [string]$managedIdentity.WindowId } else { $null }
+            managedIdentityKey = if ($managedIdentity) { "$($managedIdentity.SetId)/$($managedIdentity.ItemId)/$($managedIdentity.WindowId)" } else { $null }
+            managedIdentityError = $managedIdentityError
         }) | Out-Null
     }
 
@@ -727,7 +774,7 @@ function Test-DevWSManagedWindowTitleMatch {
     )
 
     # Persistent title markers are display-plus-identity evidence supplied by
-    # the application or an existing browser extension. Matching is deliberately
+    # the application or an existing window-title extension. Matching is deliberately
     # narrow: an explicit contains/regex rule, never a heuristic over changing
     # page titles.
     if ($null -eq $Rule) {
@@ -761,6 +808,240 @@ function Test-DevWSManagedWindowTitleMatch {
     }
 }
 
+function Get-DevWSManagedWindowSelectionLayout {
+    param(
+        [Parameter(Mandatory)]$App,
+        [Parameter(Mandatory)]$Window,
+        [AllowNull()]$Placements = $null
+    )
+
+    $key = "$([string]$App.id)/$([string]$Window.id)"
+
+    if ($null -ne $Placements -and $Placements -is [System.Collections.IDictionary] -and $Placements.Contains($key)) {
+        $placement = $Placements[$key]
+        $apply = Get-DevWSProperty -Object $placement -Name "ApplyGeometry"
+        $layout = Get-DevWSProperty -Object $placement -Name "Layout"
+
+        if (($null -eq $apply -or [bool]$apply) -and $null -ne $layout) {
+            return $layout
+        }
+
+        return $null
+    }
+
+    return (Get-DevWSProperty -Object $Window -Name "layout")
+}
+
+function Get-DevWSManagedWindowSelectionMatchCost {
+    param(
+        [Parameter(Mandatory)]$Rect,
+        [Parameter(Mandatory)]$Layout
+    )
+
+    if ($null -eq $Rect) {
+        return [double]::MaxValue
+    }
+
+    $wx = [double]$Rect.x
+    $wy = [double]$Rect.y
+    $ww = [double]$Rect.w
+    $wh = [double]$Rect.h
+    $lx = [double]$Layout.x
+    $ly = [double]$Layout.y
+    $lw = [double]$Layout.w
+    $lh = [double]$Layout.h
+
+    if ($ww -le 0 -or $wh -le 0 -or $lw -le 0 -or $lh -le 0) {
+        return [double]::MaxValue
+    }
+
+    $centerDistance = [Math]::Abs(($wx + ($ww / 2)) - ($lx + ($lw / 2))) + [Math]::Abs(($wy + ($wh / 2)) - ($ly + ($lh / 2)))
+    $sizeDistance = ([Math]::Abs($ww - $lw) + [Math]::Abs($wh - $lh)) / 2
+
+    return ($centerDistance + $sizeDistance)
+}
+
+function Get-DevWSManagedWindowSelectionMatchThreshold {
+    param([Parameter(Mandatory)]$Layout)
+
+    $size = [Math]::Max([double]$Layout.w, [double]$Layout.h)
+
+    return [Math]::Max(250.0, (0.35 * $size))
+}
+
+function Invoke-DevWSManagedWindowGeometryPermutation {
+    param(
+        [Parameter(Mandatory)][int]$Index,
+        [Parameter(Mandatory)][double]$Total,
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)][object[]]$Costs,
+        [Parameter(Mandatory)][int]$DefinitionCount,
+        [Parameter(Mandatory)][int]$WindowCount
+    )
+
+    if ($Index -eq $WindowCount) {
+        if ($Total -lt $State.Best) {
+            $State.Second = $State.Best
+            $State.Best = $Total
+            $State.BestAssignment = [int[]]$State.Current.Clone()
+            $State.BestPairs = [double[]]$State.CurrentCosts.Clone()
+        }
+        elseif ($Total -lt $State.Second) {
+            $State.Second = $Total
+        }
+
+        return
+    }
+
+    for ($definitionIndex = 0; $definitionIndex -lt $DefinitionCount; $definitionIndex++) {
+        if ($State.Used[$definitionIndex]) {
+            continue
+        }
+
+        $cost = [double]$Costs[$Index][$definitionIndex]
+        $State.Used[$definitionIndex] = $true
+        $State.Current[$Index] = $definitionIndex
+        $State.CurrentCosts[$Index] = $cost
+
+        Invoke-DevWSManagedWindowGeometryPermutation `
+            -Index ($Index + 1) `
+            -Total ($Total + $cost) `
+            -State $State `
+            -Costs $Costs `
+            -DefinitionCount $DefinitionCount `
+            -WindowCount $WindowCount
+
+        $State.Used[$definitionIndex] = $false
+    }
+}
+
+function Get-DevWSManagedWindowGeometryAssignments {
+    # Spatial bootstrap for an application whose managed windows have no
+    # durable title marker. Multi-window applications restore windows at their previous
+    # positions, which DevWS itself set, so a clear one-to-one spatial match is
+    # stable across restarts. The match is accepted only when every pair is
+    # close, the best assignment is clearly better than the next one, and the
+    # number of matching windows does not exceed the configured definitions.
+    # Ambiguous or overlapping windows stay unresolved; no enumeration order or
+    # page title is ever an input.
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Definitions,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Windows,
+        [Parameter(Mandatory)]$App,
+        [AllowNull()]$Placements = $null
+    )
+
+    if ($Definitions.Count -eq 0 -or $Windows.Count -eq 0 -or
+        $Windows.Count -gt $Definitions.Count -or $Definitions.Count -gt 6) {
+        return @()
+    }
+
+    $layouts = [System.Collections.Generic.List[object]]::new()
+    $thresholds = [System.Collections.Generic.List[double]]::new()
+
+    foreach ($definition in $Definitions) {
+        $layout = Get-DevWSManagedWindowSelectionLayout -App $App -Window $definition -Placements $Placements
+
+        if ($null -eq $layout) {
+            return @()
+        }
+
+        $width = [double]$layout.w
+        $height = [double]$layout.h
+
+        if ($width -le 0 -or $height -le 0) {
+            return @()
+        }
+
+        $layouts.Add($layout) | Out-Null
+        $thresholds.Add((Get-DevWSManagedWindowSelectionMatchThreshold -Layout $layout)) | Out-Null
+    }
+
+    $costs = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($window in $Windows) {
+        $rect = Get-DevWSProperty -Object $window -Name "rect"
+
+        if (($null -eq $rect -or [double]$rect.w -le 0 -or [double]$rect.h -le 0) -and
+            $null -ne (Get-Command Get-DevWSWindowHwndRect -ErrorAction SilentlyContinue)) {
+            try {
+                $rect = Get-DevWSWindowHwndRect -Hwnd ([long]$window.hwnd)
+            }
+            catch {
+                $rect = $null
+            }
+        }
+
+        if ($null -eq $rect -or [double]$rect.w -le 0 -or [double]$rect.h -le 0) {
+            return @()
+        }
+
+        $row = [double[]]::new($Definitions.Count)
+
+        for ($definitionIndex = 0; $definitionIndex -lt $Definitions.Count; $definitionIndex++) {
+            $row[$definitionIndex] = Get-DevWSManagedWindowSelectionMatchCost `
+                -Rect $rect `
+                -Layout $layouts[$definitionIndex]
+        }
+
+        $costs.Add($row) | Out-Null
+    }
+
+    $state = @{
+        Used           = [bool[]]::new($Definitions.Count)
+        Current        = [int[]]::new($Windows.Count)
+        CurrentCosts   = [double[]]::new($Windows.Count)
+        Best           = [double]::MaxValue
+        Second         = [double]::MaxValue
+        BestAssignment = $null
+        BestPairs      = $null
+    }
+
+    Invoke-DevWSManagedWindowGeometryPermutation `
+        -Index 0 `
+        -Total 0 `
+        -State $state `
+        -Costs @($costs.ToArray()) `
+        -DefinitionCount $Definitions.Count `
+        -WindowCount $Windows.Count
+
+    if ($null -eq $state.BestAssignment) {
+        return @()
+    }
+
+    # A close runner-up means the windows are too similar in position/size to
+    # identify safely. Exact ties are never broken by enumeration order, and an
+    # exact match is allowed only when every other assignment is measurably
+    # worse.
+    if ($state.Second -le ($state.Best + 1.0)) {
+        return @()
+    }
+
+    if ($state.Best -gt 0 -and $state.Second -lt ($state.Best * 1.5)) {
+        return @()
+    }
+
+    $result = [System.Collections.Generic.List[object]]::new()
+
+    for ($windowIndex = 0; $windowIndex -lt $Windows.Count; $windowIndex++) {
+        $definitionIndex = [int]$state.BestAssignment[$windowIndex]
+        $pairCost = [double]$state.BestPairs[$windowIndex]
+
+        if ($pairCost -gt $thresholds[$definitionIndex]) {
+            return @()
+        }
+
+        $result.Add([pscustomobject]@{
+            WindowId = [string]$Definitions[$definitionIndex].id
+            Hwnd     = [long]$Windows[$windowIndex].hwnd
+            Title    = [string]$Windows[$windowIndex].title
+            Cost     = $pairCost
+        }) | Out-Null
+    }
+
+    return @($result.ToArray())
+}
+
 function Resolve-DevWSManagedWindowSelection {
     param(
         [Parameter(Mandatory)]
@@ -772,7 +1053,10 @@ function Resolve-DevWSManagedWindowSelection {
         [Parameter(Mandatory)]
         [string]$ItemId,
         [Parameter(Mandatory)]
-        $App
+        $App,
+        [AllowNull()]
+        $Placements = $null,
+        [switch]$AllowGeometryBootstrap
     )
 
     # Pure, fail-closed assignment of live windows to configured managed-window
@@ -782,6 +1066,9 @@ function Resolve-DevWSManagedWindowSelection {
     #   - an explicit titleMatch rule may claim exactly one eligible window;
     #   - a definition without a rule may claim exactly one still-unclaimed
     #     window only when it is the sole such definition;
+    #   - with -AllowGeometryBootstrap and no markers at all, a clear saved-
+    #     position assignment may identify windows; close or overlapping
+    #     positions resolve nothing;
     #   - enumeration order is never used, changing page titles never create a
     #     match, and any collision is reported as ambiguous;
     #   - a matching window carrying DevWS ownership is a conflict because a
@@ -827,6 +1114,13 @@ function Resolve-DevWSManagedWindowSelection {
             continue
         }
 
+        $managedIdentityError = [string](Get-DevWSProperty -Object $candidate -Name "managedIdentityError")
+
+        if (-not [string]::IsNullOrWhiteSpace($managedIdentityError)) {
+            $ownerErrors.Add("HWND $($candidate.hwnd) managed identity: $managedIdentityError") | Out-Null
+            continue
+        }
+
         $ownerKey = [string](Get-DevWSProperty -Object $candidate -Name "ownerKey")
 
         if (-not [string]::IsNullOrWhiteSpace($ownerKey)) {
@@ -853,24 +1147,96 @@ function Resolve-DevWSManagedWindowSelection {
     $claimed = [System.Collections.Generic.Dictionary[long, string]]::new()
     $ambiguousIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $missingIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $geometryByWindowId = @{}
+
+    $allDefinitionsUnmarked = (@($definitions | Where-Object {
+        $null -eq (Get-DevWSManagedWindowTitleMatch -Window $_)
+    }).Count -eq $definitions.Count)
+    $anyWindowIdentity = (@($matching | Where-Object {
+        [string](Get-DevWSProperty -Object $_ -Name "managedIdentityKey") -like "$targetKey/*"
+    }).Count -gt 0)
+
+    if ($AllowGeometryBootstrap -and $allDefinitionsUnmarked -and -not $anyWindowIdentity) {
+        $geometryWindows = @($matching | Where-Object {
+            [string]::IsNullOrWhiteSpace([string](Get-DevWSProperty -Object $_ -Name "managedIdentityKey"))
+        })
+
+        foreach ($assignment in @(Get-DevWSManagedWindowGeometryAssignments `
+            -Definitions $definitions `
+            -Windows $geometryWindows `
+            -App $App `
+            -Placements $Placements)) {
+            $geometryByWindowId[[string]$assignment.WindowId] = $assignment
+        }
+    }
 
     foreach ($definition in $definitions) {
         $windowId = [string]$definition.id
         $name = [string]$definition.name
         $rule = Get-DevWSManagedWindowTitleMatch -Window $definition
         $record = [pscustomobject][ordered]@{
-            WindowId   = $windowId
-            Name       = $name
-            Status     = "missing"
-            Hwnd       = [long]0
-            Title      = ""
-            TitleMatch = $rule
-            Message    = $null
+            WindowId          = $windowId
+            Name              = $name
+            Status            = "missing"
+            Hwnd              = [long]0
+            Title             = ""
+            TitleMatch        = $rule
+            Message           = $null
+            GeometryBootstrap = $false
+            ManagedIdentityKey = ""
         }
 
-        if ($null -ne $rule) {
+        $identityKey = "$targetKey/$windowId"
+        $identityMatches = @($matching | Where-Object {
+            [string](Get-DevWSProperty -Object $_ -Name "managedIdentityKey") -ieq $identityKey
+        })
+        $geometry = $geometryByWindowId[$windowId]
+
+        if ($null -ne $geometry) {
+            $hwnd = [long]$geometry.Hwnd
+
+            if (-not $claimed.ContainsKey($hwnd)) {
+                $record.Status = "resolved"
+                $record.Hwnd = $hwnd
+                $record.Title = [string]$geometry.Title
+                $record.GeometryBootstrap = $true
+                $claimed[$hwnd] = $windowId
+            }
+            else {
+                $record.Status = "ambiguous"
+                $record.Message = "Window $hwnd is already claimed by managed window '$($claimed[$hwnd])'."
+                $ambiguousIds.Add($windowId) | Out-Null
+                $ambiguousIds.Add([string]$claimed[$hwnd]) | Out-Null
+            }
+        }
+        elseif ($identityMatches.Count -eq 1) {
+            $hwnd = [long]$identityMatches[0].hwnd
+
+            if (-not $claimed.ContainsKey($hwnd)) {
+                $record.Status = "resolved"
+                $record.Hwnd = $hwnd
+                $record.Title = [string]$identityMatches[0].title
+                $record.ManagedIdentityKey = $identityKey
+                $claimed[$hwnd] = $windowId
+            }
+            else {
+                $record.Status = "ambiguous"
+                $record.Message = "Window $hwnd is already claimed by managed window '$($claimed[$hwnd])'."
+                $ambiguousIds.Add($windowId) | Out-Null
+                $ambiguousIds.Add([string]$claimed[$hwnd]) | Out-Null
+            }
+        }
+        elseif ($identityMatches.Count -gt 1) {
+            $record.Status = "ambiguous"
+            $record.Message = "Managed-window identity matched $($identityMatches.Count) windows; no window was chosen."
+            $ambiguousIds.Add($windowId) | Out-Null
+        }
+        elseif ($null -ne $rule) {
             $titleMatches = @($matching | Where-Object {
-                Test-DevWSManagedWindowTitleMatch -Title ([string]$_.title) -Rule $rule
+                $candidateIdentity = [string](Get-DevWSProperty -Object $_ -Name "managedIdentityKey")
+
+                (([string]::IsNullOrWhiteSpace($candidateIdentity) -or $candidateIdentity -ieq $identityKey)) -and
+                (Test-DevWSManagedWindowTitleMatch -Title ([string]$_.title) -Rule $rule)
             })
 
             if ($titleMatches.Count -gt 1) {
@@ -891,6 +1257,7 @@ function Resolve-DevWSManagedWindowSelection {
                     $record.Status = "resolved"
                     $record.Hwnd = $hwnd
                     $record.Title = [string]$titleMatches[0].title
+                    $record.ManagedIdentityKey = [string](Get-DevWSProperty -Object $titleMatches[0] -Name "managedIdentityKey")
                     $claimed[$hwnd] = $windowId
                 }
             }
@@ -910,7 +1277,10 @@ function Resolve-DevWSManagedWindowSelection {
     })
 
     if ($unmarked.Count -gt 0) {
-        $unclaimed = @($matching | Where-Object { -not $claimed.ContainsKey([long]$_.hwnd) })
+        $unclaimed = @($matching | Where-Object {
+            -not $claimed.ContainsKey([long]$_.hwnd) -and
+            [string]::IsNullOrWhiteSpace([string](Get-DevWSProperty -Object $_ -Name "managedIdentityKey"))
+        })
 
         if ($unmarked.Count -eq 1 -and $unclaimed.Count -eq 1) {
             $windowId = [string]$unmarked[0].id

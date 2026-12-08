@@ -254,6 +254,19 @@ rectangle and is never moved.
   nothing;
 - enumeration order and changing page titles are never identity inputs.
 
+A resolved child receives a scoped Win32 property (`DevWS.AppWindow.<hash>` of set/item/window)
+for the lifetime of that live window. Capture and launch attach it, and later observations use it
+before any marker or remainder rule, so page-title changes and application-driven window reordering
+cannot move an already-identified window to another definition. The property is evidence only: it
+never owns the window and disappears with it.
+
+Title markers remain the preferred cross-restart identity and are compatible with existing
+window-title extensions (for example Window Titler). When all definitions of a multi-window
+application are unmarked, launch may bootstrap identities from a clear one-to-one match between
+each live window and its saved rectangle. Every pair must be close and the best assignment must be
+clearly better than the next; overlapping or indistinct windows stay unresolved and launch refuses
+instead of guessing. The editor warns when a multi-window application has no persistent markers.
+
 Launch reuses resolved children and moves each to its own placement. A missing child is created
 at most once through `newWindowArgs`, after a bounded settle period when the application was
 just launched, so Firefox session restore is not duplicated. Creation, reuse, focus and status
@@ -377,6 +390,12 @@ into a user-writable location. Each capture is an exclusive, per-operation publi
 a high-integrity identity stamped by the writer; the user-integrity reader consumes only
 its own completed operation, verifies the identity under a held handle, and never deletes
 or repairs privileged artefacts.
+
+Terminal identity is observed by the High broker for both the capture preview and the save
+decision. The reviewed HWND/PID must agree with the durable runtime state and the live UI
+Automation identity; a duplicate or mismatched terminal is reported as ambiguous and the save
+refuses without writing. The Medium editor never needs to traverse an elevated Windows Terminal
+UI Automation tree itself.
 
 `ws save` additionally persists the reliable tracked working directory and active tab of
 each managed terminal, each resolved independently per configured tab. Unavailable

@@ -676,6 +676,57 @@ function Get-EditorWarnings {
         }) | Out-Null
     }
 
+    $managedGroups = @(
+        $Model.Items |
+            Where-Object {
+                [string](Get-DevWSProperty -Object $_ -Name "WindowHandling") -eq 'managedWindow' -and
+                -not [string]::IsNullOrWhiteSpace([string](Get-DevWSProperty -Object $_ -Name "ManagedParentId"))
+            } |
+            Group-Object { [string](Get-DevWSProperty -Object $_ -Name "ManagedParentId") }
+    )
+
+    foreach ($group in $managedGroups) {
+        if ([int]$group.Count -lt 2) {
+            continue
+        }
+
+        $unmarked = @($group.Group | Where-Object {
+            $rule = Get-DevWSProperty -Object $_ -Name "TitleMatch"
+
+            $null -eq $rule -or
+            [string]::IsNullOrWhiteSpace([string](Get-DevWSProperty -Object $rule -Name "value"))
+        })
+
+        if ($unmarked.Count -eq 0) {
+            continue
+        }
+
+        $parentId = [string]$group.Name
+        $id = "managed-window-identity|$SetId|$parentId"
+
+        if (-not $seen.Add($id)) {
+            continue
+        }
+
+        $warnings.Add([pscustomobject][ordered]@{
+            id                      = $id
+            code                    = 'managed-window-identity'
+            message                 = "Managed windows for '$parentId' have no persistent title marker. DevWS can only match them by saved position; a moved or overlapping window will make launch refuse instead of guessing. Set a unique title marker per window (for example with the Window Titler extension) and capture again."
+            requiresAcknowledgement = $false
+            details                 = [pscustomobject][ordered]@{
+                setId           = $SetId
+                itemId          = $parentId
+                profileId       = $null
+                identity        = $null
+                instance        = $null
+                reason          = 'managed-window-identity'
+                relativeStatus  = $null
+                placementStatus = $null
+                placementReason = $null
+            }
+        }) | Out-Null
+    }
+
     return @($warnings.ToArray())
 }
 

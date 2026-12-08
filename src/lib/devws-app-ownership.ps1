@@ -356,3 +356,185 @@ function Get-DevWSAppOwnership {
 
     return (Get-DevWSAppOwnershipFromDescriptors -Hwnd $Hwnd -Descriptors $descriptors)
 }
+
+# ---------------------------------------------------------------------------
+# Managed app-window identity
+# ---------------------------------------------------------------------------
+#
+# Terminal identity is persisted in the protected runtime state. Application
+# windows (in shared multi-window applications) need an
+# identity attached to the exact HWND instead of PID or enumeration order.
+# The property is scoped by set/item/window and survives for the window's
+# lifetime, including application-driven moves and title changes. It is
+# read-only evidence for preview/launch; a durable title marker is still the
+# cross-restart identity for browsers.
+
+function Get-DevWSManagedWindowIdentityPropertyName {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$SetId,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$ItemId,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$WindowId
+    )
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes((("$SetId/$ItemId/$WindowId").ToLowerInvariant()))
+        $hash = $sha.ComputeHash($bytes)
+        $hex = -join @($hash[0..11] | ForEach-Object { $_.ToString("x2") })
+        return "DevWS.AppWindow.$hex"
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
+function Set-DevWSManagedWindowIdentity {
+    param(
+        [Parameter(Mandatory)][long]$Hwnd,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$SetId,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$ItemId,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$WindowId
+    )
+
+    $propertyName = Get-DevWSManagedWindowIdentityPropertyName -SetId $SetId -ItemId $ItemId -WindowId $WindowId
+    Initialize-DevWSAppOwnershipNative
+
+    if ($Hwnd -le 0) {
+        throw "Cannot set managed-window identity '$propertyName': HWND $Hwnd is not a valid window handle."
+    }
+
+    $handle = [IntPtr]$Hwnd
+
+    if (-not [DevWSAppOwnershipNative]::IsWindow($handle)) {
+        throw "Cannot set managed-window identity '$propertyName': HWND $Hwnd no longer exists."
+    }
+
+    if (-not [DevWSAppOwnershipNative]::SetPropW($handle, $propertyName, $script:DevWSAppOwnershipSentinel)) {
+        $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        $text = Get-DevWSAppOwnershipWin32ErrorText -Code $code
+        throw "Could not set managed-window identity '$propertyName' on HWND $Hwnd (Win32 error ${code}: $text)."
+    }
+
+    $readBack = [DevWSAppOwnershipNative]::GetPropW($handle, $propertyName)
+
+    if (([long]$readBack) -ne ([long]$script:DevWSAppOwnershipSentinel)) {
+        $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        $text = Get-DevWSAppOwnershipWin32ErrorText -Code $code
+        throw "Managed-window identity '$propertyName' was not verified on HWND $Hwnd after SetPropW (Win32 error ${code}: $text)."
+    }
+
+    return $propertyName
+}
+
+function Remove-DevWSManagedWindowIdentity {
+    param(
+        [Parameter(Mandatory)][long]$Hwnd,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$SetId,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$ItemId,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$WindowId
+    )
+
+    $propertyName = Get-DevWSManagedWindowIdentityPropertyName -SetId $SetId -ItemId $ItemId -WindowId $WindowId
+
+    if ($Hwnd -le 0) { return $false }
+
+    Initialize-DevWSAppOwnershipNative
+    $handle = [IntPtr]$Hwnd
+
+    if (-not [DevWSAppOwnershipNative]::IsWindow($handle)) { return $false }
+
+    $existing = [DevWSAppOwnershipNative]::GetPropW($handle, $propertyName)
+
+    if (([long]$existing) -eq 0) { return $false }
+
+    $removed = [DevWSAppOwnershipNative]::RemovePropW($handle, $propertyName)
+
+    if (([long]$removed) -eq 0) {
+        $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+
+        if ($code -eq 1400) { return $false }
+
+        $text = Get-DevWSAppOwnershipWin32ErrorText -Code $code
+        throw "Could not remove managed-window identity '$propertyName' from HWND $Hwnd (Win32 error ${code}: $text)."
+    }
+
+    return $true
+}
+
+function Get-DevWSManagedWindowIdentityDescriptors {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]]$Candidates
+    )
+
+    $descriptors = [System.Collections.Generic.List[object]]::new()
+    $seenNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+
+    foreach ($candidate in @($Candidates)) {
+        if ($null -eq $candidate) { continue }
+
+        $setId = [string](Get-DevWSProperty -Object $candidate -Name "SetId")
+        $itemId = [string](Get-DevWSProperty -Object $candidate -Name "ItemId")
+        $windowId = [string](Get-DevWSProperty -Object $candidate -Name "WindowId")
+
+        if ([string]::IsNullOrWhiteSpace($setId) -or
+            [string]::IsNullOrWhiteSpace($itemId) -or
+            [string]::IsNullOrWhiteSpace($windowId)) {
+            continue
+        }
+
+        $propertyName = Get-DevWSManagedWindowIdentityPropertyName -SetId $setId -ItemId $itemId -WindowId $windowId
+
+        if (-not $seenNames.Add($propertyName)) { continue }
+
+        $descriptors.Add([pscustomobject]@{
+            SetId        = $setId
+            ItemId       = $itemId
+            WindowId     = $windowId
+            PropertyName = $propertyName
+        }) | Out-Null
+    }
+
+    return $descriptors.ToArray()
+}
+
+function Get-DevWSManagedWindowIdentityFromDescriptors {
+    param(
+        [Parameter(Mandatory)][long]$Hwnd,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Descriptors
+    )
+
+    if ($Hwnd -le 0) { return $null }
+
+    Initialize-DevWSAppOwnershipNative
+    $handle = [IntPtr]$Hwnd
+
+    if (-not [DevWSAppOwnershipNative]::IsWindow($handle)) { return $null }
+
+    $found = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($entry in @($Descriptors)) {
+        $value = [DevWSAppOwnershipNative]::GetPropW($handle, $entry.PropertyName)
+
+        if (([long]$value) -ne 0) {
+            $found.Add($entry) | Out-Null
+        }
+    }
+
+    if ($found.Count -eq 0) { return $null }
+
+    if ($found.Count -gt 1) {
+        $names = @($found | ForEach-Object { $_.PropertyName }) -join ", "
+        throw "HWND $Hwnd carries multiple DevWS managed-window identity properties ($names). Refusing to guess an owner."
+    }
+
+    return [pscustomobject]@{
+        SetId        = [string]$found[0].SetId
+        ItemId       = [string]$found[0].ItemId
+        WindowId     = [string]$found[0].WindowId
+        PropertyName = [string]$found[0].PropertyName
+        Hwnd         = $Hwnd
+    }
+}

@@ -1921,9 +1921,12 @@ function Complete-DevWSTerminalLaunchPlan {
             }
 
             $recordWindowRuntimeId = if ($null -ne $record.PSObject.Properties["WindowRuntimeId"]) { [string]$record.WindowRuntimeId } else { "" }
-            $recordTabRuntimeIds = if ($null -ne $record.PSObject.Properties["TabRuntimeIds"]) { @($record.TabRuntimeIds) } else { @() }
+            $recordTabRuntimeIds = @()
+            if ($null -ne $record.PSObject.Properties["TabRuntimeIds"] -and $null -ne $record.TabRuntimeIds) {
+                $recordTabRuntimeIds = @($record.TabRuntimeIds)
+            }
             $activeTabIndex = [int]$record.ActiveTab
-            $activeTabRuntimeId = if (@($recordTabRuntimeIds).Count -gt $activeTabIndex) { [string]$recordTabRuntimeIds[$activeTabIndex] } else { "" }
+            $activeTabRuntimeId = if ($recordTabRuntimeIds.Count -gt $activeTabIndex) { [string]$recordTabRuntimeIds[$activeTabIndex] } else { "" }
 
             if (-not [string]::IsNullOrWhiteSpace($activeTabRuntimeId)) {
                 [void](Select-DevWSTabByRuntimeIdFromHwnd `
@@ -2022,7 +2025,10 @@ function Complete-DevWSTerminalLaunchPlan {
                 $kickProcessId = if ($null -ne $kick.PSObject.Properties["ProcessId"]) { [int]$kick.ProcessId } else { 0 }
                 $kickProcessStart = if ($null -ne $kick.PSObject.Properties["ProcessStartTimeUtc"]) { [string]$kick.ProcessStartTimeUtc } else { "" }
                 $kickWindowRuntimeId = if ($null -ne $kick.PSObject.Properties["WindowRuntimeId"]) { [string]$kick.WindowRuntimeId } else { "" }
-                $kickTabRuntimeIds = if ($null -ne $kick.PSObject.Properties["TabRuntimeIds"]) { @($kick.TabRuntimeIds) } else { @() }
+                $kickTabRuntimeIds = @()
+                if ($null -ne $kick.PSObject.Properties["TabRuntimeIds"] -and $null -ne $kick.TabRuntimeIds) {
+                    $kickTabRuntimeIds = @($kick.TabRuntimeIds)
+                }
 
                 if (-not (Test-DevWSWindowHwnd -Hwnd $hwnd) -or
                     -not (Test-DevWSTerminalTopLevelHwnd -Hwnd $hwnd) -or
@@ -2072,7 +2078,10 @@ function Complete-DevWSTerminalLaunchPlan {
 
                     # Keep the creation-time configured-order mapping. A later
                     # visual reorder must not renumber configured tabs.
-                    $kickTabRuntimeIds = @($creationMapping.Mapping)
+                    $kickTabRuntimeIds = @()
+                    if ($null -ne $creationMapping -and $null -ne $creationMapping.Mapping) {
+                        $kickTabRuntimeIds = @($creationMapping.Mapping)
+                    }
                 }
                 else {
                     $read = Read-DevWSTerminalHwndTabs -Hwnd $hwnd
@@ -2088,11 +2097,13 @@ function Complete-DevWSTerminalLaunchPlan {
                         Move-DevWSWindowHwnd -Hwnd $hwnd -Layout $record.Layout -Context "terminal '$ref' ($windowId)"
                     }
 
-                    if (@($kickTabRuntimeIds).Count -gt [int]$record.ActiveTab -and
-                        -not [string]::IsNullOrWhiteSpace([string]$kickTabRuntimeIds[[int]$record.ActiveTab])) {
+                    $kickActiveTabIndex = [int]$record.ActiveTab
+                    $kickActiveRuntimeId = if ($kickTabRuntimeIds.Count -gt $kickActiveTabIndex) { [string]$kickTabRuntimeIds[$kickActiveTabIndex] } else { "" }
+
+                    if (-not [string]::IsNullOrWhiteSpace($kickActiveRuntimeId)) {
                         [void](Select-DevWSTabByRuntimeIdFromHwnd `
                             -Hwnd $hwnd `
-                            -RuntimeId ([string]$kickTabRuntimeIds[[int]$record.ActiveTab]) `
+                            -RuntimeId $kickActiveRuntimeId `
                             -Context "terminal '$ref' ($windowId)")
                     }
                     else {
