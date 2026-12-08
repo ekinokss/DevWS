@@ -1001,11 +1001,27 @@ function Invoke-DevWSElevatedBrokerTerminalIdentities {
 
     $records = [System.Collections.Generic.List[object]]::new()
 
+    $readRefValue = {
+        param($Ref, [string]$Name)
+
+        if ($null -eq $Ref) { return $null }
+
+        if ($Ref -is [System.Collections.IDictionary]) {
+            foreach ($key in @($Ref.Keys)) {
+                if ([string]$key -ieq $Name) { return $Ref[$key] }
+            }
+
+            return $null
+        }
+
+        return (Get-DevWSProperty -Object $Ref -Name $Name)
+    }
+
     foreach ($ref in @($TerminalRefs)) {
         if ($null -eq $ref) { continue }
 
-        $id = [string](Get-DevWSProperty -Object $ref -Name "id")
-        $windowId = [string](Get-DevWSProperty -Object $ref -Name "windowId")
+        $id = [string](& $readRefValue $ref "id")
+        $windowId = [string](& $readRefValue $ref "windowId")
 
         if ([string]::IsNullOrWhiteSpace($id) -or [string]::IsNullOrWhiteSpace($windowId)) { continue }
 
@@ -1013,14 +1029,14 @@ function Invoke-DevWSElevatedBrokerTerminalIdentities {
             id       = $id
             windowId = $windowId
         }
-        $hwnd = [string](Get-DevWSProperty -Object $ref -Name "hwnd")
+        $hwnd = [string](& $readRefValue $ref "hwnd")
         $pidValue = 0
 
         if (-not [string]::IsNullOrWhiteSpace($hwnd)) {
             $record.hwnd = $hwnd
         }
 
-        if ([int]::TryParse([string](Get-DevWSProperty -Object $ref -Name "pid"), [ref]$pidValue) -and $pidValue -gt 0) {
+        if ([int]::TryParse([string](& $readRefValue $ref "pid"), [ref]$pidValue) -and $pidValue -gt 0) {
             $record.pid = [int]$pidValue
         }
 
