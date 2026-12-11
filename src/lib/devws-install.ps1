@@ -442,6 +442,12 @@ function Get-DevWSPrivilegedMissingFiles {
         }
     }
 
+    $launcherPath = Get-DevWSPwshLauncherPath -PrivilegedRoot $PrivilegedRoot
+
+    if (-not (Test-DevWSTrustedLauncherPath -Path $launcherPath -PrivilegedRoot $PrivilegedRoot)) {
+        $missing.Add($launcherPath) | Out-Null
+    }
+
     return $missing.ToArray()
 }
 
@@ -640,6 +646,102 @@ function Get-DevWSInstalledNativeDllPath {
     )
 
     return (Join-Path $InstallRoot "app\native\DevWS.Native.dll")
+}
+
+function Install-DevWSPwshLauncher {
+    # Compiles the stable scheduled-task launcher from tracked C# source into
+    # the administrator-protected privileged bin directory. The launcher
+    # resolves the current trusted PowerShell 7+ installation at execution
+    # time, so task definitions never carry a package-version path.
+    param(
+        [Parameter(Mandatory)]
+        [string]$RepoRoot,
+        [Parameter(Mandatory)]
+        [string]$PrivilegedRoot
+    )
+
+    $sourcePath = Join-Path $RepoRoot "src\launcher\devws-pwsh-launcher.cs"
+
+    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+        throw "The privileged PowerShell launcher source is missing: $sourcePath"
+    }
+
+    $frameworkRoot = Join-Path ([Environment]::GetFolderPath('Windows')) "Microsoft.NET\Framework64\v4.0.30319"
+    $compiler = Join-Path $frameworkRoot "csc.exe"
+
+    if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+        throw "The .NET Framework C# compiler is missing at '$compiler'; the stable privileged launcher cannot be built. Run install.ps1 on a supported Windows installation."
+    }
+
+    $binRoot = Join-Path $PrivilegedRoot "bin"
+
+    if (-not (Test-Path -LiteralPath $binRoot -PathType Container)) {
+        New-Item -ItemType Directory -Path $binRoot -Force | Out-Null
+    }
+
+    $target = Get-DevWSPwshLauncherPath -PrivilegedRoot $PrivilegedRoot
+    $candidate = "$target.candidate-" + [guid]::NewGuid().ToString("N") + ".exe"
+
+    try {
+        $arguments = @(
+            "/nologo",
+            "/target:exe",
+            "/optimize+",
+            "/platform:anycpu",
+            "/out:$candidate",
+            "/reference:System.dll",
+            "/reference:System.Core.dll",
+            $sourcePath
+        )
+
+        & $compiler @arguments 2>&1 | Out-Null
+
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            throw "The stable privileged PowerShell launcher failed to compile (csc exit $LASTEXITCODE)."
+        }
+
+        # A running broker keeps the current launcher image mapped. Windows
+        # refuses to overwrite or delete a running executable, but it allows the
+        # file to be renamed. Move the current launcher aside first, so an
+        # update never requires stopping the broker; stale copies are removed on
+        # a later install once their process has exited.
+        foreach ($stale in @(Get-ChildItem -LiteralPath $binRoot -Filter "DevWS.PwshLauncher.exe.previous-*" -File -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction SilentlyContinue
+        }
+
+        if (Test-Path -LiteralPath $target -PathType Leaf) {
+            $previous = "$target.previous-" + [guid]::NewGuid().ToString("N")
+
+            [System.IO.File]::Move($target, $previous)
+
+            try {
+                [System.IO.File]::Move($candidate, $target)
+            }
+            catch {
+                if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+                    [System.IO.File]::Move($previous, $target)
+                }
+
+                throw
+            }
+
+            Remove-Item -LiteralPath $previous -Force -ErrorAction SilentlyContinue
+        }
+        else {
+            [System.IO.File]::Move($candidate, $target, $true)
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if (-not (Test-DevWSTrustedLauncherPath -Path $target -PrivilegedRoot $PrivilegedRoot)) {
+        throw "The privileged PowerShell launcher was installed but failed trust validation: $target"
+    }
+
+    return $target
 }
 
 function Test-DevWSNativeAssemblyBytes {
@@ -2968,11 +3070,12 @@ function New-DevWSInstallMetadata {
         }
         privileged  = [pscustomobject][ordered]@{
             # Additive Security Phase 1 layout record: the administrator-
-            # protected privileged root and the absolute trusted PowerShell
-            # executable recorded at install time. Absent in legacy metadata
-            # (treated as an unmigrated installation).
+            # protected privileged root, the trusted PowerShell executable
+            # observed at install time, and the stable launcher the tasks use.
+            # Absent in legacy metadata (treated as an unmigrated installation).
             root           = ""
             powerShellPath = ""
+            launcherPath   = ""
         }
     }
 }
@@ -3039,6 +3142,7 @@ function Read-DevWSInstallMetadata {
     if ($null -ne $privilegedProperty -and $null -ne $privilegedProperty.Value) {
         $privilegedRootProperty = Get-DevWSNamedProperty -Object $privilegedProperty.Value -Name "root"
         $privilegedPowerShellProperty = Get-DevWSNamedProperty -Object $privilegedProperty.Value -Name "powerShellPath"
+        $privilegedLauncherProperty = Get-DevWSNamedProperty -Object $privilegedProperty.Value -Name "launcherPath"
 
         if ($null -ne $privilegedRootProperty) {
             $metadata.privileged.root = [string]$privilegedRootProperty.Value
@@ -3046,6 +3150,10 @@ function Read-DevWSInstallMetadata {
 
         if ($null -ne $privilegedPowerShellProperty) {
             $metadata.privileged.powerShellPath = [string]$privilegedPowerShellProperty.Value
+        }
+
+        if ($null -ne $privilegedLauncherProperty) {
+            $metadata.privileged.launcherPath = [string]$privilegedLauncherProperty.Value
         }
     }
 
@@ -3084,22 +3192,24 @@ function Save-DevWSInstallMetadata {
 
 function Get-DevWSScheduledTaskSpecs {
     # Every spec carries the worker path inside the administrator-protected
-    # privileged root and the exact absolute trusted PowerShell executable
-    # recorded at install time (Public Security Phase 1). -InstallRoot is kept
-    # for caller compatibility; workers never resolve from it any more.
+    # privileged root and the stable launcher path. The launcher resolves the
+    # current trusted PowerShell 7+ installation at execution time, so a
+    # PowerShell package update does not invalidate any task definition.
+    # -InstallRoot is kept for caller compatibility; workers never resolve
+    # from it any more.
     param(
         [Parameter(Mandatory)]
         [string]$InstallRoot,
         [string]$PrivilegedRoot,
-        [string]$PowerShellPath
+        [string]$LauncherPath
     )
 
     if ([string]::IsNullOrWhiteSpace($PrivilegedRoot)) {
         $PrivilegedRoot = Get-DevWSPrivilegedInstallRoot
     }
 
-    if ([string]::IsNullOrWhiteSpace($PowerShellPath)) {
-        $PowerShellPath = Resolve-DevWSTrustedPowerShellPath
+    if ([string]::IsNullOrWhiteSpace($LauncherPath)) {
+        $LauncherPath = Get-DevWSPwshLauncherPath -PrivilegedRoot $PrivilegedRoot
     }
 
     $workerDir = Join-Path $PrivilegedRoot "workers"
@@ -3108,22 +3218,22 @@ function Get-DevWSScheduledTaskSpecs {
         [pscustomobject]@{
             TaskName       = "DevWorkspace-ElevatedHelper"
             Worker         = Join-Path $workerDir "elevated.ps1"
-            PowerShellPath = $PowerShellPath
+            LauncherPath   = $LauncherPath
         },
         [pscustomobject]@{
             TaskName       = "DevWorkspace-ElevatedCapture"
             Worker         = Join-Path $workerDir "elevated-capture.ps1"
-            PowerShellPath = $PowerShellPath
+            LauncherPath   = $LauncherPath
         },
         [pscustomobject]@{
             TaskName       = "DevWorkspace-ElevatedFocus"
             Worker         = Join-Path $workerDir "elevated-focus.ps1"
-            PowerShellPath = $PowerShellPath
+            LauncherPath   = $LauncherPath
         },
         [pscustomobject]@{
             TaskName       = "DevWorkspace-ElevatedReset"
             Worker         = Join-Path $workerDir "elevated-reset.ps1"
-            PowerShellPath = $PowerShellPath
+            LauncherPath   = $LauncherPath
         },
         [pscustomobject]@{
             # Stage 2 persistent elevated broker: highest/Interactive/current
@@ -3131,7 +3241,7 @@ function Get-DevWSScheduledTaskSpecs {
             # restarted on failure, started at logon and on demand.
             TaskName                  = "DevWorkspace-ElevatedBroker"
             Worker                    = Join-Path $workerDir "elevated-broker.ps1"
-            PowerShellPath            = $PowerShellPath
+            LauncherPath              = $LauncherPath
             LogonTrigger              = $true
             ExecutionTimeLimitZero    = $true
             AllowBattery              = $true
@@ -3143,9 +3253,20 @@ function Get-DevWSScheduledTaskSpecs {
 }
 
 function Get-DevWSScheduledTaskActionArguments {
-    # Single owner of the managed worker action argument string. The task
-    # definition builder and the -RepairTasks ownership predicate must agree
-    # exactly, so both derive the string here rather than repeating a literal.
+    # Single owner of the managed worker action argument string. The stable
+    # launcher adds -NoProfile/-WindowStyle Hidden/-File itself; the task only
+    # names the protected worker script.
+    param(
+        [Parameter(Mandatory)]
+        $Spec
+    )
+
+    return "`"$($Spec.Worker)`""
+}
+
+function Get-DevWSLegacyScheduledTaskActionArguments {
+    # Historical task action used while tasks referenced a versioned pwsh.exe.
+    # -RepairTasks accepts this shape only to migrate it safely.
     param(
         [Parameter(Mandatory)]
         $Spec
@@ -3160,14 +3281,18 @@ function New-DevWSScheduledTaskDefinition {
         $Spec
     )
 
-    $powerShellPath = [string]$Spec.PowerShellPath
+    $launcherPath = [string]$Spec.LauncherPath
 
-    if ([string]::IsNullOrWhiteSpace($powerShellPath)) {
-        throw "The scheduled-task spec for '$($Spec.TaskName)' is missing the trusted absolute PowerShell path (Public Security Phase 1 forbids bare 'pwsh.exe' in privileged task actions)."
+    if ([string]::IsNullOrWhiteSpace($launcherPath)) {
+        throw "The scheduled-task spec for '$($Spec.TaskName)' is missing the stable launcher path."
+    }
+
+    if (-not (Test-DevWSTrustedLauncherPath -Path $launcherPath -PrivilegedRoot (Split-Path -Parent (Split-Path -Parent $launcherPath)))) {
+        throw "The scheduled-task spec for '$($Spec.TaskName)' does not reference a trusted administrator-protected DevWS launcher: '$launcherPath'."
     }
 
     $action = New-ScheduledTaskAction `
-        -Execute $powerShellPath `
+        -Execute $launcherPath `
         -Argument (Get-DevWSScheduledTaskActionArguments -Spec $Spec)
 
     $principal = New-ScheduledTaskPrincipal `
@@ -3308,16 +3433,18 @@ function Install-DevWSScheduledTasks {
 # Managed-task PowerShell repair (install.ps1 -RepairTasks)
 # ---------------------------------------------------------------------------
 #
-# A packaged (MSIX / Microsoft Store) PowerShell installation lives in a
-# version-stamped directory. When the package updates, the directory recorded in
-# the five managed task actions disappears and elevated operations stop working.
+# A historical packaged (MSIX / Microsoft Store) PowerShell installation lived
+# in a version-stamped directory. When the package updated, the directory
+# recorded in the five managed task actions disappeared and elevated operations
+# stopped working.
 #
-# -RepairTasks narrows that recovery to the only state that went stale: the
-# interpreter binding in the managed task declarations and the recorded trusted
-# PowerShell path. It deliberately does NOT make interpreter resolution dynamic:
-# the tasks keep an absolute trusted pwsh.exe, and worker authentication keeps
-# deriving the expected executable and argv from the administrator-controlled
-# declaration (Get-DevWSWorkerKindExpectation).
+# Current installs execute the stable administrator-protected launcher, which
+# resolves the trusted PowerShell 7+ installation at run time, so package updates
+# no longer invalidate the tasks. -RepairTasks remains for installations (and
+# interrupted upgrades) whose task actions still carry a versioned pwsh.exe: it
+# narrows recovery to the managed task declarations and their recorded launcher
+# path, migrates them through the same canonical definition builder, and never
+# reloads the rest of the product.
 
 function Get-DevWSRootScheduledTaskXml {
     # Exact root-folder definition read through the Task Scheduler COM service,
@@ -3389,7 +3516,8 @@ function Get-DevWSScheduledTaskShapeAssessment {
         [Parameter(Mandatory)]
         $Spec,
         [Parameter(Mandatory)]
-        [string]$DefinitionXml
+        [string]$DefinitionXml,
+        [switch]$AllowLegacyPowerShellAction
     )
 
     $problems = [System.Collections.Generic.List[string]]::new()
@@ -3419,6 +3547,8 @@ function Get-DevWSScheduledTaskShapeAssessment {
     }
 
     $execute = ''
+    $arguments = ''
+    $newShape = $false
 
     $actions = @($document.SelectNodes('//t:Actions/t:Exec', $namespaces))
 
@@ -3429,6 +3559,19 @@ function Get-DevWSScheduledTaskShapeAssessment {
         $execute = Read-ShapeChild $actions[0] 'Command'
         $arguments = Read-ShapeChild $actions[0] 'Arguments'
         $expectedArguments = Get-DevWSScheduledTaskActionArguments -Spec $Spec
+        $legacyArguments = Get-DevWSLegacyScheduledTaskActionArguments -Spec $Spec
+        $expectedLauncher = [string]$Spec.LauncherPath
+        $newShape = $execute.Equals($expectedLauncher, [StringComparison]::OrdinalIgnoreCase) -and $arguments -ceq $expectedArguments
+        $legacyShape = (
+            $AllowLegacyPowerShellAction -and
+            -not [string]::IsNullOrWhiteSpace($execute) -and
+            [System.IO.Path]::IsPathRooted($execute) -and
+            (
+                (Split-Path -Leaf $execute) -ieq 'pwsh.exe' -or
+                (Split-Path -Leaf $execute) -ieq 'DevWS.PwshLauncher.exe'
+            ) -and
+            $arguments -ceq $legacyArguments
+        )
 
         if ([string]::IsNullOrWhiteSpace($execute)) {
             $problems.Add('the action has no executable')
@@ -3436,12 +3579,16 @@ function Get-DevWSScheduledTaskShapeAssessment {
         elseif (-not [System.IO.Path]::IsPathRooted($execute)) {
             $problems.Add("the action executable '$execute' is not an absolute path")
         }
-        elseif ((Split-Path -Leaf $execute) -ine 'pwsh.exe') {
-            $problems.Add("the action executable '$execute' is not pwsh.exe")
-        }
-
-        if ($arguments -cne $expectedArguments) {
-            $problems.Add('the action arguments do not match the managed worker invocation')
+        elseif (-not $newShape -and -not $legacyShape) {
+            if ((Split-Path -Leaf $execute) -ine 'DevWS.PwshLauncher.exe' -and (Split-Path -Leaf $execute) -ine 'pwsh.exe') {
+                $problems.Add("the action executable '$execute' is neither the stable DevWS launcher nor a repairable legacy pwsh.exe")
+            }
+            elseif ($arguments -cne $expectedArguments -and $arguments -cne $legacyArguments) {
+                $problems.Add('the action arguments do not match the managed worker invocation')
+            }
+            else {
+                $problems.Add("the action executable '$execute' is not the managed stable launcher '$expectedLauncher'")
+            }
         }
     }
 
@@ -3575,10 +3722,12 @@ function Get-DevWSScheduledTaskShapeAssessment {
     }
 
     return [pscustomobject]@{
-        TaskName = [string]$Spec.TaskName
-        Ok       = ($problems.Count -eq 0)
-        Execute  = $execute
-        Problems = $problems.ToArray()
+        TaskName            = [string]$Spec.TaskName
+        Ok                  = ($problems.Count -eq 0)
+        Execute             = $execute
+        Arguments           = $arguments
+        UsesStableLauncher  = $newShape
+        Problems            = $problems.ToArray()
     }
 }
 
@@ -3652,6 +3801,12 @@ function Get-DevWSTaskRepairPreflight {
         }
     }
 
+    $launcherPath = Get-DevWSPwshLauncherPath -PrivilegedRoot $PrivilegedRoot
+
+    if (-not (Test-DevWSTrustedLauncherPath -Path $launcherPath -PrivilegedRoot $PrivilegedRoot)) {
+        $errors.Add("the stable privileged PowerShell launcher '$launcherPath' is missing or untrusted; run install.ps1 (normal mode) before using -RepairTasks")
+    }
+
     return [pscustomobject]@{
         Ok     = ($errors.Count -eq 0)
         Errors = $errors.ToArray()
@@ -3692,24 +3847,23 @@ function Invoke-DevWSTaskPowerShellRepair {
     }
 
     $brokerTaskName = 'DevWorkspace-ElevatedBroker'
-    $targetPowerShell = [string]$TaskSpecs[0].PowerShellPath
+    $targetLauncher = [string]$TaskSpecs[0].LauncherPath
+    $privilegedRoot = Split-Path -Parent (Split-Path -Parent ([string]$TaskSpecs[0].Worker))
 
-    if ([string]::IsNullOrWhiteSpace($targetPowerShell)) {
-        throw 'Scheduled-task repair requires an absolute trusted PowerShell path.'
+    if ([string]::IsNullOrWhiteSpace($targetLauncher)) {
+        throw 'Scheduled-task repair requires the stable DevWS launcher path.'
     }
 
     foreach ($spec in $TaskSpecs) {
-        if (-not ([string]$spec.PowerShellPath).Equals($targetPowerShell, [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Every repair spec must use the same newly verified trusted PowerShell executable.'
+        if (-not ([string]$spec.LauncherPath).Equals($targetLauncher, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Every repair spec must use the same stable DevWS launcher.'
         }
     }
 
     # Defence in depth: even a mis-called transaction must never write a task
-    # action that the privileged-executable policy would reject. Bare names,
-    # user-profile app-execution aliases and untrusted roots are refused here,
-    # not only at the installer entry point.
-    if (-not (Test-DevWSTrustedExecutablePath -Path $targetPowerShell)) {
-        throw "The repair target '$targetPowerShell' is not a trusted absolute pwsh.exe under an administrator-protected root; bare names, user-profile aliases and untrusted roots are refused."
+    # action that the privileged-executable policy would reject.
+    if (-not (Test-DevWSTrustedLauncherPath -Path $targetLauncher -PrivilegedRoot $privilegedRoot)) {
+        throw "The repair target '$targetLauncher' is not an administrator-protected DevWS launcher under the privileged root; user-writable launchers are refused."
     }
 
     # --- 1. Capture + assess (read-only) -----------------------------------
@@ -3730,7 +3884,7 @@ function Invoke-DevWSTaskPowerShellRepair {
         }
 
         $snapshots[$name] = $xml
-        $assessment = Get-DevWSScheduledTaskShapeAssessment -Spec $spec -DefinitionXml $xml
+        $assessment = Get-DevWSScheduledTaskShapeAssessment -Spec $spec -DefinitionXml $xml -AllowLegacyPowerShellAction
         $assessments[$name] = $assessment
 
         if (-not $assessment.Ok) {
@@ -3748,23 +3902,23 @@ function Invoke-DevWSTaskPowerShellRepair {
 
     # --- 2. What actually needs to change ----------------------------------
     $stale = @($TaskSpecs | Where-Object {
-        -not ([string]$assessments[[string]$_.TaskName].Execute).Equals($targetPowerShell, [StringComparison]::OrdinalIgnoreCase)
+        -not [bool]$assessments[[string]$_.TaskName].UsesStableLauncher
     })
 
     $recordedPath = ''
 
-    if ($null -ne $Metadata.PSObject.Properties['privileged'] -and $null -ne $Metadata.privileged.PSObject.Properties['powerShellPath']) {
-        $recordedPath = [string]$Metadata.privileged.powerShellPath
+    if ($null -ne $Metadata.PSObject.Properties['privileged'] -and $null -ne $Metadata.privileged.PSObject.Properties['launcherPath']) {
+        $recordedPath = [string]$Metadata.privileged.launcherPath
     }
 
-    $metadataCurrent = $recordedPath.Equals($targetPowerShell, [StringComparison]::OrdinalIgnoreCase)
+    $metadataCurrent = $recordedPath.Equals($targetLauncher, [StringComparison]::OrdinalIgnoreCase)
 
     if ($stale.Count -eq 0 -and $metadataCurrent) {
         # Explicit successful no-op: nothing is rewritten.
         return [pscustomobject]@{
             Status           = 'current'
             ChangedTasks     = @()
-            PowerShellPath   = $targetPowerShell
+            PowerShellPath   = $targetLauncher
             PreviousPath     = $recordedPath
             MetadataUpdated  = $false
             BrokerWasRunning = $false
@@ -3818,13 +3972,13 @@ function Invoke-DevWSTaskPowerShellRepair {
                 throw "the re-registered task '$name' does not have the managed shape ($($verify.Problems -join '; '))"
             }
 
-            if (-not ([string]$verify.Execute).Equals($targetPowerShell, [StringComparison]::OrdinalIgnoreCase)) {
-                throw "the re-registered task '$name' still does not execute the repaired PowerShell path"
+            if (-not [bool]$verify.UsesStableLauncher) {
+                throw "the re-registered task '$name' still does not execute the stable DevWS launcher"
             }
         }
 
         if (-not $metadataCurrent) {
-            $Metadata.privileged.powerShellPath = $targetPowerShell
+            $Metadata.privileged.launcherPath = $targetLauncher
             & $Store.SaveMetadata $Metadata $MetadataPath | Out-Null
         }
     }
@@ -3868,7 +4022,7 @@ function Invoke-DevWSTaskPowerShellRepair {
             }
         }
 
-        $Metadata.privileged.powerShellPath = $recordedPath
+        $Metadata.privileged.launcherPath = $recordedPath
 
         if ($brokerWasRunning) {
             try {
@@ -3905,7 +4059,7 @@ function Invoke-DevWSTaskPowerShellRepair {
     return [pscustomobject]@{
         Status           = 'repaired'
         ChangedTasks     = @($changed)
-        PowerShellPath   = $targetPowerShell
+        PowerShellPath   = $targetLauncher
         PreviousPath     = $recordedPath
         MetadataUpdated  = (-not $metadataCurrent)
         BrokerWasRunning = $brokerWasRunning

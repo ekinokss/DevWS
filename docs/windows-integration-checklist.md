@@ -84,11 +84,14 @@ configuration.
 
 - [ ] Exactly five `DevWorkspace-*` tasks exist.
 - [ ] Each runs as the installing user, interactively, at the highest run level.
-- [ ] Each action uses an absolute trusted PowerShell path and a protected worker script.
+- [ ] Each action uses the administrator-protected stable launcher and a protected worker
+      script; no task contains a version-stamped PowerShell package path.
 - [ ] No task outside the five DevWS-managed tasks is read, created, modified or removed.
-- [ ] After a packaged PowerShell update, `install.ps1 -RepairTasks` rewrites all five task
-      actions to the new absolute interpreter while leaving every other managed property
-      intact, and `install.ps1 -HealthCheck` reports the executable check green again.
+- [ ] After a packaged PowerShell update, the existing task actions remain valid and the
+      launcher resolves the new trusted PowerShell installation without reinstallation.
+- [ ] A historical version-stamped binding is migrated by `install.ps1 -RepairTasks`;
+      `install.ps1 -HealthCheck` / `ws doctor` then reports the executable check green.
+- [ ] `ws doctor` names a missing task executable and the repair command.
 - [ ] `install.ps1 -RepairTasks` refuses, and changes nothing, when one managed task is
       missing or a same-named task has a foreign definition.
 

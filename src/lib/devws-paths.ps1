@@ -230,6 +230,12 @@ function Assert-DevWSPrivilegedRuntimeComplete {
         $missing.Add($dllPath) | Out-Null
     }
 
+    $launcherPath = Join-Path $Root "bin\DevWS.PwshLauncher.exe"
+
+    if (-not (Test-DevWSTrustedLauncherPath -Path $launcherPath -PrivilegedRoot $Root)) {
+        $missing.Add($launcherPath) | Out-Null
+    }
+
     if ($missing.Count -gt 0) {
         throw "The DevWS privileged runtime at '$Root' is incomplete; missing: $($missing -join ', '). Run install.ps1 to repair the protected runtime."
     }
@@ -2791,27 +2797,232 @@ function Resolve-DevWSTrustedWingetPath {
     return [string]$selected.Path
 }
 
+function Get-DevWSScheduledTaskLaunchReadiness {
+    # Fast, read-only preflight before any schtasks /run. A stale task action
+    # executable (classically a removed versioned PowerShell package path)
+    # otherwise causes a long pipe-connect wait before the caller learns that
+    # the task could never start.
+    param(
+        [Parameter(Mandatory)][string]$TaskName,
+        [string]$RepairHint = "run install.ps1 -RepairTasks from an elevated PowerShell 7 shell"
+    )
+
+    try {
+        $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    }
+    catch {
+        return [pscustomobject]@{
+            Ok      = $false
+            Execute = ""
+            Error   = "the scheduled task '$TaskName' is not installed; $RepairHint"
+        }
+    }
+
+    $execute = ""
+
+    if (@($task.Actions).Count -gt 0) {
+        $execute = [string]$task.Actions[0].Execute
+    }
+
+    if ([string]::IsNullOrWhiteSpace($execute)) {
+        return [pscustomobject]@{
+            Ok      = $false
+            Execute = ""
+            Error   = "the scheduled task '$TaskName' has no action executable; $RepairHint"
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $execute -PathType Leaf)) {
+        return [pscustomobject]@{
+            Ok      = $false
+            Execute = $execute
+            Error   = "the scheduled task '$TaskName' executes '$execute', which does not exist; $RepairHint"
+        }
+    }
+
+    try {
+        $null = Resolve-DevWSTrustedPowerShellPath
+    }
+    catch {
+        return [pscustomobject]@{
+            Ok      = $false
+            Execute = $execute
+            Error   = "the scheduled task '$TaskName' cannot start because no trusted PowerShell 7+ installation is resolvable: $($_.Exception.Message)"
+        }
+    }
+
+    return [pscustomobject]@{
+        Ok      = $true
+        Execute = $execute
+        Error   = $null
+    }
+}
+
+function Get-DevWSPwshLauncherPath {
+    # Stable, administrator-protected task launcher. Scheduled tasks reference
+    # this path instead of a versioned PowerShell package executable, so a
+    # PowerShell package update cannot invalidate them.
+    param([string]$PrivilegedRoot = "")
+
+    if ([string]::IsNullOrWhiteSpace($PrivilegedRoot)) {
+        $PrivilegedRoot = Get-DevWSPrivilegedInstallRoot
+    }
+
+    return (Join-Path $PrivilegedRoot "bin\DevWS.PwshLauncher.exe")
+}
+
+function Test-DevWSTrustedLauncherPath {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$Path,
+        [string]$PrivilegedRoot = ""
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not [System.IO.Path]::IsPathRooted($Path)) {
+        return $false
+    }
+
+    if ([string]::IsNullOrWhiteSpace($PrivilegedRoot)) {
+        $PrivilegedRoot = Get-DevWSPrivilegedInstallRoot
+    }
+
+    if ((Split-Path -Leaf $Path) -ine "DevWS.PwshLauncher.exe") {
+        return $false
+    }
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $false
+    }
+
+    return (Test-DevWSPathUnderRoot -Path $Path -Root (Join-Path $PrivilegedRoot "bin"))
+}
+
+function Get-DevWSTrustedPowerShellCandidatePaths {
+    # Every plausible trusted PowerShell 7 installation on this machine. The
+    # running installation is included, then the stable MSI location, then
+    # Microsoft Store package directories (the package folder version changes
+    # on every update, which is exactly why tasks never reference it).
+    param(
+        [string[]]$ProgramFilesRoots = @(),
+        [AllowEmptyString()][string]$RunningHome = $PSHOME
+    )
+
+    if ($ProgramFilesRoots.Count -eq 0) {
+        $ProgramFilesRoots = @(
+            [Environment]::GetFolderPath('ProgramFiles'),
+            [Environment]::GetFolderPath('ProgramFilesX86')
+        ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    }
+
+    $paths = [System.Collections.Generic.List[string]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    if (-not [string]::IsNullOrWhiteSpace($RunningHome)) {
+        [void]$seen.Add((Join-Path $RunningHome "pwsh.exe"))
+    }
+
+    foreach ($root in @($ProgramFilesRoots)) {
+        if ([string]::IsNullOrWhiteSpace($root)) { continue }
+
+        foreach ($relative in @("PowerShell\7\pwsh.exe", "PowerShell\7-preview\pwsh.exe")) {
+            [void]$seen.Add((Join-Path $root $relative))
+        }
+
+        $windowsApps = Join-Path $root "WindowsApps"
+
+        if (Test-Path -LiteralPath $windowsApps -PathType Container) {
+            foreach ($package in @(Get-ChildItem -LiteralPath $windowsApps -Directory -ErrorAction SilentlyContinue | Where-Object {
+                $_.Name -match '^Microsoft\.PowerShell(?:-Preview)?_[0-9]+(?:\.[0-9]+){1,3}_(?:x64|neutral)__8wekyb3d8bbwe$'
+            })) {
+                [void]$seen.Add((Join-Path $package.FullName "pwsh.exe"))
+            }
+        }
+    }
+
+    foreach ($path in $seen) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $paths.Add($path) | Out-Null
+        }
+    }
+
+    return $paths.ToArray()
+}
+
+function Get-DevWSTrustedPowerShellPathVersion {
+    param([Parameter(Mandatory)][string]$Path)
+
+    try {
+        $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+        $major = [Math]::Max([int]$info.FileMajorPart, [int]$info.ProductMajorPart)
+        $minor = [Math]::Max([int]$info.FileMinorPart, [int]$info.ProductMinorPart)
+        $build = [Math]::Max([int]$info.FileBuildPart, [int]$info.ProductBuildPart)
+        $revision = [Math]::Max([int]$info.FilePrivatePart, [int]$info.ProductPrivatePart)
+
+        if ($major -ge 7) {
+            return [version]::new($major, $minor, $build, $revision)
+        }
+    }
+    catch { }
+
+    # Package directories carry the version in their name even when the
+    # launcher/runtime file version fields are unavailable.
+    $match = [regex]::Match($Path, 'Microsoft\.PowerShell(?:-Preview)?_([0-9]+(?:\.[0-9]+){1,3})_')
+
+    if ($match.Success) {
+        try {
+            $parsed = [version]$match.Groups[1].Value
+
+            if ($parsed.Major -ge 7) {
+                return $parsed
+            }
+        }
+        catch { }
+    }
+
+    return $null
+}
+
 function Resolve-DevWSTrustedPowerShellPath {
     # Single owner of the trusted-PowerShell resolution policy. The default
-    # candidate is the running PowerShell installation ($PSHOME), which for an
-    # installed High worker is the administrator-protected package directory it
-    # was started from. -VerifyRuntime additionally executes the candidate once
-    # (installer-time validation) and requires it to report major >= 7 through
-    # $PSVersionTable.
+    # candidate set is evaluated at CALL time: the running installation
+    # ($PSHOME), the stable MSI location, and every installed Microsoft Store
+    # package directory. The highest validated PowerShell 7+ wins. A recorded
+    # or caller-supplied path remains supported for verification/tests.
     param(
         [string]$CandidatePath,
         [switch]$VerifyRuntime
     )
 
-    if ([string]::IsNullOrWhiteSpace($CandidatePath)) {
-        $CandidatePath = Join-Path $PSHOME "pwsh.exe"
-    }
+    $full = $null
 
-    if (-not (Test-DevWSTrustedExecutablePath -Path $CandidatePath)) {
-        throw "The PowerShell executable '$CandidatePath' is not a trusted privileged-execution candidate: it must be an absolute existing pwsh.exe under Program Files or System32 with major version 7 or newer. Run install.ps1."
-    }
+    if (-not [string]::IsNullOrWhiteSpace($CandidatePath)) {
+        if (-not (Test-DevWSTrustedExecutablePath -Path $CandidatePath)) {
+            throw "The PowerShell executable '$CandidatePath' is not a trusted privileged-execution candidate: it must be an absolute existing pwsh.exe under Program Files or System32 with major version 7 or newer. Run install.ps1."
+        }
 
-    $full = [System.IO.Path]::GetFullPath($CandidatePath)
+        $full = [System.IO.Path]::GetFullPath($CandidatePath)
+    }
+    else {
+        $candidates = @(
+            Get-DevWSTrustedPowerShellCandidatePaths |
+                Where-Object { Test-DevWSTrustedExecutablePath -Path $_ } |
+                ForEach-Object {
+                    [pscustomobject]@{
+                        Path    = $_
+                        Version = (Get-DevWSTrustedPowerShellPathVersion -Path $_)
+                    }
+                } |
+                Where-Object { $null -ne $_.Version } |
+                Sort-Object -Property @{ Expression = { $_.Version }; Descending = $true }, @{ Expression = { $_.Path }; Descending = $false }
+        )
+
+        if ($candidates.Count -eq 0) {
+            throw ("No trusted PowerShell 7+ installation was found under Program Files or System32. " +
+                "Install or repair PowerShell 7, then rerun install.ps1. Searched: " +
+                (@(Get-DevWSTrustedPowerShellCandidatePaths) -join ', '))
+        }
+
+        $full = [string]$candidates[0].Path
+    }
 
     if ($VerifyRuntime) {
         $output = & $full -NoLogo -NoProfile -NonInteractive -Command '[string]$PSVersionTable.PSVersion.Major' 2>&1

@@ -1245,6 +1245,12 @@ function Start-DevWSElevatedBrokerTask {
     # library is copied into the privileged runtime.
     $taskName = Get-DevWSElevatedBrokerTaskName
 
+    $readiness = Get-DevWSScheduledTaskLaunchReadiness -TaskName $taskName
+
+    if (-not $readiness.Ok) {
+        throw $readiness.Error
+    }
+
     try {
         $process = Start-Process -FilePath (Get-DevWSTrustedSystemExecutable -Name "schtasks.exe") -ArgumentList @("/run", "/tn", $taskName) -PassThru -WindowStyle Hidden
         $process.WaitForExit(15000) | Out-Null

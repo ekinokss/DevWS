@@ -15,35 +15,22 @@ These are behaviours a user can actually meet.
 
 ### 1.1 PowerShell package-update resilience
 
-DevWS scheduled tasks must launch an **absolute, trusted** PowerShell executable, so the
-installer resolves one and records its full path in all five managed task actions. That is a
-security property, not an implementation detail: a privileged worker is authenticated
-against the administrator-controlled task declaration, so the declaration must never resolve
-an interpreter through `PATH`, an alias, or a user-writable location.
+DevWS scheduled tasks use a **stable, administrator-protected launcher**
+(`%ProgramFiles%\DevWS\privileged\bin\DevWS.PwshLauncher.exe`). The launcher resolves the
+current trusted PowerShell 7+ installation at execution time by scanning the running
+installation, the stable MSI location and every installed Microsoft Store package directory;
+the highest validated `pwsh.exe` under the protected roots wins. Task actions therefore never
+contain a version-stamped PowerShell package path and remain valid across PowerShell updates.
 
-Consequence: the task actions do **not** transparently follow a PowerShell upgrade. If
-PowerShell is installed as a **packaged (Microsoft Store / MSIX) application**, its executable
-lives in a **version-stamped** directory. When the package updates, that directory is
-replaced and the recorded path no longer exists, so elevated operations — terminal launches,
-capture, focus and reset — stop working until the binding is repaired.
+The launcher refuses user-writable aliases, `PATH` entries and non-`pwsh.exe` images, requires
+the worker argument to be a protected `.ps1` under the privileged workers directory, and keeps
+the worker in a job object so stopping the task also stops the worker. `install.ps1 -RepairTasks`
+migrates existing versioned task bindings to this launcher; `ws doctor` reports a missing task
+executable with the exact path and the repair command.
 
-DevWS detects that condition and narrows the recovery:
-
-- `ws doctor` / `ws health` reports the scheduled-task executable check as failing, with a
-  message that names the repair command when the fault is a stale interpreter;
-- `install.ps1 -RepairTasks`, run from an elevated PowerShell 7 shell, re-registers the five
-  managed task actions against the currently running trusted PowerShell and updates the
-  recorded `privileged.powerShellPath`; nothing else is reinstalled or reconfigured;
-- ordinary configuration-only commands continue to work while the tasks are stale.
-
-Automatic transparent self-healing is **deliberately not implemented**. It would require a
-larger privileged indirection or bootstrapper design — a protected component that resolves a
-validated interpreter at task-run time — and that changes how a high-integrity process
-obtains its interpreter. That remains an open architectural question, not a small fix.
-
-Until such a design is reviewed, treat a packaged PowerShell installation as an operational
-fragility that needs an explicit repair after a package update. Prefer `-RepairTasks` over
-re-running the entire installer: it is the narrow operation.
+Automatic transparent self-healing remains a deliberate design property of the stable launcher
+rather than a resident service: there is no polling process, watcher or background memory
+overhead. Only the launcher process exists for the lifetime of its worker.
 
 ### 1.2 The native assembly is not byte-reproducible
 

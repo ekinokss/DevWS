@@ -21,7 +21,7 @@ install.ps1                      # install or idempotently update
 install.ps1 -ResetConfig         # back up the current config, then install the starter
 install.ps1 -ResetConfig -Force  # same, skipping the reset confirmation
 install.ps1 -HealthCheck         # report status without changing anything
-install.ps1 -RepairTasks         # repair stale managed task PowerShell bindings only
+install.ps1 -RepairTasks         # migrate stale managed task bindings to the stable launcher only
 install.ps1 -PackageMode         # non-interactive ordinary install/update for a future package layer
 ```
 
@@ -332,12 +332,15 @@ DevWorkspace-ElevatedBroker
 ```
 
 Each runs as the installing user, interactively, at the highest available run level, with a
-single-instance policy, and with an action built from an **absolute trusted PowerShell path**
-plus a **protected worker script**. There is no `PATH` lookup.
+single-instance policy, and with an action built from the **stable privileged launcher**
+(`bin\DevWS.PwshLauncher.exe`) plus a **protected worker script**. The launcher selects the
+current trusted PowerShell 7+ installation at execution time; no task contains a versioned
+package path and there is no `PATH` lookup.
 
 The broker additionally starts at logon, has no execution time limit, is battery-safe and
 restarts on failure. Before the installer replaces the privileged runtime it stops the
-managed broker task so the new code takes effect; it never kills processes by name.
+managed broker task so the new code takes effect; it never kills processes by name. The
+launcher keeps its worker in a kill-on-close job object, so a task stop also stops the worker.
 
 The previous task definitions are exported to the backup directory once. Reinstalls reuse
 that backup rather than creating a chain.
@@ -345,26 +348,27 @@ that backup rather than creating a chain.
 **Tasks DevWS does not own are never read, modified or removed.** DevWS has no dependency
 on any external scheduled task.
 
-### 6.1 Repairing the task interpreter after a PowerShell update
+### 6.1 Migrating versioned task bindings to the stable launcher
 
-Each action records an **absolute** trusted `pwsh.exe`. A packaged (Microsoft Store / MSIX)
-PowerShell installation lives in a version-stamped directory, so a package update can leave
-the tasks pointing at a path that no longer exists.
+Historical DevWS releases recorded an **absolute, version-stamped** trusted `pwsh.exe` in each
+task action. A packaged (Microsoft Store / MSIX) PowerShell update can leave those actions
+pointing at a path that no longer exists.
 
-`install.ps1 -RepairTasks`, run from an elevated PowerShell 7 shell, rewrites exactly those
-bindings:
+Current installs use the stable launcher. `install.ps1 -RepairTasks`, run from an elevated
+PowerShell 7 shell, migrates any remaining historical bindings:
 
-- it resolves and runtime-verifies the **currently running** PowerShell installation through
-  the existing trusted-executable policy;
+- it proves the launcher exists and is administrator-protected, and resolves/runtime-verifies
+  a current trusted PowerShell 7+ installation;
 - it refuses unless the machine really is an installed DevWS instance: the installed app host,
-  all five protected worker scripts, and install metadata with a recorded privileged root
-  must be present;
+  all five protected worker scripts, the launcher, and install metadata with a recorded
+  privileged root must be present;
 - it refuses if any of the five tasks is missing, or if a same-named task does not have the
-  complete DevWS-managed shape apart from the interpreter path (wrong worker, extra argument,
-  different principal, settings or triggers). Nothing is overwritten in that case;
+  complete DevWS-managed shape apart from the action executable/arguments (wrong worker,
+  extra argument, different principal, settings or triggers). Nothing is overwritten in that
+  case;
 - it captures every task definition first, re-registers only the stale ones through the same
   canonical definition builder the installer uses, verifies each result, and only then
-  updates `privileged.powerShellPath` in the install metadata;
+  updates `privileged.launcherPath` in the install metadata;
 - on any failure it restores every changed definition from its captured XML and restores the
   metadata bytes;
 - it restarts the broker only if the broker was running before the repair.
@@ -429,7 +433,7 @@ left in the Startup folder.
 17. Five DevWorkspace scheduled tasks exist
 18. Scheduled tasks point at installed workers and match managed settings
 19. Scheduled tasks run with highest privileges
-20. Scheduled tasks use the absolute trusted PowerShell executable
+20. Scheduled tasks use the stable privileged PowerShell launcher
 21. `TerminalShortcut.ahk` exists
 22. `TerminalShortcut` `Alt+Shift+T` targets installed DevWS
 23. `TerminalShortcut` has no retired external scheduled-task binding
@@ -439,11 +443,13 @@ left in the Startup folder.
 The check only reads files, tasks and `PATH`, and runs the read-only `ws list`. It never
 launches a workspace, moves a window, resets a terminal or closes anything.
 
-Check 20 distinguishes a stale interpreter binding from other task damage. When the recorded
-interpreter is missing, or a task still has the complete managed shape but executes a
-different `pwsh.exe`, the message names `install.ps1 -RepairTasks`. Any other definition
-drift is reported as a general installer problem instead, so a foreign task is never
-presented as a routine package update.
+Check 20 distinguishes a stale task binding from other task damage. When a task action
+executable is missing, or a task still has the complete managed shape but does not declare the
+stable launcher and its single protected-worker argument, the message names
+`install.ps1 -RepairTasks`. Any other definition drift is reported as a general installer
+problem instead, so a foreign task is never presented as a routine binding update. The launcher
+itself resolves the current trusted PowerShell 7+ installation at execution time, so a package
+update does not require a repair.
 
 ## 10. Uninstall
 

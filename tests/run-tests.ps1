@@ -1265,6 +1265,26 @@ function New-InstallFixture {
     }
 }
 
+function New-TestPwshLauncher {
+    # Creates the fixture's stable privileged launcher placeholder. Task-shape
+    # tests only require the trusted path/existence invariant; resolver and
+    # launch behavior are covered by the launcher tests.
+    param([Parameter(Mandatory)][string]$PrivilegedRoot)
+
+    $launcher = Get-DevWSPwshLauncherPath -PrivilegedRoot $PrivilegedRoot
+    $bin = Split-Path -Parent $launcher
+
+    if (-not (Test-Path -LiteralPath $bin -PathType Container)) {
+        New-Item -ItemType Directory -Path $bin -Force | Out-Null
+    }
+
+    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+        [System.IO.File]::WriteAllBytes($launcher, [byte[]](0x4D, 0x5A))
+    }
+
+    return $launcher
+}
+
 function Initialize-TestPrivilegedFixture {
     # Stages the production administrator-protected surface (workers, libs,
     # helpers and the dual native runtime) into a fixture's privileged root so
@@ -1282,6 +1302,7 @@ function Initialize-TestPrivilegedFixture {
     }
 
     $null = Install-DevWSPrivilegedFiles -RepoRoot $RepoRoot -PrivilegedRoot $privileged
+    $null = New-TestPwshLauncher -PrivilegedRoot $privileged
 
     if (-not $SkipNative) {
         $null = Install-DevWSNativeRuntime -RepoRoot $RepoRoot -InstallRoot $Fixture.Root -PrivilegedRoot $privileged
@@ -7151,7 +7172,7 @@ try {
         $missingTask = $null
         try { Start-DevWSScheduledTask -TaskName "DevWS-Definitely-Missing-Task-$([guid]::NewGuid().ToString('N').Substring(0,8))" -TimeoutMilliseconds 10000 } catch { $missingTask = $_ }
         Assert-True ($null -ne $missingTask) "a nonexistent task kick fails"
-        Assert-Contains ([string]$missingTask.Exception.Message) "exit code" "the kickoff failure names the exit code"
+        Assert-Contains ([string]$missingTask.Exception.Message) "not installed" "the kickoff failure names the missing task immediately"
 
         # Stalled child: a unique marker makes the ACTUAL child PID directly
         # identifiable, so the orphan assertion observes the real process rather
@@ -7722,7 +7743,7 @@ try {
     }
 
     Write-Host ""
-    function New-TerminalPresenceTestRead {
+    function global:New-TerminalPresenceTestRead {
         param(
             [long]$Hwnd = 1001,
             [bool]$HwndPresent = $true,
@@ -19491,8 +19512,8 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
 
     Test-Case "scheduled task specs cover exactly the five DevWorkspace tasks" {
         $fixture = New-InstallFixture "tasks"
-        $expectedPowerShell = Resolve-DevWSTrustedPowerShellPath
-        $specs = @(Get-DevWSScheduledTaskSpecs -InstallRoot $fixture.Root -PrivilegedRoot $fixture.Privileged -PowerShellPath $expectedPowerShell)
+        $expectedLauncher = New-TestPwshLauncher -PrivilegedRoot $fixture.Privileged
+        $specs = @(Get-DevWSScheduledTaskSpecs -InstallRoot $fixture.Root -PrivilegedRoot $fixture.Privileged)
 
         Assert-Equal 5 $specs.Count "five specs"
         Assert-Equal "DevWorkspace-ElevatedHelper,DevWorkspace-ElevatedCapture,DevWorkspace-ElevatedFocus,DevWorkspace-ElevatedReset,DevWorkspace-ElevatedBroker" (@($specs | ForEach-Object { $_.TaskName }) -join ",") "task names"
@@ -19508,7 +19529,7 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
         foreach ($spec in $specs) {
             Assert-Equal (Join-Path $fixture.Privileged ("workers\" + $expectedWorkers[$spec.TaskName])) $spec.Worker "privileged worker path for $($spec.TaskName)"
             Assert-True ($spec.Worker.StartsWith($fixture.Privileged, [StringComparison]::OrdinalIgnoreCase)) "worker never resolves to the user-writable root"
-            Assert-Equal $expectedPowerShell $spec.PowerShellPath "absolute trusted PowerShell recorded for $($spec.TaskName)"
+            Assert-Equal $expectedLauncher $spec.LauncherPath "stable launcher recorded for $($spec.TaskName)"
         }
 
         # The broker spec carries the proven persistent-host settings.
@@ -19528,25 +19549,154 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
         Assert-NotContains $taskRegion "AdminTerminal" "task installation never touches AdminTerminal"
     }
 
-    Test-Case "scheduled task definitions use the absolute trusted PowerShell, the current user, Interactive, and Highest" {
+    Test-Case "scheduled task definitions use the stable privileged launcher, the current user, Interactive, and Highest" {
         $fixture = New-InstallFixture "task-defs"
-        $expectedPowerShell = Resolve-DevWSTrustedPowerShellPath
+        $expectedLauncher = New-TestPwshLauncher -PrivilegedRoot $fixture.Privileged
 
-        foreach ($spec in @(Get-DevWSScheduledTaskSpecs -InstallRoot $fixture.Root -PrivilegedRoot $fixture.Privileged -PowerShellPath $expectedPowerShell)) {
+        foreach ($spec in @(Get-DevWSScheduledTaskSpecs -InstallRoot $fixture.Root -PrivilegedRoot $fixture.Privileged)) {
             $definition = New-DevWSScheduledTaskDefinition -Spec $spec
 
-            Assert-Equal $expectedPowerShell $definition.Action.Execute "absolute trusted PowerShell action"
+            Assert-Equal $expectedLauncher $definition.Action.Execute "stable privileged launcher action"
             Assert-True ($definition.Action.Execute.StartsWith("C:\", [StringComparison]::OrdinalIgnoreCase)) "action executable is absolute"
-            Assert-True ($definition.Action.Execute -ine "pwsh.exe") "no bare pwsh.exe action"
-            Assert-Contains $definition.Action.Arguments $fixture.Privileged "protected worker root referenced in the action"
-            Assert-Contains $definition.Action.Arguments $spec.Worker "worker referenced in the action"
-            Assert-Contains $definition.Action.Arguments "-WindowStyle Hidden" "hidden window"
+            Assert-True ($definition.Action.Execute -ine "pwsh.exe") "no bare or versioned pwsh.exe action"
+            Assert-Equal ("`"$($spec.Worker)`"") $definition.Action.Arguments "only the protected worker is passed to the launcher"
             Assert-Equal $env:USERNAME $definition.Principal.UserId "current user"
             Assert-Equal "Interactive" $definition.Principal.LogonType "interactive logon"
             Assert-Equal "Highest" $definition.Principal.RunLevel "highest run level"
             Assert-Equal "IgnoreNew" $definition.Settings.MultipleInstances "single instance policy"
         }
     }
+
+    Test-Case "stable launcher resolves current and future trusted PowerShell installations" {
+        $fixture = New-InstallFixture "launcher-resolve"
+        $launcher = Install-DevWSPwshLauncher -RepoRoot $RepoRoot -PrivilegedRoot $fixture.Privileged
+
+        Assert-True (Test-DevWSTrustedLauncherPath -Path $launcher -PrivilegedRoot $fixture.Privileged) "compiled launcher is trusted and inside the privileged root"
+        Assert-Equal "DevWS.PwshLauncher.exe" (Split-Path -Leaf $launcher) "stable launcher leaf name"
+
+        $current = (& $launcher --resolve-only 2>&1 | Out-String).Trim()
+        Assert-Equal 0 $LASTEXITCODE "launcher resolves the current installation"
+        Assert-True (Test-DevWSTrustedExecutablePath -Path $current) "resolved current installation is trusted"
+
+        # Simulate a package update without touching Program Files: the same
+        # launcher selects the highest version in a test root, then falls back
+        # when that version is removed. --test-root is accepted only by the
+        # read-only --resolve-only probe.
+        $updateRoot = Join-Path $TestRoot "launcher-update"
+        New-Item -ItemType Directory -Path $updateRoot -Force | Out-Null
+        $csc = Join-Path ([Environment]::GetFolderPath('Windows')) "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+        Assert-True (Test-Path -LiteralPath $csc -PathType Leaf) "fixture C# compiler exists"
+
+        function New-TestFakePwsh {
+            param([string]$Root, [string]$Version)
+
+            $package = Join-Path $Root ("Microsoft.PowerShell_" + $Version + "_x64__8wekyb3d8bbwe")
+            New-Item -ItemType Directory -Path $package -Force | Out-Null
+            $source = Join-Path $Root ("fake-" + $Version + ".cs")
+            $output = Join-Path $package "pwsh.exe"
+
+            @"
+using System;
+[assembly: System.Reflection.AssemblyVersion("$Version")]
+[assembly: System.Reflection.AssemblyFileVersion("$Version")]
+public static class FakePwsh { public static void Main() { } }
+"@ | Set-Content -LiteralPath $source -Encoding ascii
+
+            & $csc /nologo /target:exe "/out:$output" $source 2>&1 | Out-Null
+            Assert-Equal 0 $LASTEXITCODE "fake pwsh $Version compiled"
+            return $output
+        }
+
+        try {
+            $old = New-TestFakePwsh -Root $updateRoot -Version "7.7.1.0"
+            $new = New-TestFakePwsh -Root $updateRoot -Version "9.9.9.0"
+
+            $selected = (& $launcher --resolve-only --test-root $updateRoot 2>&1 | Out-String).Trim()
+            Assert-Equal 0 $LASTEXITCODE "higher simulated version resolves"
+            Assert-Equal $new $selected "launcher selects the highest installed version"
+
+            Remove-Item -LiteralPath (Split-Path -Parent $new) -Recurse -Force
+            $fallback = (& $launcher --resolve-only --test-root $updateRoot 2>&1 | Out-String).Trim()
+            Assert-Equal 0 $LASTEXITCODE "older simulated version still resolves"
+            Assert-Equal $old $fallback "launcher falls back without a recorded version"
+
+            Remove-Item -LiteralPath (Split-Path -Parent $old) -Recurse -Force
+            $missing = (& $launcher --resolve-only --test-root $updateRoot 2>&1 | Out-String)
+            Assert-Equal 69 $LASTEXITCODE "no trusted installation is an actionable non-zero exit"
+            Assert-Contains $missing "No trusted PowerShell 7+ installation found" "missing installation is named"
+        }
+        finally {
+            Remove-Item -LiteralPath $updateRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        $source = Get-SourceOf "src\launcher\devws-pwsh-launcher.cs"
+        Assert-Contains $source "ProgramFiles" "launcher resolves from administrator-protected Program Files"
+        Assert-Contains $source "Microsoft.PowerShell" "launcher enumerates the versioned package family"
+        Assert-Contains $source "CREATE_NO_WINDOW" "launcher starts the worker hidden"
+        Assert-Contains $source "JobObjectLimitKillOnJobClose" "a stopped task also stops its worker"
+        Assert-Contains $source "JobObjectLimitSilentBreakawayOk" "worker-spawned user processes outlive a one-shot worker"
+        Assert-NotContains $source "Environment.GetEnvironmentVariable" "launcher never consults PATH-like environment"
+        Assert-NotContains $source "LOCALAPPDATA" "launcher never uses the user-writable alias root"
+    }
+
+    Test-Case "launcher reinstallation replaces an existing copy without requiring a stop" {
+        $fixture = New-InstallFixture "launcher-reinstall"
+        $first = Install-DevWSPwshLauncher -RepoRoot $RepoRoot -PrivilegedRoot $fixture.Privileged
+        $second = Install-DevWSPwshLauncher -RepoRoot $RepoRoot -PrivilegedRoot $fixture.Privileged
+
+        Assert-Equal $first $second "the stable launcher path never changes"
+        Assert-True (Test-Path -LiteralPath $second -PathType Leaf) "the launcher exists after reinstallation"
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath (Split-Path -Parent $second) -Filter "DevWS.PwshLauncher.exe.previous-*" -File -ErrorAction SilentlyContinue).Count "an idle replacement leaves no stranded previous image"
+
+        $resolved = (& $second --resolve-only 2>&1 | Out-String).Trim()
+        Assert-Equal 0 $LASTEXITCODE "the reinstalled launcher still resolves"
+        Assert-True (Test-DevWSTrustedExecutablePath -Path $resolved) "the reinstalled launcher resolves a trusted installation"
+
+        $installer = Get-SourceOf "src\lib\devws-install.ps1"
+        $start = $installer.IndexOf("function Install-DevWSPwshLauncher")
+        $end = $installer.IndexOf("function Test-DevWSNativeAssemblyBytes")
+        Assert-True ($start -ge 0 -and $end -gt $start) "launcher installer region located"
+
+        $region = $installer.Substring($start, $end - $start)
+        Assert-Contains $region '$target.previous-' "a running launcher is renamed aside instead of overwritten"
+    }
+
+    Test-Case "missing scheduled-task executables fail immediately and actionably" {
+        $missing = 'C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe\pwsh.exe'
+
+        try {
+            # Shadow the cmdlet in the script scope so the production
+            # preflight resolves this synthetic declaration. A case-local
+            # function would not be visible to the already-defined library
+            # function, which previously made this test depend on the host's
+            # real (stale) task state.
+            function script:Get-ScheduledTask {
+                param([string]$TaskName, [string]$TaskPath, $ErrorAction)
+                return [pscustomobject]@{
+                    TaskName = $TaskName
+                    TaskPath = '\'
+                    Actions  = @([pscustomobject]@{ Execute = $missing; Arguments = '-NoProfile -WindowStyle Hidden -File "C:\Program Files\DevWS\privileged\workers\elevated.ps1"' })
+                }
+            }
+
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $threw = $null
+
+            try { Start-DevWSScheduledTask -TaskName 'DevWorkspace-NoSuchTask-UnitTest' -TimeoutMilliseconds 10000 }
+            catch { $threw = $_.Exception.Message }
+
+            $watch.Stop()
+
+            Assert-True ($null -ne $threw) "a missing task executable fails before kickoff"
+            Assert-Contains $threw $missing "the missing executable is named"
+            Assert-Contains $threw "-RepairTasks" "the failure names the repair command"
+            Assert-True ($watch.ElapsedMilliseconds -lt 3000) "the failure is immediate (measured $($watch.ElapsedMilliseconds) ms)"
+        }
+        finally {
+            Remove-Item -LiteralPath function:script:Get-ScheduledTask -ErrorAction SilentlyContinue
+        }
+    }
+
 
     Write-Host ""
     Start-TestGroup -Name 'task-repair' -Title 'Scheduled-task PowerShell repair'
@@ -19569,11 +19719,17 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
             [string]$LogonType = 'InteractiveToken',
             [string]$RunLevel = 'HighestAvailable',
             [string]$MultipleInstances = 'IgnoreNew',
-            [switch]$Broker
+            [switch]$Broker,
+            [switch]$LegacyArguments
         )
 
         if ([string]::IsNullOrWhiteSpace($Arguments)) {
-            $Arguments = Get-DevWSScheduledTaskActionArguments -Spec $Spec
+            $Arguments = if ($LegacyArguments) {
+                Get-DevWSLegacyScheduledTaskActionArguments -Spec $Spec
+            }
+            else {
+                Get-DevWSScheduledTaskActionArguments -Spec $Spec
+            }
         }
 
         $lines = @(
@@ -19749,18 +19905,19 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
             Set-Content -LiteralPath (Join-Path $workerDir $workerName) -Value '# protected worker' -Encoding utf8
         }
 
-        $newPath = Resolve-DevWSTrustedPowerShellPath
+        $newPath = New-TestPwshLauncher -PrivilegedRoot $fixture.Privileged
         $oldPath = 'C:\Program Files\WindowsApps\Microsoft.PowerShell_7.0.0.0_x64__8wekyb3d8bbwe\pwsh.exe'
         $metadataPath = Join-Path $fixture.Root 'state\install-metadata.json'
 
         $metadata = New-DevWSInstallMetadata
         $metadata.installRoot = $fixture.Root
         $metadata.privileged.root = $fixture.Privileged
-        $metadata.privileged.powerShellPath = $(if ($StaleMetadata) { $oldPath } else { $newPath })
+        $metadata.privileged.powerShellPath = 'C:\Program Files\PowerShell\7\pwsh.exe'
+        $metadata.privileged.launcherPath = $(if ($StaleMetadata) { $oldPath } else { $newPath })
         Save-DevWSInstallMetadata -Path $metadataPath -Metadata $metadata
 
-        $newSpecs = @(Get-DevWSScheduledTaskSpecs -InstallRoot $fixture.Root -PrivilegedRoot $fixture.Privileged -PowerShellPath $newPath)
-        $oldSpecs = @(Get-DevWSScheduledTaskSpecs -InstallRoot $fixture.Root -PrivilegedRoot $fixture.Privileged -PowerShellPath $oldPath)
+        $newSpecs = @(Get-DevWSScheduledTaskSpecs -InstallRoot $fixture.Root -PrivilegedRoot $fixture.Privileged)
+        $oldSpecs = $newSpecs
 
         $script:TestTaskRepairSpecs = @{}
 
@@ -19774,6 +19931,7 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
             $tasks[$spec.TaskName] = New-TestManagedTaskXml `
                 -Spec $spec `
                 -Execute $oldPath `
+                -LegacyArguments `
                 -Broker:($spec.TaskName -eq 'DevWorkspace-ElevatedBroker')
         }
 
@@ -19838,20 +19996,21 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
         $f = New-TestTaskRepairFixture "shape"
         $spec = @($f.Specs | Where-Object { $_.TaskName -eq 'DevWorkspace-ElevatedHelper' })[0]
 
-        $stale = New-TestManagedTaskXml -Spec $spec -Execute 'C:\Program Files\Old\pwsh.exe'
-        $assessment = Get-DevWSScheduledTaskShapeAssessment -Spec $spec -DefinitionXml $stale
+        $stale = New-TestManagedTaskXml -Spec $spec -Execute 'C:\Program Files\Old\pwsh.exe' -LegacyArguments
+        $assessment = Get-DevWSScheduledTaskShapeAssessment -Spec $spec -DefinitionXml $stale -AllowLegacyPowerShellAction
 
-        Assert-Equal $true $assessment.Ok "a missing but absolute pwsh.exe path is recognized"
+        Assert-Equal $true $assessment.Ok "a missing but absolute legacy pwsh.exe path is recognized for repair"
         Assert-Equal 'C:\Program Files\Old\pwsh.exe' $assessment.Execute "the observed executable is reported"
+        Assert-Equal $false $assessment.UsesStableLauncher "legacy action is not reported as the stable launcher"
 
-        $notPwsh = New-TestManagedTaskXml -Spec $spec -Execute 'C:\Program Files\Old\notepad.exe'
-        $assessment = Get-DevWSScheduledTaskShapeAssessment -Spec $spec -DefinitionXml $notPwsh
+        $notPwsh = New-TestManagedTaskXml -Spec $spec -Execute 'C:\Program Files\Old\notepad.exe' -LegacyArguments
+        $assessment = Get-DevWSScheduledTaskShapeAssessment -Spec $spec -DefinitionXml $notPwsh -AllowLegacyPowerShellAction
 
-        Assert-Equal $false $assessment.Ok "a non-pwsh executable is refused"
-        Assert-Contains (@($assessment.Problems) -join ' ') "not pwsh.exe" "the problem names the executable"
+        Assert-Equal $false $assessment.Ok "a non-pwsh/non-launcher executable is refused"
+        Assert-Contains (@($assessment.Problems) -join ' ') "neither the stable DevWS launcher nor a repairable legacy pwsh.exe" "the problem names the executable class"
 
-        $relative = New-TestManagedTaskXml -Spec $spec -Execute 'pwsh.exe'
-        $assessment = Get-DevWSScheduledTaskShapeAssessment -Spec $spec -DefinitionXml $relative
+        $relative = New-TestManagedTaskXml -Spec $spec -Execute 'pwsh.exe' -LegacyArguments
+        $assessment = Get-DevWSScheduledTaskShapeAssessment -Spec $spec -DefinitionXml $relative -AllowLegacyPowerShellAction
 
         Assert-Equal $false $assessment.Ok "a bare executable is refused"
         Assert-Contains (@($assessment.Problems) -join ' ') "not an absolute path" "the problem names absoluteness"
@@ -19892,7 +20051,7 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
         Assert-Equal 5 $script:TestTaskRepairStore.Registrations.Count "all five registrations"
         Assert-Equal 0 $script:TestTaskRepairStore.Restores.Count "no rollback"
         Assert-Equal 1 $script:TestTaskRepairStore.MetadataWrites "metadata written once"
-        Assert-Equal $f.NewPath $f.Metadata.privileged.powerShellPath "metadata records the repaired path"
+        Assert-Equal $f.NewPath $f.Metadata.privileged.launcherPath "metadata records the repaired launcher"
 
         foreach ($spec in $f.Specs) {
             $assessment = Get-DevWSScheduledTaskShapeAssessment -Spec $spec -DefinitionXml $script:TestTaskRepairStore.Tasks[$spec.TaskName]
@@ -19914,6 +20073,7 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
             $mixed[$spec.TaskName] = New-TestManagedTaskXml `
                 -Spec $spec `
                 -Execute $execute `
+                -LegacyArguments:($index -lt 3) `
                 -Broker:($spec.TaskName -eq 'DevWorkspace-ElevatedBroker')
 
             $index++
@@ -19956,8 +20116,8 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
 
     Test-Case "foreign same-name tasks are refused before any modification" {
         $mutations = @(
-            @{ Name = 'wrong worker';    Apply = { param($xml, $spec) $xml -replace '<Arguments>[^<]+</Arguments>', '<Arguments>-NoProfile -WindowStyle Hidden -File "C:\evil\evil.ps1"</Arguments>' } },
-            @{ Name = 'extra argument';  Apply = { param($xml, $spec) $xml -replace '<Arguments>[^<]+</Arguments>', ('<Arguments>-NoProfile -WindowStyle Hidden -File "' + $spec.Worker + '" -Extra</Arguments>') } },
+            @{ Name = 'wrong worker';    Apply = { param($xml, $spec) $xml -replace '<Arguments>[^<]+</Arguments>', '<Arguments>"C:\evil\evil.ps1"</Arguments>' } },
+            @{ Name = 'extra argument';  Apply = { param($xml, $spec) $xml -replace '<Arguments>[^<]+</Arguments>', ('<Arguments>"' + $spec.Worker + '" -Extra</Arguments>') } },
             @{ Name = 'wrong run level'; Apply = { param($xml, $spec) $xml -replace '<RunLevel>HighestAvailable</RunLevel>', '<RunLevel>LeastPrivilege</RunLevel>' } }
         )
 
@@ -19983,15 +20143,15 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
         }
     }
 
-    Test-Case "task repair refuses untrusted or aliased PowerShell targets" {
+    Test-Case "task repair refuses untrusted or aliased launcher targets" {
         $f = New-TestTaskRepairFixture "untrusted" -StaleMetadata
 
         foreach ($candidate in @(
-            'pwsh.exe',
-            (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Microsoft\WindowsApps\pwsh.exe'),
-            'C:\Temp\devws-untrusted\pwsh.exe'
+            'DevWS.PwshLauncher.exe',
+            (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'DevWS\DevWS.PwshLauncher.exe'),
+            'C:\Temp\devws-untrusted\DevWS.PwshLauncher.exe'
         )) {
-            $specs = @(Get-DevWSScheduledTaskSpecs -InstallRoot $f.Fixture.Root -PrivilegedRoot $f.Fixture.Privileged -PowerShellPath $candidate)
+            $specs = @(Get-DevWSScheduledTaskSpecs -InstallRoot $f.Fixture.Root -PrivilegedRoot $f.Fixture.Privileged -LauncherPath $candidate)
             $store = New-TestTaskRepairStore -Tasks $f.Tasks
             $threw = $null
 
@@ -19999,7 +20159,7 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
             catch { $threw = $_.Exception.Message }
 
             Assert-True ($null -ne $threw) "refused: $candidate"
-            Assert-Contains $threw "not a trusted absolute pwsh.exe" "the refusal names the trust policy for $candidate"
+            Assert-Contains $threw "not an administrator-protected DevWS launcher" "the refusal names the trust policy for $candidate"
             Assert-Equal 0 $script:TestTaskRepairStore.Registrations.Count "no registration for $candidate"
         }
     }
@@ -20058,7 +20218,7 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
         # Recorded root that does not match the resolved root.
         $mismatch = New-DevWSInstallMetadata
         $mismatch.privileged.root = 'C:\Program Files\SomewhereElse\privileged'
-        $mismatch.privileged.powerShellPath = $f.NewPath
+        $mismatch.privileged.launcherPath = $f.NewPath
 
         $result = Get-DevWSTaskRepairPreflight -TaskSpecs $f.Specs -Metadata $mismatch -MetadataPath $f.MetadataPath -InstallRoot $f.Fixture.Root -PrivilegedRoot $f.Fixture.Privileged
         Assert-Equal $false $result.Ok "a mismatched privileged root fails"
@@ -20112,10 +20272,10 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
         $after = [System.IO.File]::ReadAllBytes($f.MetadataPath)
 
         Assert-Equal ([System.Convert]::ToBase64String($before)) ([System.Convert]::ToBase64String($after)) "metadata bytes unchanged"
-        Assert-Equal $f.OldPath $f.Metadata.privileged.powerShellPath "in-memory metadata restored"
+        Assert-Equal $f.OldPath $f.Metadata.privileged.launcherPath "in-memory metadata restored"
 
         $reread = Read-DevWSInstallMetadata -Path $f.MetadataPath
-        Assert-Equal $f.OldPath $reread.privileged.powerShellPath "metadata on disk still records the old path"
+        Assert-Equal $f.OldPath $reread.privileged.launcherPath "metadata on disk still records the old path"
     }
 
     Test-Case "broker lifecycle follows the state observed before the repair" {
@@ -20178,7 +20338,7 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
             [pscustomobject]@{
                 TaskName  = $_.TaskName
                 TaskPath  = '\'
-                Actions   = @([pscustomobject]@{ Execute = $f.OldPath; Arguments = (Get-DevWSScheduledTaskActionArguments -Spec $_) })
+                Actions   = @([pscustomobject]@{ Execute = $f.NewPath; Arguments = (Get-DevWSLegacyScheduledTaskActionArguments -Spec $_) })
                 Principal = [pscustomobject]@{ RunLevel = 'Highest' }
                 Settings  = [pscustomobject]@{ MultipleInstances = 'IgnoreNew' }
                 Triggers  = @()
@@ -20190,7 +20350,8 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
         foreach ($spec in $f.OldSpecs) {
             $xmlByName[$spec.TaskName] = New-TestManagedTaskXml `
                 -Spec $spec `
-                -Execute $f.OldPath `
+                -Execute $f.NewPath `
+                -LegacyArguments `
                 -Broker:($spec.TaskName -eq 'DevWorkspace-ElevatedBroker')
         }
 
@@ -20204,28 +20365,34 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
             return $xmlByName[$TaskName]
         }
 
-        # A: the recorded interpreter itself is gone.
-        $summary = Invoke-DevWSHealthCheck -Context (& $makeContext $f.OldPath)
+        # A: a task action points at a removed executable.
+        $taskObjects[0].Actions[0].Execute = $f.OldPath
+
+        $summary = Invoke-DevWSHealthCheck -Context (& $makeContext '')
         $result = @($summary.Results | Where-Object { $_.Id -eq 'task-executable' })[0]
 
-        Assert-Equal $false $result.Ok "a stale recorded interpreter fails"
+        Assert-Equal $false $result.Ok "a missing task executable fails"
+        Assert-Contains $result.Message "does not exist" "the message names the missing executable"
         Assert-Contains $result.Message "-RepairTasks" "the message names the repair command"
 
-        # B: tasks drift from a valid recorded interpreter, shape intact.
-        $summary = Invoke-DevWSHealthCheck -Context (& $makeContext $f.NewPath)
+        $taskObjects[0].Actions[0].Execute = $f.NewPath
+
+        # B: the stable launcher is declared with the historical argument shape.
+        $summary = Invoke-DevWSHealthCheck -Context (& $makeContext '')
         $result = @($summary.Results | Where-Object { $_.Id -eq 'task-executable' })[0]
 
-        Assert-Equal $false $result.Ok "task drift fails"
+        Assert-Equal $false $result.Ok "legacy action arguments fail"
         Assert-Contains $result.Message "-RepairTasks" "repairable drift suggests the repair"
 
-        # C: definition damage is NOT presented as a routine package update.
-        $xmlByName['DevWorkspace-ElevatedHelper'] = $xmlByName['DevWorkspace-ElevatedHelper'] -replace '<Arguments>[^<]+</Arguments>', '<Arguments>-NoProfile -WindowStyle Hidden -File "C:\evil\evil.ps1"</Arguments>'
+        # C: definition damage is NOT presented as a routine task-binding update.
+        $xmlByName['DevWorkspace-ElevatedHelper'] = $xmlByName['DevWorkspace-ElevatedHelper'] -replace '<Arguments>[^<]+</Arguments>', '<Arguments>"C:\evil\evil.ps1"</Arguments>'
+        $taskObjects[0].Actions[0].Arguments = '"C:\evil\evil.ps1"'
 
-        $summary = Invoke-DevWSHealthCheck -Context (& $makeContext $f.NewPath)
+        $summary = Invoke-DevWSHealthCheck -Context (& $makeContext '')
         $result = @($summary.Results | Where-Object { $_.Id -eq 'task-executable' })[0]
 
         Assert-Equal $false $result.Ok "definition damage fails"
-        Assert-NotContains $result.Message "-RepairTasks" "definition damage is not a routine package update"
+        Assert-NotContains $result.Message "-RepairTasks" "definition damage is not a routine task-binding update"
         Assert-Contains $result.Message "install.ps1" "definition damage points at the installer"
     }
 
@@ -20238,7 +20405,7 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
 
         $region = $lib.Substring($start, $end - $start)
 
-        Assert-Contains $region 'Test-DevWSTrustedExecutablePath' "the repair target must satisfy the trusted-executable policy"
+        Assert-Contains $region 'Test-DevWSTrustedLauncherPath' "the repair target must satisfy the trusted launcher policy"
         Assert-Contains $region 'New-DevWSScheduledTaskDefinition' "the repair builds definitions through the canonical owner"
         Assert-Contains $region 'Get-DevWSScheduledTaskActionArguments' "the repair uses the canonical arguments"
 
@@ -27745,10 +27912,8 @@ Write-Output "REPLACEMENT-LOADED"
             PrivilegedRoot      = $fixture.Privileged
         }
 
-        $expectedPowerShell = Resolve-DevWSTrustedPowerShellPath
-        $context | Add-Member -NotePropertyName "PrivilegedPowerShellPath" -NotePropertyValue $expectedPowerShell
-
-        $specs   = @(Get-DevWSScheduledTaskSpecs -InstallRoot $fixture.Root -PrivilegedRoot $fixture.Privileged -PowerShellPath $expectedPowerShell)
+        $launcher = New-TestPwshLauncher -PrivilegedRoot $fixture.Privileged
+        $specs   = @(Get-DevWSScheduledTaskSpecs -InstallRoot $fixture.Root -PrivilegedRoot $fixture.Privileged)
         $queries = [System.Collections.Generic.List[object]]::new()
 
         function Get-ScheduledTask {
@@ -27762,7 +27927,7 @@ Write-Output "REPLACEMENT-LOADED"
                 [pscustomobject]@{
                     TaskName  = $_.TaskName
                     TaskPath  = "\"
-                    Actions   = @([pscustomobject]@{ Execute = $_.PowerShellPath; Arguments = "-NoProfile -WindowStyle Hidden -File `"$($_.Worker)`"" })
+                    Actions   = @([pscustomobject]@{ Execute = $_.LauncherPath; Arguments = (Get-DevWSScheduledTaskActionArguments -Spec $_) })
                     Principal = [pscustomobject]@{ RunLevel = "Highest" }
                     Settings  = [pscustomobject]@{
                         MultipleInstances          = "IgnoreNew"
@@ -27820,6 +27985,7 @@ Write-Output "REPLACEMENT-LOADED"
             "Install-DevWSApplicationFiles",
             "Get-DevWSInstallConfigPlan",
             "Initialize-DevWSWorkspaceConfig",
+            "Install-DevWSPwshLauncher",
             "Install-DevWSScheduledTasks",
             "Install-DevWSLegacyShim",
             "Install-DevWSTerminalShortcut",

@@ -860,8 +860,8 @@ function Get-DevWSWorkerKindExpectedScriptPath {
 
 function Get-DevWSWorkerKindExpectation {
     # The authenticated-server expectation for one Kind: fixed task name, the
-    # task-declared executable, the task-declared token-aware argument list and
-    # the protected worker script bound to the Kind. Fails closed when the
+    # stable protected launcher declaration, the worker token-aware argv shape
+    # and the protected worker script bound to the Kind. Fails closed when the
     # installed task declaration does not match the fixed shape.
     param(
         [Parameter(Mandatory)]
@@ -874,25 +874,27 @@ function Get-DevWSWorkerKindExpectation {
     $declaration = Get-DevWSScheduledTaskDeclaration -TaskName $taskName
     $prefix = Get-DevWSWorkerFixedArgumentPrefix
 
-    if ($null -eq $declaration.Argv -or $declaration.Argv.Count -ne ($prefix.Count + 1)) {
-        throw "The '$taskName' scheduled task declaration does not match the fixed worker action shape (expected '$(($prefix -join ' ')) <script>')."
+    if ([string]::IsNullOrWhiteSpace([string]$declaration.Exec) -or
+        -not (Test-DevWSTrustedLauncherPath -Path ([string]$declaration.Exec) -PrivilegedRoot (Get-DevWSPrivilegedInstallRoot))) {
+        throw "The '$taskName' scheduled task does not declare the trusted stable DevWS launcher."
     }
 
-    for ($index = 0; $index -lt $prefix.Count; $index++) {
-        if ($declaration.Argv[$index] -cne $prefix[$index]) {
-            throw "The '$taskName' scheduled task declaration has an unexpected argument '$($declaration.Argv[$index])'."
-        }
+    if ($null -eq $declaration.Argv -or $declaration.Argv.Count -ne 1) {
+        throw "The '$taskName' scheduled task declaration does not match the fixed launcher action shape (expected '<protected worker script>')."
     }
 
-    if (-not (Test-DevWSWorkerPathIdentityEqual -Left $declaration.Argv[$prefix.Count] -Right $scriptPath)) {
+    if (-not (Test-DevWSWorkerPathIdentityEqual -Left $declaration.Argv[0] -Right $scriptPath)) {
         throw "The '$taskName' scheduled task declaration does not point at the expected protected worker script."
     }
+
+    $expectedArgv = @($prefix) + @($scriptPath)
 
     return [pscustomobject]@{
         TaskName = $taskName
         Kind     = $Kind
-        Exec     = $declaration.Exec
-        Argv     = @($declaration.Argv)
+        Launcher = [string]$declaration.Exec
+        Exec     = (Resolve-DevWSTrustedPowerShellPath)
+        Argv     = @($expectedArgv)
         Script   = $scriptPath
     }
 }
@@ -1256,9 +1258,13 @@ function Initialize-DevWSWorkerClientAuthentication {
     }
 
     try {
+        if (-not (Test-DevWSTrustedExecutablePath -Path ([string]$record.ImagePath))) {
+            throw "the connected worker image '$([string]$record.ImagePath)' is not a trusted PowerShell executable"
+        }
+
         $validation = Test-DevWSWorkerServerIdentityRecord `
             -Record $record `
-            -ExpectedExec $expected.Exec `
+            -ExpectedExec ([string]$record.ImagePath) `
             -ExpectedArgv @($expected.Argv) `
             -ExpectedUserSid (Get-DevWSCurrentUserSid) `
             -ExpectedSessionId (Get-DevWSCurrentTokenSessionId)
@@ -1847,6 +1853,12 @@ function Start-DevWSScheduledTask {
     )
 
     $schtasks = Get-DevWSTrustedSystemExecutable -Name "schtasks.exe"
+
+    $readiness = Get-DevWSScheduledTaskLaunchReadiness -TaskName $TaskName
+
+    if (-not $readiness.Ok) {
+        throw $readiness.Error
+    }
 
     $result = Invoke-DevWSBoundedProcess `
         -FilePath $schtasks `

@@ -508,9 +508,12 @@ Exactly five DevWS-managed scheduled tasks are created at install time:
 | `DevWorkspace-ElevatedBroker` | Persistent broker; owns the terminal half of a launch. |
 
 Each runs as the installing user, interactively, at the highest available run level, with a
-single-instance policy, and with an action built from an absolute trusted PowerShell path
-and a protected worker script. The broker additionally starts at logon, has no execution
-time limit, is battery-safe and restarts on failure.
+single-instance policy, and with an action built from the stable administrator-protected
+launcher and a protected worker script. The launcher resolves the current trusted PowerShell
+7+ installation at execution time and keeps the worker in a kill-on-close job object. No task
+contains a versioned PowerShell package path and there is no `PATH` lookup. The broker
+additionally starts at logon, has no execution time limit, is battery-safe and restarts on
+failure.
 
 DevWS never reads, modifies or removes scheduled tasks it does not own, and it has no
 dependency on any external scheduled task.

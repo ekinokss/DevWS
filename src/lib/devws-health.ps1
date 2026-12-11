@@ -659,67 +659,60 @@ function Invoke-DevWSHealthCheck {
         },
         @{
             Id          = "task-executable"
-            Description = "Scheduled tasks use the absolute trusted PowerShell executable"
+            Description = "Scheduled tasks use the stable privileged launcher"
             Test        = {
                 if ($null -eq $taskIndex) {
                     throw $taskIndexError
                 }
 
-                $expected = ""
+                $launcherPath = Get-DevWSPwshLauncherPath -PrivilegedRoot $Context.PrivilegedRoot
 
-                if ($null -ne $Context.PSObject.Properties["PrivilegedPowerShellPath"]) {
-                    $expected = [string]$Context.PrivilegedPowerShellPath
+                if (-not (Test-DevWSTrustedLauncherPath -Path $launcherPath -PrivilegedRoot $Context.PrivilegedRoot)) {
+                    throw ("the stable privileged PowerShell launcher '$launcherPath' is missing or untrusted; run install.ps1 from an elevated PowerShell 7 shell (normal mode)")
                 }
 
-                $recorded = $expected
-
-                if ([string]::IsNullOrWhiteSpace($expected)) {
-                    # Legacy metadata (or a test context) without the recorded
-                    # path: require the running trusted installation instead.
-                    $expected = Resolve-DevWSTrustedPowerShellPath
+                try {
+                    $null = Resolve-DevWSTrustedPowerShellPath -VerifyRuntime
+                }
+                catch {
+                    throw ("no working trusted PowerShell 7+ installation is currently resolvable: $($_.Exception.Message)")
                 }
 
-                if (-not (Test-DevWSTrustedExecutablePath -Path $expected)) {
-                    if (-not [string]::IsNullOrWhiteSpace($recorded)) {
-                        # The recorded interpreter itself is gone or no longer a
-                        # trusted candidate. That is the package-update case.
-                        throw ("the recorded trusted PowerShell executable '$recorded' is missing or is no longer a trusted candidate (typical after a PowerShell package update); repair the managed task bindings with: install.ps1 -RepairTasks  (from an elevated PowerShell 7 shell)")
-                    }
-
-                    return $false
-                }
-
-                foreach ($spec in @(Get-DevWSScheduledTaskSpecs -InstallRoot $Context.InstallRoot -PrivilegedRoot $Context.PrivilegedRoot -PowerShellPath $expected)) {
+                foreach ($spec in @(Get-DevWSScheduledTaskSpecs -InstallRoot $Context.InstallRoot -PrivilegedRoot $Context.PrivilegedRoot)) {
                     if (-not $taskIndex.ContainsKey([string]$spec.TaskName)) {
                         return $false
                     }
 
                     $task = $taskIndex[[string]$spec.TaskName]
                     $execute = ""
+                    $arguments = ""
 
                     if (@($task.Actions).Count -gt 0) {
                         $execute = [string]$task.Actions[0].Execute
+                        $arguments = [string]$task.Actions[0].Arguments
                     }
 
                     if ([string]::IsNullOrWhiteSpace($execute)) {
-                        return $false
+                        throw ("the scheduled task '$($spec.TaskName)' has no executable; run install.ps1 -RepairTasks")
                     }
 
-                    if ($execute.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) {
+                    if (-not (Test-Path -LiteralPath $execute -PathType Leaf)) {
+                        throw ("the scheduled task '$($spec.TaskName)' executes '$execute', which does not exist (typical after a PowerShell package update or a removed launcher); repair the managed task bindings with: install.ps1 -RepairTasks  (from an elevated PowerShell 7 shell)")
+                    }
+
+                    $expectedArguments = Get-DevWSScheduledTaskActionArguments -Spec $spec
+
+                    if ($execute.Equals($launcherPath, [StringComparison]::OrdinalIgnoreCase) -and
+                        $arguments -ceq $expectedArguments) {
                         continue
                     }
 
-                    # The executable does not match. Only a task that still has
-                    # the complete DevWS-managed shape apart from that
-                    # executable is the repairable package-update condition; any
-                    # other drift stays a distinct installer problem and must
-                    # not be presented as a routine PowerShell update.
                     $repairable = $false
 
                     if ([string]$task.TaskPath -eq "\") {
                         try {
                             $xml = Export-ScheduledTask -TaskName $spec.TaskName -ErrorAction Stop
-                            $shape = Get-DevWSScheduledTaskShapeAssessment -Spec $spec -DefinitionXml $xml
+                            $shape = Get-DevWSScheduledTaskShapeAssessment -Spec $spec -DefinitionXml $xml -AllowLegacyPowerShellAction
                             $repairable = [bool]$shape.Ok
                         }
                         catch {
@@ -728,10 +721,10 @@ function Invoke-DevWSHealthCheck {
                     }
 
                     if ($repairable) {
-                        throw ("the scheduled task '$($spec.TaskName)' still executes '$execute', not the recorded trusted PowerShell executable '$expected' (typical after a PowerShell package update); repair the managed task bindings with: install.ps1 -RepairTasks  (from an elevated PowerShell 7 shell)")
+                        throw ("the scheduled task '$($spec.TaskName)' executes '$execute', not the stable privileged launcher '$launcherPath'; repair the managed task bindings with: install.ps1 -RepairTasks  (from an elevated PowerShell 7 shell)")
                     }
 
-                    throw ("the scheduled task '$($spec.TaskName)' has an unexpected definition (execute '$execute', expected '$expected'); the DevWS-managed shape no longer matches, so run install.ps1 (normal mode) to repair the installation")
+                    throw ("the scheduled task '$($spec.TaskName)' has an unexpected definition (execute '$execute', expected '$launcherPath'); the DevWS-managed shape no longer matches, so run install.ps1 (normal mode) to repair the installation")
                 }
 
                 return $true

@@ -233,9 +233,10 @@ Re-run the installer from an elevated PowerShell 7 session to update idempotentl
 .\install.ps1
 ```
 
-If a packaged PowerShell installation has updated and `ws doctor` or
-`install.ps1 -HealthCheck` reports that the managed tasks still point at a missing
-interpreter, repair only those bindings:
+Current installs use a stable privileged launcher, so a PowerShell package update no longer
+invalidates the five managed tasks. If an older install still has version-stamped
+`pwsh.exe` task bindings, `ws doctor` or `install.ps1 -HealthCheck` names the missing
+executable. Migrate those bindings without reinstalling the application:
 
 ```powershell
 .\install.ps1 -RepairTasks

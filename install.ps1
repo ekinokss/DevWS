@@ -14,7 +14,7 @@
 #   install.ps1 -ResetConfig      replace the canonical config with the default
 #   install.ps1 -ResetConfig -Force   skip the reset confirmation
 #   install.ps1 -HealthCheck      non-destructive health check only
-#   install.ps1 -RepairTasks      restore stale managed task PowerShell bindings
+#   install.ps1 -RepairTasks      migrate stale managed task bindings to the stable launcher
 #                                 (after a packaged PowerShell update) without
 #                                 reinstalling anything else
 #   install.ps1 -PackageMode      non-interactive ordinary install/update for a
@@ -89,8 +89,7 @@ try {
         $metadata       = Read-DevWSInstallMetadata -Path $metadataPath
         $specs          = @(Get-DevWSScheduledTaskSpecs `
             -InstallRoot $installRoot `
-            -PrivilegedRoot $privilegedRoot `
-            -PowerShellPath $trustedPowerShell)
+            -PrivilegedRoot $privilegedRoot)
 
         $preflight = Get-DevWSTaskRepairPreflight `
             -TaskSpecs $specs `
@@ -109,11 +108,11 @@ try {
             -MetadataPath $metadataPath
 
         if ($repair.Status -eq "current") {
-            Write-Host "  all five managed tasks and the recorded metadata already use this executable; nothing was changed."
+            Write-Host "  all five managed tasks and the recorded metadata already use the stable privileged launcher; nothing was changed."
         }
         else {
             Write-Host ("  repaired {0} task(s): {1}" -f @($repair.ChangedTasks).Count, (@($repair.ChangedTasks) -join ", "))
-            Write-Host ("  recorded PowerShell path: {0}" -f $repair.PowerShellPath)
+            Write-Host ("  recorded launcher path: {0}" -f $repair.PowerShellPath)
             Write-Host ("  metadata: {0}" -f $(if ($repair.MetadataUpdated) { "updated" } else { "already current" }))
             Write-Host ("  broker: {0}" -f $(if (-not $repair.BrokerWasRunning) { "was not running; left stopped (starts on demand or at logon)" } elseif ($repair.BrokerRestarted) { "was running; restarted" } else { "was running; restart deferred" }))
         }
@@ -200,8 +199,9 @@ try {
     $installRoot = Get-DevWSInstallRoot
 
     # Public Security Phase 1: resolve the administrator-protected privileged
-    # root and validate the absolute trusted PowerShell executable BEFORE any
-    # modification. A failed resolution leaves the machine untouched.
+    # root and verify that a trusted PowerShell 7+ installation is available
+    # BEFORE any modification. A failed resolution leaves the machine untouched.
+    # Scheduled tasks themselves execute the stable launcher, not this path.
     $privilegedRoot    = Get-DevWSPrivilegedInstallRoot
     $trustedPowerShell = Resolve-DevWSTrustedPowerShellPath -VerifyRuntime
 
@@ -244,6 +244,9 @@ try {
     $nativeRuntime = Install-DevWSNativeRuntime -RepoRoot $RepoRoot -InstallRoot $installRoot -PrivilegedRoot $privilegedRoot
     Write-Host "  generated native runtime: $nativeRuntime"
     Write-Host "  privileged native runtime: $(Get-DevWSPrivilegedNativeDllPath)"
+
+    $launcherPath = Install-DevWSPwshLauncher -RepoRoot $RepoRoot -PrivilegedRoot $privilegedRoot
+    Write-Host "  stable privileged launcher: $launcherPath"
 
     $installed = @(Install-DevWSApplicationFiles -RepoRoot $RepoRoot -InstallRoot $installRoot)
     Write-Host "  staged $($installed.Count) user-owned source-managed files under $installRoot"
@@ -339,6 +342,7 @@ try {
     $metadata.config.action = $configResult.Action
     $metadata.privileged.root = $privilegedRoot
     $metadata.privileged.powerShellPath = $trustedPowerShell
+    $metadata.privileged.launcherPath = $launcherPath
 
     if ($configResult.Backup) {
         $metadata.config.backup = $configResult.Backup
@@ -351,7 +355,7 @@ try {
     Write-DevWSInstallSection "4/9 Scheduled tasks"
 
     $taskResults = @(Install-DevWSScheduledTasks `
-        -Specs (Get-DevWSScheduledTaskSpecs -InstallRoot $installRoot -PrivilegedRoot $privilegedRoot -PowerShellPath $trustedPowerShell) `
+        -Specs (Get-DevWSScheduledTaskSpecs -InstallRoot $installRoot -PrivilegedRoot $privilegedRoot) `
         -BackupRoot $backupRoot `
         -Metadata $metadata)
 
