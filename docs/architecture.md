@@ -59,14 +59,19 @@ principles are:
 | Component | Integrity | Lifetime | Role |
 | --- | --- | --- | --- |
 | **CLI** (`ws.ps1`) | Medium (user) | one process per command | Parses the command, loads and validates configuration, performs config-only work, and drives lifecycle operations. |
-| **Coordinator** | Medium (user) | persistent, per user session | Optional warm host for the hotkey launch path. It removes process-start latency and runs the same canonical launch transaction as the CLI. |
+| **Coordinator** | Medium (user) | persistent, per user session | Optional warm host for the hotkey launch path. It removes process-start latency, runs the same canonical launch transaction as the CLI, sends admission plus terminal outcome frames, caches bounded `requestId` results for idempotent retries, and exits on stale deployed code. |
 | **Elevated broker** | High (administrator) | persistent, started at logon | Owns the terminal half of a launch behind a prepare/go barrier, and executes terminal focus and capture. |
 | **Short-lived workers** | High (administrator) | one process per operation | Launch helper, capture, focus and reset. Each serves exactly one authenticated request and exits. |
 | **AutoHotkey host** | Medium (user) | persistent | Global hotkeys, plus the two window operations that are not implemented natively (see §13). |
 | **Native assembly** | loaded by the calling component | per process | In-process Win32 and Windows API interop (see §12). |
 
 The CLI and the coordinator share one implementation of the launch transaction, so the
-cold path and the warm path cannot drift apart.
+cold path and the warm path cannot drift apart. The generated hotkey client registers its
+launch hotkeys with `RegisterHotKey`, waits for the coordinator's terminal outcome rather
+than treating admission as success, and records bounded diagnostics in
+`%LOCALAPPDATA%\DevWS\state\hotkey-diagnostics.log`. Installer upgrades stop the verified
+same-user coordinator before replacing runtime files so a stale host cannot keep serving
+outdated protocol or policy.
 
 ## 3. Integrity boundary
 

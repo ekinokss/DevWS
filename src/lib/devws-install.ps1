@@ -2686,129 +2686,55 @@ function New-DevWSTerminalShortcutContent {
         [string]$BindingsPath
     )
 
-    # Stage 1: Alt+Shift+T sends a launch request directly to the warm normal
-    # coordinator over a current-user-only local pipe. The hotkey script stays
-    # policy-free: it probes/sends and, only when the coordinator is
-    # unavailable, starts it once and retries briefly before falling back to
-    # the exact previous hidden `pwsh ... ws.ps1 launch` behavior.
-    $defaultAppScript = Join-Path (Get-DevWSDefaultInstallRoot) "app\ws.ps1"
-    $coordinatorPath  = Join-Path (Split-Path -Parent $AppScriptPath) "coordinator.ps1"
+    # The shipped template is the single source of truth for the managed
+    # hotkey core. Default installed paths keep the template's EnvGet form;
+    # fixture/custom paths receive literal quoted paths.
+    $templatePath = Join-Path (Split-Path -Parent $PSScriptRoot) "hotkeys\TerminalShortcut.ahk"
 
-    if ([string]::Equals($AppScriptPath, $defaultAppScript, [StringComparison]::OrdinalIgnoreCase)) {
-        $coordinatorLine = 'global DevWSCoordinatorScript := EnvGet("LOCALAPPDATA") "\DevWS\app\coordinator.ps1"'
-        $appLine         = 'global DevWSAppScript := EnvGet("LOCALAPPDATA") ''\DevWS\app\ws.ps1'''
-    }
-    else {
-        $coordinatorLine = 'global DevWSCoordinatorScript := ' + (ConvertTo-DevWSAhkSingleQuotedString -Value $coordinatorPath)
-        $appLine         = 'global DevWSAppScript := ' + (ConvertTo-DevWSAhkSingleQuotedString -Value $AppScriptPath)
+    if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) {
+        throw "The TerminalShortcut.ahk template was not found at '$templatePath'."
     }
 
-    $lines = @(
-        "#Requires AutoHotkey v2.0",
-        "#SingleInstance Force",
-        "",
-        "; Alt + Shift + T -> warm DevWS coordinator launch (local IPC)",
-        "!+t::DevWSLaunchWorkspace()",
-        "",
-        "; --- DevWS Stage 1 warm coordinator client (managed; do not edit) ---------",
-        'global DevWSCoordinatorPipe := "DevWS.Coordinator.v1"',
-        $coordinatorLine,
-        $appLine,
-        "",
-        "DevWSLaunchWorkspace() {",
-        "    if (DevWSCoordinatorRequest())",
-        "        return",
-        "",
-        "    ; Bounded recovery: start the coordinator once, retry briefly, then fall",
-        "    ; back to the exact hidden launch behavior (slow but semantically equal).",
-        "    DevWSCoordinatorStart()",
-        "    deadline := A_TickCount + 6000",
-        "",
-        "    while (A_TickCount < deadline) {",
-        "        Sleep 150",
-        "",
-        "        if (DevWSCoordinatorRequest())",
-        "            return",
-        "    }",
-        "",
-        "    Run('pwsh.exe -NoLogo -NoProfile -WindowStyle Hidden -File `"' DevWSAppScript '`" launch', , `"Hide`")",
-        "}",
-        "",
-        "DevWSCoordinatorStart() {",
-        "    if (!FileExist(DevWSCoordinatorScript))",
-        "        return false",
-        "",
-        "    try",
-        "        Run('pwsh.exe -NoLogo -NoProfile -WindowStyle Hidden -File `"' DevWSCoordinatorScript '`"', , `"Hide`")",
-        "    catch",
-        "        return false",
-        "",
-        "    return true",
-        "}",
-        "",
-        "DevWSCoordinatorProbe() {",
-        "    h := DllCall(`"CreateFile`", `"Str`", `"\\.\pipe\`" DevWSCoordinatorPipe, `"UInt`", 0xC0000000, `"UInt`", 3, `"Ptr`", 0, `"UInt`", 3, `"UInt`", 0, `"Ptr`", 0, `"Ptr`")",
-        "",
-        "    if (h = -1 || h = 0)",
-        "        return false",
-        "",
-        "    DllCall(`"CloseHandle`", `"Ptr`", h)",
-        "    return true",
-        "}",
-        "",
-        "DevWSCoordinatorRequest() {",
-        '    request := ''{"version":1,"command":"launch"}'' . "`n"',
-        "    size := StrPut(request, `"UTF-8`")",
-        "    buf := Buffer(size, 0)",
-        "    StrPut(request, buf, `"UTF-8`")",
-        "",
-        "    h := DllCall(`"CreateFile`", `"Str`", `"\\.\pipe\`" DevWSCoordinatorPipe, `"UInt`", 0xC0000000, `"UInt`", 3, `"Ptr`", 0, `"UInt`", 3, `"UInt`", 0, `"Ptr`", 0, `"Ptr`")",
-        "",
-        "    if (h = -1 || h = 0)",
-        "        return false",
-        "",
-        "    written := 0",
-        "    ok := DllCall(`"WriteFile`", `"Ptr`", h, `"Ptr`", buf, `"UInt`", size - 1, `"UInt*`", &written, `"Ptr`", 0)",
-        "    ack := `"`"",
-        "",
-        "    if (ok) {",
-        "        deadline := A_TickCount + 5000",
-        "        avail := 0",
-        "",
-        "        while (A_TickCount < deadline) {",
-        "            if (!DllCall(`"PeekNamedPipe`", `"Ptr`", h, `"Ptr`", 0, `"UInt`", 0, `"Ptr`", 0, `"UInt*`", &avail, `"Ptr`", 0))",
-        "                break",
-        "",
-        "            if (avail)",
-        "                break",
-        "",
-        "            Sleep 5",
-        "        }",
-        "",
-        "        if (avail) {",
-        "            rbuf := Buffer(4096, 0)",
-        "            read := 0",
-        "",
-        "            if (DllCall(`"ReadFile`", `"Ptr`", h, `"Ptr`", rbuf, `"UInt`", rbuf.Size, `"UInt*`", &read, `"Ptr`", 0) && read > 0)",
-        "                ack := StrGet(rbuf, read, `"UTF-8`")",
-        "        }",
-        "    }",
-        "",
-        "    DllCall(`"CloseHandle`", `"Ptr`", h)",
-        '    return ack != "" && InStr(ack, ''"ok":true'')',
-        "}",
-        "",
-        "; Ensure the warm coordinator is running once at login (idempotent; hidden).",
-        "if (!DevWSCoordinatorProbe())",
-        "    DevWSCoordinatorStart()",
-        "",
-        "; Additional set launch hotkeys (generated derived state; safe to be absent)",
-        (Get-DevWSManagedHotkeyIncludeLine -BindingsPath $BindingsPath)
-    )
+    $content = Get-Content -LiteralPath $templatePath -Raw
+    $defaultAppScript      = Join-Path (Get-DevWSDefaultInstallRoot) "app\ws.ps1"
+    $defaultBindingsPath   = Join-Path (Get-DevWSDefaultInstallRoot) "state\hotkeys\bindings.ahk"
+    $localAppData          = $env:LOCALAPPDATA
 
-    return (($lines -join "`r`n") + "`r`n")
+    if ([string]::IsNullOrWhiteSpace($localAppData)) {
+        $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
+    }
+
+    $content = $content.Replace('%LOCALAPPDATA%', $localAppData)
+
+    $usesDefaultApp      = [string]::Equals($AppScriptPath, $defaultAppScript, [StringComparison]::OrdinalIgnoreCase)
+    $usesDefaultBindings = [string]::Equals($BindingsPath, $defaultBindingsPath, [StringComparison]::OrdinalIgnoreCase)
+
+    if (-not $usesDefaultApp) {
+        $coordinatorPath = Join-Path (Split-Path -Parent $AppScriptPath) "coordinator.ps1"
+        $content = $content.Replace(
+            'global DevWSCoordinatorScript := EnvGet("LOCALAPPDATA") "\DevWS\app\coordinator.ps1"',
+            'global DevWSCoordinatorScript := ' + (ConvertTo-DevWSAhkSingleQuotedString -Value $coordinatorPath)
+        )
+        $content = $content.Replace(
+            'global DevWSAppScript := EnvGet("LOCALAPPDATA") ''\DevWS\app\ws.ps1''',
+            'global DevWSAppScript := ' + (ConvertTo-DevWSAhkSingleQuotedString -Value $AppScriptPath)
+        )
+    }
+
+    if (-not $usesDefaultBindings) {
+        $content = $content.Replace(
+            '#Include "*i ' + $localAppData + '\DevWS\state\hotkeys\bindings.ahk"',
+            (Get-DevWSManagedHotkeyIncludeLine -BindingsPath $BindingsPath)
+        )
+        $diagnosticPath = Join-Path (Split-Path -Parent (Split-Path -Parent $BindingsPath)) "hotkey-diagnostics.log"
+        $content = $content.Replace(
+            'global DevWSHotkeyDiagnosticPath := EnvGet("LOCALAPPDATA") "\DevWS\state\hotkey-diagnostics.log"',
+            'global DevWSHotkeyDiagnosticPath := ' + (ConvertTo-DevWSAhkSingleQuotedString -Value $diagnosticPath)
+        )
+    }
+
+    return $content
 }
-
 function Test-DevWSLegacyHotkeyContent {
     param([AllowEmptyString()][string]$Content)
 
@@ -2826,8 +2752,12 @@ function Test-DevWSRetiredExternalBinding {
 
 function Get-DevWSManagedHotkeyShape {
     # Pure structural classification of a Startup hotkey core:
-    #   stage1 - managed coordinator launcher (current, and the immediate
-    #            predecessor that also carried the retired external binding);
+    #   v2     - protocol-v2 coordinator client with native RegisterHotKey
+    #            delivery, admission/final outcome handling and failure
+    #            diagnostics (current);
+    #   stage1 - older managed coordinator launcher (previous shape, including
+    #            the immediate predecessor that also carried the retired
+    #            external binding);
     #   direct - older managed hidden `pwsh ... ws.ps1 launch` hotkey;
     #   ''     - not a DevWS-managed structure.
     # A shape is decided by the managed contract, never by one keyword.
@@ -2838,6 +2768,19 @@ function Get-DevWSManagedHotkeyShape {
     )
 
     $text = "$Content"
+
+    $v2 = (
+        $text.IndexOf("DevWSCoordinatorProtocol := 2", [StringComparison]::Ordinal) -ge 0 -and
+        $text.IndexOf("DevWSRegisterSystemHotkey", [StringComparison]::Ordinal) -ge 0 -and
+        $text.IndexOf("DevWSRequestCoordinatorLaunch", [StringComparison]::Ordinal) -ge 0 -and
+        $text.IndexOf("DevWS.Coordinator.v1", [StringComparison]::Ordinal) -ge 0 -and
+        (
+            $text.IndexOf((Join-Path $InstallRoot "app\coordinator.ps1"), [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $text.IndexOf('\DevWS\app\coordinator.ps1', [StringComparison]::OrdinalIgnoreCase) -ge 0
+        )
+    )
+
+    if ($v2) { return "v2" }
 
     $stage1 = (
         $text.IndexOf("!+t::DevWSLaunchWorkspace()", [StringComparison]::Ordinal) -ge 0 -and
@@ -2890,7 +2833,7 @@ function Test-DevWSManagedHotkeyContent {
 
     $shape = Get-DevWSManagedHotkeyShape -Content $text -InstallRoot $InstallRoot
 
-    if ($shape -eq "stage1") { return $true }
+    if ($shape -in @("v2", "stage1")) { return $true }
     if ($shape -eq "direct") { return (Test-DevWSRetiredExternalBinding -Content $text) }
 
     return $false
@@ -2920,9 +2863,11 @@ function Test-DevWSHistoricalManagedHotkeyContent {
 }
 
 function Test-DevWSCoordinatorHotkeyContract {
-    # Stage 1 contract used by health: the normal hotkey path must send the
-    # launch request to the warm coordinator over current-user-only local IPC
-    # and must not run pwsh directly on that path.
+    # Current hotkey contract used by health: the default launch hotkey must be
+    # registered natively (so elevated foreground windows cannot block it),
+    # speak protocol v2 to the warm coordinator over current-user-only local
+    # IPC, wait for a terminal outcome, and retain the bounded CLI fallback for
+    # a wholly unavailable coordinator.
     param(
         [AllowEmptyString()][string]$Content,
         [Parameter(Mandatory)]
@@ -2931,12 +2876,18 @@ function Test-DevWSCoordinatorHotkeyContract {
 
     $text = "$Content"
 
-    if ($text.IndexOf("DevWSLaunchWorkspace", [StringComparison]::Ordinal) -lt 0) {
-        return $false
-    }
-
-    if ($text.IndexOf("DevWS.Coordinator.v1", [StringComparison]::Ordinal) -lt 0) {
-        return $false
+    foreach ($required in @(
+        "DevWSLaunchWorkspace",
+        "DevWS.Coordinator.v1",
+        "DevWSCoordinatorProtocol := 2",
+        "DevWSRegisterSystemHotkey",
+        "DevWSRequestCoordinatorLaunch",
+        "DevWSRunCliFallback",
+        "DevWSWriteDiagnostic"
+    )) {
+        if ($text.IndexOf($required, [StringComparison]::Ordinal) -lt 0) {
+            return $false
+        }
     }
 
     if ($text.IndexOf("!+t::Run('pwsh", [StringComparison]::Ordinal) -ge 0) {
@@ -3035,6 +2986,31 @@ function Start-DevWSInstalledHotkey {
     Start-Process -FilePath (Get-DevWSAutoHotkeyPath) -ArgumentList "`"$HotkeyPath`"" | Out-Null
 
     return $true
+}
+
+function Test-DevWSStartupEntryDisabled {
+    # Read-only check of Windows' per-user Startup approval state. A disabled
+    # Startup entry (odd first byte in StartupApproved\StartupFolder) must stay
+    # disabled across an installer update; starting it would also launch the
+    # hotkey host from the elevated installer instead of the user's session.
+    param(
+        [Parameter(Mandatory)]
+        [string]$FileName
+    )
+
+    try {
+        $key = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder' -ErrorAction Stop
+        $property = $key.PSObject.Properties[$FileName]
+
+        if ($null -eq $property -or $property.Value -isnot [byte[]] -or @($property.Value).Count -lt 1) {
+            return $false
+        }
+
+        return (([byte[]]$property.Value)[0] -band 1) -ne 0
+    }
+    catch {
+        return $false
+    }
 }
 
 # ---------------------------------------------------------------------------

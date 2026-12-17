@@ -40,6 +40,7 @@ foreach ($libName in @(
     "devws-bindings.ps1",
     "devws-worker-protocol.ps1",
     "devws-install.ps1",
+    "devws-coordinator.ps1",
     "devws-health.ps1"
 )) {
     . (Join-Path $LibDir $libName)
@@ -221,6 +222,24 @@ try {
 
     # --- 1. Application files ----------------------------------------------
     Write-DevWSInstallSection "1/9 Application files"
+
+    # The warm coordinator holds loaded user-runtime code. Stop the verified
+    # same-user process BEFORE replacing app files so an incompatible or stale
+    # host can never keep serving requests from the old generation during or
+    # after an upgrade. It is started fresh on demand (or at next logon).
+    $coordinatorStop = Stop-DevWSCoordinator `
+        -PipeName (Get-DevWSCoordinatorPipeName) `
+        -InstallRoot $installRoot
+
+    if ($coordinatorStop.State -in @("stopped", "stopped-fallback")) {
+        Write-Host "  stopped the warm coordinator (PID $($coordinatorStop.Pid)) before replacing runtime files"
+    }
+    elseif ($coordinatorStop.State -eq "absent") {
+        Write-Host "  the warm coordinator was not running"
+    }
+    else {
+        throw "The running DevWS coordinator could not be stopped safely ($($coordinatorStop.State): $($coordinatorStop.Error)). Installation aborted before replacing runtime files."
+    }
 
     # A long-lived broker must not keep running while its administrator-
     # protected runtime is replaced. Stop the exact managed task first; it is
@@ -489,8 +508,24 @@ try {
     Write-Host "  $($hotkeyResult.Message)"
 
     if ($hotkeyResult.Status -in @("installed", "updated", "replaced")) {
-        [void](Start-DevWSInstalledHotkey -HotkeyPath $hotkeyPath)
-        Write-Host "  reloaded it through AutoHotkey v2 (#SingleInstance Force)"
+        $hotkeyFileDisabled = Test-DevWSStartupEntryDisabled -FileName (Split-Path -Leaf $hotkeyPath)
+
+        if ($hotkeyFileDisabled) {
+            # The user disabled this Startup entry. Keep it disabled and stop
+            # only an already-running exact managed script instance so stale
+            # old hotkey code cannot remain resident.
+            $oldHotkeyStop = Stop-DevWSManagedHotkeyProcesses -HotkeyPath $hotkeyPath
+
+            if ($oldHotkeyStop.State -eq "stopped") {
+                Write-Host "  stopped stale managed TerminalShortcut process(es): $((@($oldHotkeyStop.Pids) -join ', '))"
+            }
+
+            Write-Host "  Startup entry is disabled; left disabled and not started from the elevated installer"
+        }
+        else {
+            [void](Start-DevWSInstalledHotkey -HotkeyPath $hotkeyPath)
+            Write-Host "  reloaded it through AutoHotkey v2 (#SingleInstance Force)"
+        }
     }
 
     if ($hotkeyResult.Status -eq "unknown") {

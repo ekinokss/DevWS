@@ -432,7 +432,9 @@ ws sync-hotkeys
 ```
 
 DevWS does not depend on, create, modify or remove any external scheduled task in order
-to provide a hotkey.
+to provide a hotkey. Managed launch hotkeys use native OS registration and the warm
+coordinator waits for the terminal restoration result; failures are reported in a
+lightweight notification and the bounded `%LOCALAPPDATA%\DevWS\state\hotkey-diagnostics.log`.
 
 ## Privileged operations
 

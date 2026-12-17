@@ -215,12 +215,12 @@ function New-DevWSBindingsAhkContent {
     }
 
     if ($canonicalDefault -cne "alt+shift+t") {
-        # The managed core defines Alt+Shift+T. Disable it at load time when the
-        # owner explicitly selected a different default-workspace shortcut, so
-        # config remains the single source of truth without editing the core.
+        # The managed core registers Alt+Shift+T natively via RegisterHotKey.
+        # Replace that registration at load time when the owner explicitly
+        # selected a different default-workspace shortcut, so config remains
+        # the single source of truth without editing the core.
         $lines.Add("; Default workspace shortcut: $canonicalDefault")
-        $lines.Add("Hotkey('!+t', 'Off')")
-        $lines.Add((ConvertTo-DevWSAhkBindingHotkey -Hotkey $canonicalDefault) + "::DevWSLaunchWorkspace()")
+        $lines.Add("DevWSSetDefaultHotkey(" + (ConvertTo-DevWSAhkSingleQuotedString -Value (ConvertTo-DevWSAhkBindingHotkey -Hotkey $canonicalDefault)) + ")")
     }
 
     foreach ($binding in @($Bindings)) {
@@ -231,8 +231,10 @@ function New-DevWSBindingsAhkContent {
         $hotkey = ConvertTo-DevWSAhkBindingHotkey -Hotkey ([string]$binding.hotkey)
         $setId  = [string]$binding.setId
 
-        $command = 'pwsh.exe -NoLogo -NoProfile -WindowStyle Hidden -File "' + $AppScriptPath + '" launch ' + $setId
-        $lines.Add($hotkey + "::Run(" + (ConvertTo-DevWSAhkSingleQuotedString -Value $command) + ', , "Hide")')
+        # Route every set launch hotkey through the same warm launch path (and
+        # canonical CLI fallback) as the default shortcut. The setId is quoted
+        # for AutoHotkey; the core resolves the installed app script path.
+        $lines.Add("DevWSRegisterSetHotkey(" + (ConvertTo-DevWSAhkSingleQuotedString -Value $hotkey) + ", " + (ConvertTo-DevWSAhkSingleQuotedString -Value $setId) + ")")
     }
 
     return (($lines -join "`r`n") + "`r`n")

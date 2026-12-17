@@ -397,12 +397,24 @@ resolution, and it does not make package updates self-healing.
 
 DevWS manages exactly one Startup script, `TerminalShortcut.ahk`:
 
-- `Alt+Shift+T` sends a launch request to the warm coordinator over a current-user-only
-  local pipe, and falls back to a hidden CLI launch if the coordinator is unavailable;
+- `Alt+Shift+T` is registered natively (`RegisterHotKey`) so an elevated foreground window
+  cannot suppress it, and sends a protocol-v2 launch request with a unique `requestId` to
+  the warm coordinator over a current-user-only local pipe;
+- the script waits for the coordinator's terminal `completed`/`failed` frame; admission is
+  never treated as success. A failure or an ambiguous post-admission outcome is reported in
+  the bounded `state\hotkey-diagnostics.log` and a lightweight notification, and is never
+  silently retried. Only a coordinator that is unavailable or incompatible before any side
+  effect falls back to the canonical hidden CLI launch;
+- the coordinator caches completed `requestId` outcomes in a bounded in-memory cache, so a
+  retried request cannot execute a second time, and rejects stale deployed code with
+  `restart-required` and exits;
+- the installer stops and verifies the exact same-user warm coordinator before replacing
+  runtime files, so an upgrade cannot leave stale incompatible code serving requests;
 - `Alt+T` has no built-in action; it is ordinary binding space for configured sets;
 - the same script starts the coordinator once at login;
-- a generated include file carries additional per-set hotkeys, and a missing generated file
-  never breaks the built-in shortcut.
+- a generated include file carries additional per-set hotkeys through the same native
+  registration and launch path, and a missing generated file never breaks the built-in
+  shortcut.
 
 The installer regenerates the include from canonical configuration before installing the
 core script. Recognised historical content — including an older core that carried a retired

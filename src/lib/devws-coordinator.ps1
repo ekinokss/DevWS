@@ -5,12 +5,16 @@
 # library keeps every policy/validation piece unit-testable without a live
 # pipe. The wire protocol is deliberately tiny and strictly validated:
 #
-#   { "version": 1, "command": "ping" }
-#   { "version": 1, "command": "launch" }
-#   { "version": 1, "command": "launch", "setId": "main" }
-#   { "version": 1, "command": "shutdown" }
+#   { "version": 2, "command": "ping" }
+#   { "version": 2, "command": "status" }
+#   { "version": 2, "command": "launch", "requestId": "unique-client-id" }
+#   { "version": 2, "command": "launch", "requestId": "...", "setId": "main" }
+#   { "version": 2, "command": "shutdown" }
 #
-# No arbitrary script execution, no active-workspace state, no polling.
+# Every launch carries a client requestId; the coordinator caches completed
+# outcomes for a bounded set of requestIds so a retried request can never
+# execute a second time. No arbitrary script execution, no active-workspace
+# state, no polling.
 
 function Get-DevWSCoordinatorPipeName {
     # Stable local named pipe; current-user-only at the server end.
@@ -23,7 +27,12 @@ function Get-DevWSCoordinatorMutexName {
 }
 
 function Get-DevWSCoordinatorProtocolVersion {
-    return 1
+    return 2
+}
+
+function Get-DevWSCoordinatorCompletedLaunchCacheSize {
+    # Bounded in-memory idempotency cache of completed launch requestIds.
+    return 32
 }
 
 function Get-DevWSCoordinatorMaxLineLength {
@@ -158,7 +167,7 @@ function Test-DevWSCoordinatorRequest {
     }
 
     foreach ($property in @($parsed.PSObject.Properties)) {
-        if (@("version", "command", "setId") -notcontains [string]$property.Name) {
+        if (@("version", "command", "setId", "requestId") -notcontains [string]$property.Name) {
             return [pscustomobject]@{ Ok = $false; Error = "unsupported request field '$($property.Name)'"; Request = $null }
         }
     }
@@ -189,10 +198,32 @@ function Test-DevWSCoordinatorRequest {
         $setId = [string]$setIdProperty.Value
     }
 
+    $requestId = $null
+    $requestIdProperty = $parsed.PSObject.Properties["requestId"]
+
+    if ($null -ne $requestIdProperty -and $null -ne $requestIdProperty.Value) {
+        if ($requestIdProperty.Value -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$requestIdProperty.Value) -or
+            ([string]$requestIdProperty.Value).Length -gt 128 -or
+            ([string]$requestIdProperty.Value) -notmatch '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$') {
+            return [pscustomobject]@{ Ok = $false; Error = "requestId must be a non-empty identifier (letters, digits, . _ : -)"; Request = $null }
+        }
+
+        $requestId = [string]$requestIdProperty.Value
+    }
+
+    if ($command -eq "launch") {
+        if ($null -eq $requestId) {
+            return [pscustomobject]@{ Ok = $false; Error = "launch requests require a requestId"; Request = $null }
+        }
+    }
+    elseif ($null -ne $requestId) {
+        return [pscustomobject]@{ Ok = $false; Error = "requestId is only accepted for launch requests"; Request = $null }
+    }
+
     return [pscustomobject]@{
         Ok      = $true
         Error   = $null
-        Request = [pscustomobject]@{ Command = $command; SetId = $setId }
+        Request = [pscustomobject]@{ Command = $command; SetId = $setId; RequestId = $requestId }
     }
 }
 
@@ -231,7 +262,8 @@ function Get-DevWSCoordinatorStatus {
         $writer.AutoFlush = $true
         $reader = [System.IO.StreamReader]::new($client, $encoding, $false, 4096, $true)
 
-        $writer.WriteLine('{"version":1,"command":"status"}')
+        $protocolVersion = Get-DevWSCoordinatorProtocolVersion
+        $writer.WriteLine('{"version":' + $protocolVersion + ',"command":"status"}')
         $writer.Flush()
 
         $readTask = $reader.ReadLineAsync()
@@ -508,7 +540,8 @@ function Invoke-DevWSCoordinatorShutdown {
         $writer.AutoFlush = $true
         $reader = [System.IO.StreamReader]::new($client, $encoding, $false, 4096, $true)
 
-        $writer.WriteLine('{"version":1,"command":"shutdown"}')
+        $protocolVersion = Get-DevWSCoordinatorProtocolVersion
+        $writer.WriteLine('{"version":' + $protocolVersion + ',"command":"shutdown"}')
         $writer.Flush()
 
         $readTask = $reader.ReadLineAsync()
@@ -723,22 +756,27 @@ function Invoke-DevWSCoordinatorLaunch {
     # transaction the cold CLI uses. -LayoutPlan is the frozen lifecycle
     # placement decision computed BEFORE the accepted ACK; the transaction
     # validates and consumes it without re-sampling topology. Errors are
-    # returned as a structured failure, never thrown at the pipe loop.
+    # returned as a structured terminal failure, never thrown at the pipe loop.
     param(
         [Parameter(Mandatory)]
         $Config,
         [string]$SetId,
         [AllowNull()]
-        $LayoutPlan = $null
+        $LayoutPlan = $null,
+        [string]$RequestId = ""
     )
+
+    $protocolVersion = Get-DevWSCoordinatorProtocolVersion
 
     try {
         $result = Invoke-DevWSLaunchTransaction -Config $Config -SetId $SetId -LayoutPlan $LayoutPlan
 
         return [ordered]@{
+            version        = $protocolVersion
             ok             = $true
             command        = "launch"
             status         = "completed"
+            requestId      = $RequestId
             setId          = $result.SetId
             noEnabledItems = [bool]$result.NoEnabledItems
             layoutSource   = [string]$result.LayoutSource
@@ -748,10 +786,12 @@ function Invoke-DevWSCoordinatorLaunch {
     }
     catch {
         return [ordered]@{
-            ok      = $false
-            command = "launch"
-            status  = "failed"
-            message = $_.Exception.Message
+            version   = $protocolVersion
+            ok        = $false
+            command   = "launch"
+            status    = "failed"
+            requestId = $RequestId
+            message   = $_.Exception.Message
         }
     }
 }

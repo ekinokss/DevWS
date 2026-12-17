@@ -167,6 +167,13 @@ try {
     $enc       = [System.Text.UTF8Encoding]::new($false)
     $quit      = $false
     $startedAt = Get-Date
+    $protocolVersion = Get-DevWSCoordinatorProtocolVersion
+
+    # Bounded completed-request cache: a retried launch requestId returns the
+    # original terminal result and never executes the workspace transaction a
+    # second time.
+    $completedLaunchResponses = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
+    $completedLaunchOrder     = [System.Collections.Generic.Queue[string]]::new()
 
     while (-not $quit) {
         $server.WaitForConnection()
@@ -203,8 +210,9 @@ try {
 
             if (-not $parsed.Ok) {
                 $writer.WriteLine(([ordered]@{
-                    version = 1
+                    version = $protocolVersion
                     ok      = $false
+                    status  = "rejected"
                     error   = $parsed.Error
                 } | ConvertTo-Json -Compress))
                 $writer.Flush()
@@ -213,7 +221,7 @@ try {
 
             $request = $parsed.Request
 
-            # Stale deployed code: reject and exit; the AHK recovery path
+            # Stale deployed code: reject and exit; the hotkey recovery path
             # starts fresh code on the next interaction.
             $currentGeneration = Get-DevWSRuntimeGeneration -InstallRoot $installRoot
 
@@ -221,7 +229,7 @@ try {
             # restart-required exit; the host stays resident.
             if ($request.Command -eq "status") {
                 $writer.WriteLine(([ordered]@{
-                    version           = 1
+                    version           = $protocolVersion
                     ok                = $true
                     command           = "status"
                     pid               = $PID
@@ -238,10 +246,12 @@ try {
                 Write-DevWSLaunchTrace -Event "restart-required" -Data ([ordered]@{ pipe = $PipeName })
 
                 $writer.WriteLine(([ordered]@{
-                    version = 1
-                    ok      = $false
-                    command = $request.Command
-                    error   = "restart-required"
+                    version   = $protocolVersion
+                    ok        = $false
+                    command   = $request.Command
+                    status    = "restart-required"
+                    requestId = $request.RequestId
+                    error     = "restart-required"
                 } | ConvertTo-Json -Compress))
                 $writer.Flush()
                 $quit = $true
@@ -250,7 +260,7 @@ try {
 
             if ($request.Command -eq "ping") {
                 $writer.WriteLine(([ordered]@{
-                    version    = 1
+                    version    = $protocolVersion
                     ok         = $true
                     command    = "ping"
                     pid        = $PID
@@ -263,7 +273,7 @@ try {
 
             if ($request.Command -eq "shutdown") {
                 $writer.WriteLine(([ordered]@{
-                    version = 1
+                    version = $protocolVersion
                     ok      = $true
                     command = "shutdown"
                     pid     = $PID
@@ -272,6 +282,18 @@ try {
                 $quit = $true
                 continue
             }
+
+            # A retried completed launch requestId returns the cached terminal
+            # result without executing any side effect a second time.
+            if ($request.Command -eq "launch" -and $completedLaunchResponses.ContainsKey([string]$request.RequestId)) {
+                $cachedResponse = $completedLaunchResponses[[string]$request.RequestId]
+                $writer.WriteLine(($cachedResponse | ConvertTo-Json -Compress))
+                $writer.Flush()
+                Write-DevWSLaunchTrace -Event "launch-duplicate-request-cached" -Data ([ordered]@{ pipe = $PipeName; requestId = [string]$request.RequestId })
+                continue
+            }
+
+            $requestStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
             # launch: fresh canonical config for every command.
             $configFresh   = $null
@@ -286,11 +308,14 @@ try {
             }
 
             if ($null -ne $configFailure) {
+                Write-DevWSHotkeyDiagnostic -Source "coordinator" -Outcome "rejected" -RequestId ([string]$request.RequestId) -ElapsedMs $requestStopwatch.ElapsedMilliseconds -Detail $configFailure
                 $writer.WriteLine(([ordered]@{
-                    version = 1
-                    ok      = $false
-                    command = "launch"
-                    error   = $configFailure
+                    version   = $protocolVersion
+                    ok        = $false
+                    command   = "launch"
+                    status    = "rejected"
+                    requestId = $request.RequestId
+                    error     = $configFailure
                 } | ConvertTo-Json -Compress))
                 $writer.Flush()
                 continue
@@ -303,11 +328,13 @@ try {
             # canonical transaction consumes it without re-sampling topology,
             # so the hotkey sender can never receive "accepted" for a launch
             # that immediately fails preflight.
-            $layoutPlan = $null
+            $layoutPlan     = $null
             $preflightFailure = $null
+            $resolvedSetId    = $request.SetId
 
             try {
-                [void](Resolve-DevWSLifecycleTarget -Config $configFresh -SetId $request.SetId)
+                $targetFresh = Resolve-DevWSLifecycleTarget -Config $configFresh -SetId $request.SetId
+                $resolvedSetId = [string]$targetFresh.SetId
                 $layoutPlan = New-DevWSLaunchLayoutPlan -Config $configFresh -SetId $request.SetId
             }
             catch {
@@ -318,12 +345,16 @@ try {
                 Write-DevWSLaunchTrace -Event "launch-preflight-refused" -Data ([ordered]@{
                     pipe = $PipeName
                 })
+                Write-DevWSHotkeyDiagnostic -Source "coordinator" -Outcome "rejected" -RequestId ([string]$request.RequestId) -SetId ([string]$resolvedSetId) -ElapsedMs $requestStopwatch.ElapsedMilliseconds -Detail $preflightFailure
 
                 $writer.WriteLine(([ordered]@{
-                    version = 1
-                    ok      = $false
-                    command = "launch"
-                    error   = $preflightFailure
+                    version   = $protocolVersion
+                    ok        = $false
+                    command   = "launch"
+                    status    = "rejected"
+                    requestId = $request.RequestId
+                    setId     = $resolvedSetId
+                    error     = $preflightFailure
                 } | ConvertTo-Json -Compress))
                 $writer.Flush()
                 continue
@@ -336,19 +367,42 @@ try {
                 profileAware = [bool]$layoutPlan.ProfileAware
             })
 
-            # Immediate acceptance ack: the hotkey sender never blocks on
-            # finalization; the completion line follows for real clients.
+            # Admission ACK: sent only after successful preflight. The final
+            # completed/failed frame follows on the same connection; the hotkey
+            # client must consume both and never treat admission as success.
             $writer.WriteLine(([ordered]@{
-                version = 1
-                ok      = $true
-                command = "launch"
-                status  = "accepted"
+                version   = $protocolVersion
+                ok        = $true
+                command   = "launch"
+                status    = "accepted"
+                requestId = $request.RequestId
+                setId     = $resolvedSetId
             } | ConvertTo-Json -Compress))
             $writer.Flush()
 
-            Write-DevWSLaunchTrace -Event "ack-sent" -Data ([ordered]@{ pipe = $PipeName })
+            Write-DevWSLaunchTrace -Event "ack-sent" -Data ([ordered]@{ pipe = $PipeName; requestId = [string]$request.RequestId })
 
-            $response = Invoke-DevWSCoordinatorLaunch -Config $configFresh -SetId $request.SetId -LayoutPlan $layoutPlan
+            $response = Invoke-DevWSCoordinatorLaunch -Config $configFresh -SetId $request.SetId -LayoutPlan $layoutPlan -RequestId ([string]$request.RequestId)
+
+            if ($null -eq $response["setId"] -or [string]::IsNullOrWhiteSpace([string]$response["setId"])) {
+                $response["setId"] = $resolvedSetId
+            }
+
+            $response["elapsedMs"] = [long]$requestStopwatch.ElapsedMilliseconds
+
+            # Cache before writing so a client that disconnects after the
+            # side effects can never cause a retry to execute twice.
+            if ($completedLaunchResponses.Count -ge (Get-DevWSCoordinatorCompletedLaunchCacheSize)) {
+                $oldestRequestId = $completedLaunchOrder.Dequeue()
+                [void]$completedLaunchResponses.Remove($oldestRequestId)
+            }
+
+            $completedLaunchResponses[[string]$request.RequestId] = $response
+            $completedLaunchOrder.Enqueue([string]$request.RequestId)
+
+            if (-not [bool]$response.ok) {
+                Write-DevWSHotkeyDiagnostic -Source "coordinator" -Outcome ([string]$response.status) -RequestId ([string]$request.RequestId) -SetId ([string]$response["setId"]) -ElapsedMs ([long]$response["elapsedMs"]) -Detail ([string]$response.message)
+            }
 
             try {
                 $writer.WriteLine(($response | ConvertTo-Json -Compress))
@@ -361,15 +415,16 @@ try {
             }
             catch {
                 # The sender (hotkey) may have closed after the ack; the launch
-                # itself already ran and must not be reported as failed.
+                # itself already ran and was recorded in the bounded diagnostics.
             }
         }
         catch {
             try {
                 if ($writer) {
                     $writer.WriteLine(([ordered]@{
-                        version = 1
+                        version = $protocolVersion
                         ok      = $false
+                        status  = "rejected"
                         error   = $_.Exception.Message
                     } | ConvertTo-Json -Compress))
                     $writer.Flush()

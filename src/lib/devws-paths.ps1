@@ -3190,3 +3190,85 @@ function Write-DevWSLaunchTrace {
         # Tracing is best-effort and never affects launch semantics.
     }
 }
+
+function Write-DevWSHotkeyDiagnostic {
+    # Lightweight, bounded hotkey/launch failure diagnostics shared by the
+    # coordinator and the generated hotkey client. One compact line per
+    # event; the file is capped (default 16 KiB, tail retained). Best-effort:
+    # diagnostics can never fail a launch.
+    param(
+        [string]$Source = "coordinator",
+        [Parameter(Mandatory)][string]$Outcome,
+        [string]$RequestId = "",
+        [string]$SetId = "",
+        [long]$ElapsedMs = -1,
+        [string]$Detail = "",
+        [int]$MaxBytes = 16384
+    )
+
+    try {
+        $clean = {
+            param([string]$Value, [int]$Limit)
+            $text = if ($null -eq $Value) { "" } else { [string]$Value }
+            $text = (($text -replace "[\r\n\t]", " ").Trim())
+            if ($text.Length -gt $Limit) { $text = $text.Substring(0, $Limit) + "..." }
+            return $text
+        }
+
+        $stateRoot = Get-DevWSStateRoot
+
+        if (-not (Test-Path -LiteralPath $stateRoot -PathType Container)) {
+            [void][System.IO.Directory]::CreateDirectory($stateRoot)
+        }
+
+        $path = Join-Path $stateRoot "hotkey-diagnostics.log"
+        $line = "{0} source={1} request={2} outcome={3}" -f `
+            [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"), `
+            [string]$Source, `
+            (& $clean $RequestId 80), `
+            (& $clean $Outcome 80)
+
+        if (-not [string]::IsNullOrWhiteSpace($SetId)) {
+            $line += " set=" + (& $clean $SetId 80)
+        }
+
+        if ($ElapsedMs -ge 0) {
+            $line += " elapsedMs=" + [string]$ElapsedMs
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($Detail)) {
+            $line += " detail=" + (& $clean $Detail 400)
+        }
+
+        $line += "`r`n"
+        $encoding = [System.Text.UTF8Encoding]::new($false)
+        $existing = ""
+
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            try { $existing = [System.IO.File]::ReadAllText($path, $encoding) } catch { $existing = "" }
+        }
+
+        $lineBytes = $encoding.GetByteCount($line)
+
+        if (($encoding.GetByteCount($existing) + $lineBytes) -gt $MaxBytes) {
+            $keepEncodingBytes = [Math]::Max(0, $MaxBytes - $lineBytes - 64)
+            $keepChars = [Math]::Min($existing.Length, [Math]::Max(0, $keepEncodingBytes))
+            $tail = if ($keepChars -gt 0 -and $existing.Length -gt 0) { $existing.Substring([Math]::Max(0, $existing.Length - $keepChars)) } else { "" }
+            $newlineIndex = $tail.IndexOf("`n")
+
+            if ($newlineIndex -ge 0) {
+                $tail = $tail.Substring($newlineIndex + 1)
+            }
+            elseif ($tail.Length -gt 0 -and $keepEncodingBytes -le 0) {
+                $tail = ""
+            }
+
+            $existing = $tail
+        }
+
+        [System.IO.File]::WriteAllText($path, $existing + $line, $encoding)
+    }
+    catch {
+        # Diagnostics are best-effort and never affect launch semantics.
+    }
+}

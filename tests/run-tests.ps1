@@ -11531,7 +11531,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
             [pscustomobject]@{ hotkey = "ctrl+alt+r"; setId = "research" }
         ) -AppScriptPath "C:\Program Files\DevWS test\app\ws.ps1"
 
-        $generatedPattern = '^[!#^+]+[A-Za-z0-9]+::Run\(''pwsh\.exe -NoLogo -NoProfile -WindowStyle Hidden -File "[^"]+" launch [a-z0-9._-]+'', , "Hide"\)$'
+        $generatedPattern = '^DevWSRegisterSetHotkey\(''[!#^+]+[A-Za-z0-9]+'', ''[^'']+''\)$'
 
         foreach ($line in @($generated -split "`r?`n")) {
             if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith(";")) {
@@ -17788,12 +17788,15 @@ exit 0
         # Stage 1 contract: the normal Alt+Shift+T path sends a launch request
         # to the warm coordinator over local IPC; the direct pwsh spawn is only
         # the bounded fallback and the login startup ensure is idempotent.
-        Assert-Contains $hotkeyGenerated '!+t::DevWSLaunchWorkspace()' "Alt+Shift+T uses the direct IPC sender"
+        Assert-Contains $hotkeyGenerated 'DevWSRegisterSystemHotkey("!+t", "default", "")' "Alt+Shift+T uses the native OS hotkey registration"
         Assert-Contains $hotkeyGenerated 'DevWS.Coordinator.v1' "the coordinator pipe name is part of the contract"
-        Assert-Contains $hotkeyGenerated 'DevWSCoordinatorRequest()' "the IPC request helper exists"
+        Assert-Contains $hotkeyGenerated 'DevWSRequestCoordinatorLaunch' "the IPC request helper exists"
+        Assert-Contains $hotkeyGenerated 'DevWSCoordinatorProtocol := 2' "protocol v2 is part of the contract"
+        Assert-Contains $hotkeyGenerated 'DevWSWriteDiagnostic' "bounded failure diagnostics are part of the contract"
         Assert-Contains $hotkeyGenerated 'DevWSCoordinatorStart()' "bounded coordinator recovery exists"
         Assert-Contains $hotkeyGenerated 'DevWSCoordinatorProbe()' "login startup ensure exists"
-        Assert-Contains $hotkeyGenerated 'DevWSAppScript ''" launch''' "fallback launches the bare workspace"
+        Assert-Contains $hotkeyGenerated 'DevWSAppScript' "fallback targets the installed app script"
+        Assert-Contains $hotkeyGenerated ' launch' "fallback targets a bare launch"
         Assert-NotContains $hotkeyGenerated "!+t::Run('pwsh" "the old direct pwsh hotkey line is gone"
         Assert-NotContains $hotkeyGenerated "launch main" "no hard-coded default set"
         Assert-NotContains $hotkeyGenerated "launch secondary" "no hard-coded non-default set"
@@ -19431,7 +19434,7 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
 
         $content = New-DevWSTerminalShortcutContent -AppScriptPath (Join-Path $fixture.Root "app\ws.ps1") -BindingsPath $bindingsPath
 
-        Assert-Contains $content '!+t::DevWSLaunchWorkspace()' "Alt+Shift+T is the managed launcher"
+        Assert-Contains $content 'DevWSRegisterSystemHotkey("!+t", "default", "")' "Alt+Shift+T is the managed native launcher"
         Assert-True (Test-DevWSManagedHotkeyIncludeContract -Content $content -BindingsPath $bindingsPath) "the generated include is part of the core"
         Assert-NotContains $content "AdminTerminal" "no external task name"
         Assert-NotContains $content "!t::" "no built-in Alt+T handler"
@@ -19444,7 +19447,7 @@ foreach ($entry in $argv) { Write-Output ("ARG:" + $entry) }
         $template = Get-Content -LiteralPath (Join-Path $RepoRoot "src\hotkeys\TerminalShortcut.ahk") -Raw
         Assert-NotContains $template "AdminTerminal" "the shipped template has no external dependency"
         Assert-NotContains $template "schtasks" "the shipped template runs no scheduled task"
-        Assert-Contains $template '!+t::DevWSLaunchWorkspace()' "the shipped template keeps the default-set launcher"
+        Assert-Contains $template 'DevWSRegisterSystemHotkey("!+t", "default", "")' "the shipped template keeps the default-set launcher"
     }
 
     Test-Case "historical managed hotkey core is recognized and upgraded in place" {
@@ -23793,7 +23796,7 @@ $mutex.Dispose()
             Assert-Equal "secondary" $saved.bindings[0].setId "configured set casing stored"
             Assert-Equal 1 $script:bindingReloads "bind reloads derived hotkeys after save"
             Assert-True (Test-Path -LiteralPath $bindingsPath -PathType Leaf) "generated bindings written"
-            Assert-Contains (Get-Content -LiteralPath $bindingsPath -Raw) "launch secondary" "generated handler targets the explicit set"
+            Assert-Contains (Get-Content -LiteralPath $bindingsPath -Raw) "DevWSRegisterSetHotkey('!+y', 'secondary')" "generated handler targets the explicit set"
             Assert-True (Test-DevWSBindingsInSync -Config $saved -AppScriptPath (Join-Path $fixture.Root "app\ws.ps1") -Path $bindingsPath) "generated content matches canonical config"
 
             Invoke-DevWSUnbind -Hotkey "SHIFT+ALT+Y"
@@ -23801,7 +23804,7 @@ $mutex.Dispose()
             $saved = Read-DevWSConfigFile -Path $target
             Assert-Equal 0 @($saved.bindings).Count "binding removed"
             Assert-Equal 2 $script:bindingReloads "unbind reloads derived hotkeys after save"
-            Assert-NotContains (Get-Content -LiteralPath $bindingsPath -Raw) "launch secondary" "generated handler removed"
+            Assert-NotContains (Get-Content -LiteralPath $bindingsPath -Raw) "secondary" "generated handler removed"
         }
         finally {
             if ($null -eq $previous.Config) { Remove-Item Env:\DEVWS_CONFIG -ErrorAction SilentlyContinue } else { $env:DEVWS_CONFIG = $previous.Config }
@@ -23982,13 +23985,13 @@ $mutex.Dispose()
         $lines = @($content -split "`r`n" | Where-Object { $_ -ne "" })
 
         Assert-Equal 4 $lines.Count "header plus one line per binding"
-        Assert-Equal '!+y::Run(''pwsh.exe -NoLogo -NoProfile -WindowStyle Hidden -File "C:\Program Files\Dev WS\app\ws.ps1" launch secondary'', , "Hide")' $lines[2] "first handler is exact and quotes the spaced path"
-        Assert-Equal '^!r::Run(''pwsh.exe -NoLogo -NoProfile -WindowStyle Hidden -File "C:\Program Files\Dev WS\app\ws.ps1" launch research'', , "Hide")' $lines[3] "second handler is exact"
+        Assert-Equal "DevWSRegisterSetHotkey('!+y', 'secondary')" $lines[2] "first handler is exact"
+        Assert-Equal "DevWSRegisterSetHotkey('^!r', 'research')" $lines[3] "second handler is exact"
         Assert-Equal $content (New-DevWSBindingsAhkContent -Bindings $bindings -AppScriptPath $appScript) "multi-binding content is deterministic"
 
         $reversed = New-DevWSBindingsAhkContent -Bindings @($bindings[1], $bindings[0]) -AppScriptPath $appScript
         Assert-True ($reversed -ne $content) "generated order follows config order"
-        Assert-True ($reversed.IndexOf("launch research") -lt $reversed.IndexOf("launch secondary")) "reversed input reverses handlers"
+        Assert-True ($reversed.IndexOf("research") -lt $reversed.IndexOf("secondary")) "reversed input reverses handlers"
 
         Assert-NotContains $content "#SingleInstance" "generated include never owns #SingleInstance"
         Assert-NotContains $content "!+t::" "generated include never owns Alt+Shift+T"
@@ -23996,8 +23999,8 @@ $mutex.Dispose()
         Assert-NotContains $content "schtasks" "generated include never runs scheduled tasks"
         Assert-NotContains $content "#Requires" "generated include carries no version requirement"
 
-        $tricky = New-DevWSBindingsAhkContent -Bindings @([pscustomobject]@{ hotkey = "alt+shift+y"; setId = "secondary" }) -AppScriptPath "C:\Apps\O'Brien\ws.ps1"
-        Assert-Contains $tricky "O``'Brien" "single quotes in paths are escaped for AutoHotkey"
+        $tricky = New-DevWSBindingsAhkContent -Bindings @([pscustomobject]@{ hotkey = "alt+shift+y"; setId = "O'Brien" }) -AppScriptPath $appScript
+        Assert-Contains $tricky "O``'Brien" "single quotes in set ids are escaped for AutoHotkey"
 
         $path = Join-Path $TestRoot "bindings-in-sync\bindings.ahk"
         New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
@@ -24037,7 +24040,7 @@ $mutex.Dispose()
             -Bindings @([pscustomobject]@{ hotkey = "alt+t"; setId = "secondary" }) `
             -AppScriptPath $appScript
 
-        $expected = '!t::Run(''pwsh.exe -NoLogo -NoProfile -WindowStyle Hidden -File "' + $appScript + '" launch secondary'', , "Hide")'
+        $expected = "DevWSRegisterSetHotkey('!t', 'secondary')"
 
         Assert-Contains $content $expected "Alt+T renders as the normal set-launch handler"
         Assert-NotContains $content "AdminTerminal" "the retired external target is gone"
@@ -27602,7 +27605,7 @@ Write-Output "REPLACEMENT-LOADED"
         Assert-True (Test-DevWSManagedHotkeyIncludeContract -Content (Get-Content -LiteralPath $corePath -Raw) -BindingsPath $bindingsPath) "core includes the generated file"
         Assert-NotContains (Get-Content -LiteralPath $corePath -Raw) "AdminTerminal" "no retired external binding"
         Assert-NotContains (Get-Content -LiteralPath $corePath -Raw) '!t::' "no built-in Alt+T handler"
-        Assert-Contains (Get-Content -LiteralPath $corePath -Raw) '!+t::' "Alt+Shift+T contract intact"
+        Assert-Contains (Get-Content -LiteralPath $corePath -Raw) 'DevWSRegisterSystemHotkey("!+t", "default", "")' "Alt+Shift+T contract intact"
         Assert-Contains (Get-Content -LiteralPath $corePath -Raw) ' launch''' "Alt+Shift+T stays the bare default-set launch"
 
         $second = Write-DevWSBindingsState -Config $config -AppScriptPath $appScript -Path $bindingsPath
@@ -27632,9 +27635,9 @@ Write-Output "REPLACEMENT-LOADED"
         $null = Write-DevWSBindingsState -Config $config -AppScriptPath $appScript -Path $bindingsPath
         $generated = Get-Content -LiteralPath $bindingsPath -Raw
 
-        Assert-Contains $generated '!+y::Run(' "configured hotkey rendered"
-        Assert-Contains $generated ' launch secondary''' "handler launches the explicit set"
-        Assert-NotContains $generated "launch main" "no hard-coded default set"
+        Assert-Contains $generated "DevWSRegisterSetHotkey('!+y', 'secondary')" "configured hotkey rendered"
+        Assert-Contains $generated "DevWSRegisterSetHotkey('!+y', 'secondary')" "handler launches the explicit set"
+        Assert-NotContains $generated "main" "no hard-coded default set"
 
         # A Phase 7 managed core (no include contract) is recognized as managed
         # and upgraded once, without touching the generated state.
@@ -34388,9 +34391,10 @@ Start-Sleep -Seconds 6
         Assert-Equal "ping" $ok.Request.Command "ping command"
         Assert-Equal $null $ok.Request.SetId "ping has no setId"
 
-        $ok = Test-DevWSCoordinatorRequest -Line ('{"version":' + $version + ',"command":"launch","setId":"main"}')
+        $ok = Test-DevWSCoordinatorRequest -Line ('{"version":' + $version + ',"command":"launch","requestId":"client-1","setId":"main"}')
         Assert-Equal $true $ok.Ok "launch accepted"
         Assert-Equal "main" $ok.Request.SetId "setId carried"
+        Assert-Equal "client-1" $ok.Request.RequestId "requestId carried"
 
         $ok = Test-DevWSCoordinatorRequest -Line ('{"version":' + $version + ',"command":"shutdown"}')
         Assert-Equal $true $ok.Ok "shutdown accepted"
@@ -34405,21 +34409,30 @@ Start-Sleep -Seconds 6
             'not json',
             '[]',
             '"text"',
-            '{"version":2,"command":"ping"}',
-            '{"version":1,"command":"invoke"}',
-            '{"version":1,"command":"ping","script":"calc"}',
-            '{"version":1,"command":"launch","setId":""}',
-            '{"version":1,"command":"launch","setId":42}',
+            ('{"version":' + ($version + 1) + ',"command":"ping"}'),
+            '{"version":1,"command":"ping"}',
+            ('{"version":' + $version + ',"command":"invoke"}'),
+            ('{"version":' + $version + ',"command":"ping","script":"calc"}'),
+            ('{"version":' + $version + ',"command":"launch","setId":"main"}'),
+            ('{"version":' + $version + ',"command":"launch","requestId":"","setId":"main"}'),
+            ('{"version":' + $version + ',"command":"launch","requestId":42,"setId":"main"}'),
+            ('{"version":' + $version + ',"command":"launch","requestId":"bad id","setId":"main"}'),
+            ('{"version":' + $version + ',"command":"launch","requestId":"ok","setId":""}'),
+            ('{"version":' + $version + ',"command":"launch","requestId":"ok","setId":42}'),
+            ('{"version":' + $version + ',"command":"ping","requestId":"not-allowed"}'),
             '{"command":"ping"}'
         )) {
             $result = Test-DevWSCoordinatorRequest -Line $bad
             Assert-Equal $false $result.Ok "rejected: $bad"
         }
 
-        $oversized = '{"version":1,"command":"ping","pad":"' + ('x' * 5000) + '"}'
+        $oversized = '{"version":' + $version + ',"command":"ping","pad":"' + ('x' * 5000) + '"}'
         $result = Test-DevWSCoordinatorRequest -Line $oversized
         Assert-Equal $false $result.Ok "oversized request rejected"
         Assert-Contains $result.Error "protocol limit" "oversize names the limit"
+
+        Assert-Equal $version 2 "coordinator protocol version is 2"
+        Assert-True ((Get-DevWSCoordinatorCompletedLaunchCacheSize) -gt 0) "completed launch cache is bounded and positive"
 
         $coordinator = Get-SourceOf "src\lib\devws-coordinator.ps1"
         Assert-NotContains $coordinator "Invoke-Expression" "no dynamic script execution in the protocol path"
@@ -34509,7 +34522,7 @@ Start-Sleep -Seconds 6
 
             while ((Get-Date) -lt $deadline) {
                 try {
-                    $probe = Invoke-Stage1Pipe $pipe '{"version":1,"command":"ping"}'
+                    $probe = Invoke-Stage1Pipe $pipe '{"version":2,"command":"ping"}'
                     if ($probe.First) { $ready = $true; break }
                 }
                 catch {
@@ -34534,18 +34547,56 @@ Start-Sleep -Seconds 6
             $malformed = (Invoke-Stage1Pipe $pipe 'not json at all').First | ConvertFrom-Json
             Assert-Equal $false ([bool]$malformed.ok) "malformed request rejected"
 
-            $unsupported = (Invoke-Stage1Pipe $pipe '{"version":1,"command":"invoke"}').First | ConvertFrom-Json
+            $unsupported = (Invoke-Stage1Pipe $pipe '{"version":2,"command":"invoke"}').First | ConvertFrom-Json
             Assert-Equal $false ([bool]$unsupported.ok) "unsupported command rejected"
 
-            $launch = Invoke-Stage1Pipe $pipe '{"version":1,"command":"launch"}' -TwoLines
+            $launch = Invoke-Stage1Pipe $pipe '{"version":2,"command":"launch","requestId":"live-1"}' -TwoLines
             $ack = $launch.First | ConvertFrom-Json
             $done = $launch.Second | ConvertFrom-Json
             Assert-Equal $true ([bool]$ack.ok) "launch acknowledged immediately"
             Assert-Equal "accepted" ([string]$ack.status) "ack status"
+            Assert-Equal "live-1" ([string]$ack.requestId) "ack carries requestId"
             Assert-Equal $true ([bool]$done.ok) "launch completed"
+            Assert-Equal "completed" ([string]$done.status) "terminal status completed"
+            Assert-Equal "live-1" ([string]$done.requestId) "completion carries requestId"
             Assert-Equal "main" ([string]$done.setId) "live launch follows defaultSet"
 
-            $unknown = Invoke-Stage1Pipe $pipe '{"version":1,"command":"launch","setId":"nope"}' -TwoLines
+            $duplicate = Invoke-Stage1Pipe $pipe '{"version":2,"command":"launch","requestId":"live-1"}'
+            $duplicateDone = $duplicate.First | ConvertFrom-Json
+            Assert-Equal "completed" ([string]$duplicateDone.status) "same requestId returns cached terminal result"
+            Assert-Equal "live-1" ([string]$duplicateDone.requestId) "cached result keeps requestId"
+            Assert-Equal $null $duplicate.Second "cached retry is a single terminal frame"
+
+            # An admitted launch that fails during execution must report a
+            # terminal failed frame (never merely accepted-as-success) and a
+            # retry with the same requestId must return the cached failure
+            # without executing the transaction again.
+            $failConfig = ConvertTo-TestConfig -Sets @(
+                (New-TestSet -Id "main" -Windows @([ordered]@{
+                    id = "missing-app"; type = "app"; enabled = $true
+                    match = [ordered]@{ kind = "exe"; value = "definitely-missing-devws-probe.exe" }
+                    launch = [ordered]@{ kind = "exe"; value = "C:\nope\nope\definitely-missing-devws-probe.exe"; args = @() }
+                    instanceMode = "shared"; layout = [ordered]@{ x = 0; y = 0; w = 100; h = 100 }
+                }))
+            )
+            $failConfig | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $fixture.Canonical -Encoding UTF8
+            $failed = Invoke-Stage1Pipe $pipe '{"version":2,"command":"launch","requestId":"live-fail"}' -TwoLines
+            $failedAck = $failed.First | ConvertFrom-Json
+            $failedDone = $failed.Second | ConvertFrom-Json
+            Assert-Equal $true ([bool]$failedAck.ok) "failing launch is still admitted after preflight"
+            Assert-Equal "accepted" ([string]$failedAck.status) "failing launch admission frame"
+            Assert-Equal $false ([bool]$failedDone.ok) "terminal failure is reported explicitly"
+            Assert-Equal "failed" ([string]$failedDone.status) "terminal failure status"
+            Assert-Equal "live-fail" ([string]$failedDone.requestId) "terminal failure keeps requestId"
+            Assert-True (-not [string]::IsNullOrWhiteSpace([string]$failedDone.message)) "terminal failure carries a diagnostic message"
+            $failedDuplicate = Invoke-Stage1Pipe $pipe '{"version":2,"command":"launch","requestId":"live-fail"}'
+            $failedCached = $failedDuplicate.First | ConvertFrom-Json
+            Assert-Equal $false ([bool]$failedCached.ok) "cached retry returns the failure"
+            Assert-Equal "failed" ([string]$failedCached.status) "cached retry keeps failed status"
+            Assert-Equal ([string]$failedDone.message) ([string]$failedCached.message) "cached retry does not re-execute the transaction"
+            Assert-Equal $null $failedDuplicate.Second "cached failure is a single terminal frame"
+
+            $unknown = Invoke-Stage1Pipe $pipe '{"version":2,"command":"launch","requestId":"live-unknown","setId":"nope"}' -TwoLines
             $unknownSingle = $unknown.First | ConvertFrom-Json
             Assert-Equal $false ([bool]$unknownSingle.ok) "unknown set rejected before acceptance"
 
@@ -34571,7 +34622,7 @@ Start-Sleep -Seconds 6
 
             while ((Get-Date) -lt $deadline) {
                 try {
-                    $probe2 = Invoke-Stage1Pipe $stalePipe '{"version":1,"command":"ping"}'
+                    $probe2 = Invoke-Stage1Pipe $stalePipe '{"version":2,"command":"ping"}'
                     if ($probe2.First) { $staleReady = $true; break }
                 }
                 catch {
@@ -34582,7 +34633,7 @@ Start-Sleep -Seconds 6
             Assert-Equal $true $staleReady "stale-test coordinator became ready"
             Add-Content -LiteralPath (Join-Path $fixture.Root "app\lib\devws-coordinator.ps1") -Value "`n# stale test touch"
 
-            $staleResponse = (Invoke-Stage1Pipe $stalePipe '{"version":1,"command":"ping"}').First | ConvertFrom-Json
+            $staleResponse = (Invoke-Stage1Pipe $stalePipe '{"version":2,"command":"ping"}').First | ConvertFrom-Json
             Assert-Equal $false ([bool]$staleResponse.ok) "changed deployment rejects the command"
             Assert-Equal "restart-required" ([string]$staleResponse.error) "changed deployment asks for a restart"
             Assert-Equal $true ($stale.WaitForExit(15000)) "changed deployment exits for recovery"
@@ -34874,7 +34925,7 @@ Start-Sleep -Seconds 6
                 $enc = [System.Text.UTF8Encoding]::new($false)
                 $writer = [System.IO.StreamWriter]::new($client, $enc, 8192, $true)
                 $reader = [System.IO.StreamReader]::new($client, $enc, $false, 8192, $true)
-                $writer.WriteLine('{"version":1,"command":"ping"}')
+                $writer.WriteLine('{"version":2,"command":"ping"}')
                 $writer.Flush()
                 $response = $reader.ReadLine()
             }
@@ -40530,7 +40581,7 @@ Start-Sleep -Seconds 6
 
         $preflightIndex = $hostSource.IndexOf('$layoutPlan = New-DevWSLaunchLayoutPlan')
         $failureIndex   = $hostSource.IndexOf('if ($null -ne $preflightFailure)')
-        $ackIndex       = $hostSource.IndexOf('status  = "accepted"')
+        $ackIndex       = $hostSource.IndexOf('= "accepted"')
         $invokeIndex    = $hostSource.IndexOf('Invoke-DevWSCoordinatorLaunch -Config $configFresh -SetId $request.SetId -LayoutPlan $layoutPlan')
 
         Assert-True ($preflightIndex -ge 0) "host builds the frozen lifecycle plan"
@@ -40538,7 +40589,7 @@ Start-Sleep -Seconds 6
         Assert-True ($ackIndex -gt $failureIndex) "accepted ACK only after a successful preflight"
         Assert-True ($invokeIndex -gt $ackIndex) "transaction receives the precomputed plan after the ACK"
 
-        Assert-Contains $hostSource 'error   = $preflightFailure' "preflight failure is reported normally"
+        Assert-Contains $hostSource '= $preflightFailure' "preflight failure is reported normally"
         Assert-Contains $hostSource '"devws-monitor.ps1"' "coordinator loads the monitor library"
         Assert-Contains $hostSource '"devws-layout-profile.ps1"' "coordinator loads the profile policy"
         Assert-Contains $hostSource '"devws-lifecycle-layout.ps1"' "coordinator loads the lifecycle layout preflight"
