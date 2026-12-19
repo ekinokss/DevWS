@@ -22,14 +22,24 @@ global DevWSDefaultHotkeyId := 0
 
 DevWSLaunchWorkspace(setId := "") {
     started := A_TickCount
-    requestId := DevWSNewRequestId()
-    result := DevWSLaunchWithRecovery(requestId, setId)
-    elapsed := A_TickCount - started
+    requestId := "unavailable"
 
-    DevWSWriteDiagnostic(result.Outcome, requestId, result.SetId, elapsed, result.Detail)
+    try {
+        requestId := DevWSNewRequestId()
+        result := DevWSLaunchWithRecovery(requestId, setId)
+        elapsed := A_TickCount - started
 
-    if (result.Outcome != "completed" && result.Outcome != "fallback-cli-completed")
-        DevWSNotifyFailure(result.Outcome, result.Detail)
+        DevWSWriteDiagnostic(result.Outcome, requestId, result.SetId, elapsed, result.Detail)
+
+        if (result.Outcome != "completed" && result.Outcome != "fallback-cli-completed")
+            DevWSNotifyFailure(result.Outcome, result.Detail)
+    } catch as e {
+        ; No hotkey failure may be silent, even if the client itself faults.
+        elapsed := A_TickCount - started
+        detail := "Hotkey client error: " . e.Message
+        DevWSWriteDiagnostic("hotkey-error", requestId, setId, elapsed, detail)
+        DevWSNotifyFailure("hotkey-error", detail)
+    }
 }
 
 DevWSLaunchWithRecovery(requestId, setId := "") {

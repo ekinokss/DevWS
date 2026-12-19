@@ -6580,6 +6580,26 @@ try {
         $badXml = Get-ThrownMessage { ConvertFrom-DevWSScheduledTaskDeclarationXml -Xml "not xml" }
         Assert-Contains $badXml "valid XML" "malformed declaration fails actionably"
 
+        # The installed stable-launcher tasks declare exactly one quoted
+        # worker-script argument. PowerShell must not unroll that one-element
+        # string[] into a scalar string whose [0] is the char 'C'.
+        $singleArgumentXml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\Program Files\DevWS\privileged\bin\DevWS.PwshLauncher.exe</Command>
+      <Arguments>"C:\Program Files\DevWS\privileged\workers\elevated.ps1"</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+        $single = ConvertFrom-DevWSScheduledTaskDeclarationXml -Xml $singleArgumentXml
+        Assert-True ($single.Argv -is [string[]]) "single-argument declaration keeps string[] type"
+        Assert-Equal 1 @($single.Argv).Count "single-argument declaration has exactly one token"
+        Assert-Equal "C:\Program Files\DevWS\privileged\workers\elevated.ps1" $single.Argv[0] "single argument token is a string path, not its first character"
+        Assert-Equal $true (Test-DevWSWorkerPathIdentityEqual -Left $single.Argv[0] -Right $single.Argv[0]) "single-argument path identity compares equal"
+
         Assert-Equal $true (Test-DevWSWorkerPathIdentityEqual -Left "C:\X\Y\z.ps1" -Right "c:\x\y\Z.ps1\") "canonical path identity is case- and separator-insensitive"
         Assert-Equal $false (Test-DevWSWorkerPathIdentityEqual -Left "C:\X\Y\z.ps1" -Right "C:\X\Y\z.ps1.bak") "canonical path identity is exact"
         Assert-Equal $false (Test-DevWSWorkerPathIdentityEqual -Left "C:\X\Y\z.ps1" -Right "z.ps1") "relative paths never match"

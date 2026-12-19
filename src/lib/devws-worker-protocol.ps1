@@ -775,7 +775,15 @@ function ConvertFrom-DevWSScheduledTaskDeclarationXml {
     $arguments = if ($null -ne $argumentsNode) { [string]$argumentsNode.InnerText } else { '' }
 
     Initialize-DevWSNativeRuntime
-    $argv = if ([string]::IsNullOrWhiteSpace($arguments)) { $null } else { [DevWSWorkerPipeIdentityNative]::SplitCommandLine($arguments) }
+    $argv = $null
+
+    if (-not [string]::IsNullOrWhiteSpace($arguments)) {
+        # Keep the explicit string[] type. An `if` expression emitting the
+        # one-element string[] result through the pipeline unrolls it to a
+        # bare [string]; indexing that scalar then yields a [char] ('C') and
+        # breaks the exact single-argument launcher-declaration comparison.
+        [string[]]$argv = [DevWSWorkerPipeIdentityNative]::SplitCommandLine($arguments)
+    }
 
     return [pscustomobject]@{
         Exec      = [string]$commandNode.InnerText
