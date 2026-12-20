@@ -573,6 +573,7 @@ function Get-DevWSEffectiveLayout {
                 ManagedParentId           = $null
                 ManagedWindowId           = $null
                 ManagedWindowName         = $null
+                ManagedWindowAssignment   = (Get-DevWSManagedWindowAssignment -Item $item)
                 TitleMatch                = $null
             }) | Out-Null
 
@@ -732,6 +733,7 @@ function Get-DevWSEffectiveLayout {
                     ManagedParentId           = $itemId
                     ManagedWindowId           = $childId
                     ManagedWindowName         = [string](Get-DevWSProperty -Object $child -Name "name")
+                    ManagedWindowAssignment   = (Get-DevWSManagedWindowAssignment -Item $item)
                     TitleMatch                = (Get-DevWSManagedWindowTitleMatch -Window $child)
                 }) | Out-Null
             }

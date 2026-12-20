@@ -551,6 +551,8 @@ function New-DevWSAppDefinition {
         [string]$InstanceMode,
         [ValidateSet("single", "externalSession", "managedWindows")]
         [string]$WindowHandling = "single",
+        [AllowEmptyString()]
+        [string]$ManagedWindowAssignment = "",
         [AllowEmptyCollection()]
         [object[]]$NewWindowArgs = @(),
         [Parameter(Mandatory)]
@@ -586,6 +588,11 @@ function New-DevWSAppDefinition {
     }
     elseif ($WindowHandling -ceq "managedWindows") {
         $definition | Add-Member -NotePropertyName "windowHandling" -NotePropertyValue "managedWindows" -Force
+
+        $assignmentValue = if ([string]::IsNullOrWhiteSpace($ManagedWindowAssignment)) { "flexible" } else { $ManagedWindowAssignment }
+        $canonicalAssignment = Resolve-DevWSManagedWindowAssignmentValue -Value $assignmentValue
+        $definition | Add-Member -NotePropertyName "managedWindowAssignment" -NotePropertyValue $canonicalAssignment -Force
+
         $definition | Add-Member -NotePropertyName "managedWindows" -NotePropertyValue @(
             [pscustomobject][ordered]@{
                 id      = "window-1"
@@ -632,6 +639,8 @@ function Add-DevWSApp {
         [string]$InstanceMode,
         [ValidateSet("single", "externalSession", "managedWindows")]
         [string]$WindowHandling = "single",
+        [AllowEmptyString()]
+        [string]$ManagedWindowAssignment = "",
         [AllowEmptyCollection()]
         [object[]]$NewWindowArgs = @(),
         $Set
@@ -663,6 +672,7 @@ function Add-DevWSApp {
         -MatchValue $MatchValue `
         -InstanceMode $canonicalMode `
         -WindowHandling $WindowHandling `
+        -ManagedWindowAssignment $ManagedWindowAssignment `
         -NewWindowArgs @($NewWindowArgs) `
         -Layout $layout
 
@@ -698,6 +708,30 @@ function Set-DevWSAppLaunch {
 
     $App.launch.kind = $canonicalKind
     $App.launch.value = $Value
+
+    Assert-DevWSConfig -Config $Config -Source "workspace mutation"
+
+    return $App
+}
+
+function Set-DevWSAppManagedWindowAssignment {
+    param(
+        [Parameter(Mandatory)]
+        $Config,
+        [Parameter(Mandatory)]
+        $App,
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Value
+    )
+
+    $canonical = Resolve-DevWSManagedWindowAssignmentValue -Value $Value
+
+    if ((Get-DevWSAppWindowHandling -Item $App) -ne "managedWindows") {
+        throw "App '$($App.id)' does not use windowHandling 'managedWindows'; managed-window assignment applies only to managed windows."
+    }
+
+    $App | Add-Member -NotePropertyName "managedWindowAssignment" -NotePropertyValue $canonical -Force
 
     Assert-DevWSConfig -Config $Config -Source "workspace mutation"
 
@@ -1385,6 +1419,10 @@ function Copy-DevWSAppDefinition {
     }
 
     if ($windowHandling -eq "managedWindows") {
+        if (Test-DevWSProperty -Object $App -Name "managedWindowAssignment") {
+            $definition["managedWindowAssignment"] = [string]$App.managedWindowAssignment
+        }
+
         $definition["managedWindows"] = @(
             foreach ($managedWindow in @(Get-DevWSManagedWindows -Item $App)) {
                 $copy = [ordered]@{

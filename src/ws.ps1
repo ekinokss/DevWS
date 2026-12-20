@@ -2861,6 +2861,33 @@ function Invoke-DevWSSetAppArgs {
     Write-Host "Config only: the running app was not relaunched." -ForegroundColor DarkGray
 }
 
+function Invoke-DevWSSetManagedWindowAssignment {
+    param(
+        [string]$Reference,
+        [string]$Value
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Reference) -or [string]::IsNullOrWhiteSpace($Value)) {
+        throw "Usage: ws set-managed-window-assignment <app-ref> <strict|flexible>"
+    }
+
+    $context = Get-DevWSContext
+    $configReference = Resolve-DevWSConfigReference -Config $context.Config -Reference $Reference -CommandName "ws set-managed-window-assignment"
+    $app = Resolve-DevWSAppById -Config $context.Config -Reference $configReference.ItemId -CommandName "ws set-managed-window-assignment" -Set $configReference.Set
+
+    [void](Set-DevWSAppManagedWindowAssignment -Config $context.Config -App $app -Value $Value)
+
+    Save-DevWSConfig -Config $context.Config -Location $context.Location
+
+    $label = Get-DevWSItemDisplayLabel -Config $context.Config -SetId $configReference.SetId -ItemId $app.id -Scoped:$configReference.Scoped
+    $policy = [string](Get-DevWSManagedWindowAssignment -Item $app)
+
+    Write-Host "Managed-window assignment for app '$label' set to '$policy'." -ForegroundColor Green
+    Write-Host ""
+    Write-Host "Config only: live windows were not moved, closed, or retagged." -ForegroundColor DarkGray
+    Write-Host "The policy applies on the next launch or focus operation." -ForegroundColor DarkGray
+}
+
 function Invoke-DevWSRename {
     param(
         [string]$Reference,
@@ -4459,6 +4486,14 @@ try {
 
             Write-Host ""
             Write-Host "Config only: running app windows and their DevWS ownership tags were not touched." -ForegroundColor DarkGray
+        }
+
+        "set-managed-window-assignment" {
+            if ([string]::IsNullOrWhiteSpace($Arg1) -or @($Remaining).Count -ne 1 -or [string]::IsNullOrWhiteSpace([string]$Remaining[0])) {
+                throw "Usage: ws set-managed-window-assignment <app-ref> <strict|flexible>"
+            }
+
+            Invoke-DevWSSetManagedWindowAssignment -Reference $Arg1 -Value ([string]$Remaining[0])
         }
 
         "set-launch" {

@@ -104,7 +104,14 @@
                             <ComboBoxItem Content="Application-managed external session" Tag="externalSession" />
                             <ComboBoxItem Content="Managed windows" Tag="managedWindows" />
                         </ComboBox>
-                        <TextBlock Text="Application-managed and managed windows require shared instance mode. Managed windows are named and positioned independently."
+
+                        <TextBlock Text="Managed-window assignment" Style="{StaticResource MutedText}" Margin="0,8,0,0" />
+                        <ComboBox x:Name="ManagedWindowAssignmentCombo" SelectedValuePath="Tag" Margin="0,3,0,0"
+                                  AutomationProperties.Name="Managed-window assignment policy">
+                            <ComboBoxItem Content="Flexible (markers, then saved geometry)" Tag="flexible" />
+                            <ComboBoxItem Content="Strict (exact markers or sole remainder only)" Tag="strict" />
+                        </ComboBox>
+                        <TextBlock Text="Application-managed and managed windows require shared instance mode. Managed windows are named and positioned independently; Flexible assignment matches unmarked windows by saved geometry with deterministic ties, creates missing windows, and leaves excess windows untouched."
                                    Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,3,0,0" />
                     </StackPanel>
                 </Expander>

@@ -285,7 +285,7 @@ function Get-DevWSHelpCommandInfo {
             Details  = @(
                 "Launch kinds: exe, appId. Match kinds: exe, processPathContains.",
                 "The instance-mode argument is required; same-id apps across sets share one mode.",
-                "Managed windows require shared mode and begin with one default child definition.",
+                "Managed windows require shared mode and begin with one default child definition with flexible assignment.",
                 "New-window args are used only when restoring a missing managed child.",
                 "Copies the last app layout; the app is not launched."
             )
@@ -336,6 +336,22 @@ function Get-DevWSHelpCommandInfo {
                 "Running app windows and their ownership tags are not touched."
             )
             Examples = @("ws set-instance-mode notes shared")
+            Warning  = $null
+        }
+
+        [pscustomobject]@{
+            Name     = "set-managed-window-assignment"
+            Usage    = "ws set-managed-window-assignment <app-ref> <strict|flexible>"
+            Summary  = "Set how live windows are assigned to a managed-windows app (config only)."
+            Section  = "Item configuration"
+            Aliases  = @()
+            Details  = @(
+                "Applies only to an app whose windowHandling is managedWindows.",
+                "Flexible preserves managed identities and title markers, assigns remaining windows by saved geometry with deterministic ties, creates missing windows, and leaves excess windows untouched.",
+                "Strict keeps the fail-closed exact identity/sole-remaining-window behavior.",
+                "Configurations without the property keep strict behavior."
+            )
+            Examples = @("ws set-managed-window-assignment firefox flexible")
             Warning  = $null
         }
 
@@ -774,7 +790,7 @@ function Get-DevWSHelpTopicInfo {
             ShortcutSummary = "Item configuration"
             Commands        = @(
                 "enable", "disable", "remove", "add-terminal", "set-path", "set-command",
-                "add-app", "add-window", "set-window", "set-instance-mode", "set-launch", "set-match", "set-app-args",
+                "add-app", "add-window", "set-window", "set-instance-mode", "set-managed-window-assignment", "set-launch", "set-match", "set-app-args",
                 "rename", "clone-terminal", "clone-app"
             )
         }

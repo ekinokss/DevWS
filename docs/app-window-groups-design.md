@@ -51,10 +51,15 @@ separate from both the single-window ownership model and the external-session no
 - A shared app's `newWindowArgs` supplies the application-supported new-window invocation used
   only for a genuinely missing child. Firefox capture defaults this to
   `["-new-window", "about:blank"]`; other applications configure their own arguments.
-- Selection is marker-first. A definition without a marker may claim the sole unclaimed live
-  window only when it is the only such definition. Duplicate markers, multiple unclaimed
-  windows, ownership tags or unreadable ownership fail closed; enumeration order and changing
-  page titles are never identity inputs.
+- `managedWindowAssignment` (`strict` or `flexible`; absent means strict for compatibility, new
+  captures/creations default to flexible) selects live-window assignment. `flexible` preserves
+  positive live identities, then explicit markers, then deterministically pairs remaining
+  unmarked windows to saved slots by minimum geometric distance (ties resolved consistently by
+  configured slot order and stable window key); excess windows remain untouched. `strict` keeps
+  the legacy fail-closed contract below. Under strict, a definition without a marker may claim
+  the sole unclaimed live window only when it is the only such definition. Duplicate markers,
+  multiple unclaimed windows, ownership tags or unreadable ownership fail closed in both policies;
+  enumeration order and changing page titles are never identity inputs.
 - Existing windows are reused. Missing windows are created at most once per child after a
   bounded session-restore settle period; unrelated windows are never closed, focused or moved.
 - Geometry and profiles are flattened to stable `app/window` child identities so the existing

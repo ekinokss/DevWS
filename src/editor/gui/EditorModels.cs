@@ -227,6 +227,7 @@ public sealed class ProjectedItem
     public string MatchKind { get; init; } = "";
     public string MatchValue { get; init; } = "";
     public string InstanceMode { get; init; } = "";
+    public string ManagedWindowAssignment { get; init; } = "";
     public string Path { get; init; } = "";
     public string Command { get; init; } = "";
     public IReadOnlyList<string> Args { get; init; } = Array.Empty<string>();
@@ -329,6 +330,7 @@ public sealed class ProjectedItem
             MatchKind = JsonText.String(element, "matchKind"),
             MatchValue = JsonText.String(element, "matchValue"),
             InstanceMode = JsonText.String(element, "instanceMode"),
+            ManagedWindowAssignment = JsonText.String(element, "managedWindowAssignment"),
             Path = JsonText.String(element, "path"),
             Command = JsonText.String(element, "command"),
             Args = JsonText.StringArray(element, "args"),

@@ -437,7 +437,7 @@ function Test-EditorParams {
     }
 
     if ($Op -eq 'app-settings') {
-        $unknown = @($names | Where-Object { $_ -notin @('setId', 'itemId', 'launchKind', 'launchValue', 'launchArgs', 'matchKind', 'matchValue', 'instanceMode', 'windowHandling', 'expectedSha256') })
+        $unknown = @($names | Where-Object { $_ -notin @('setId', 'itemId', 'launchKind', 'launchValue', 'launchArgs', 'matchKind', 'matchValue', 'instanceMode', 'windowHandling', 'managedWindowAssignment', 'expectedSha256') })
         if ($unknown.Count -gt 0) {
             return New-EditorError -Code 'request-invalid' -Message "Unknown app-settings parameter(s): $($unknown -join ', ')."
         }
@@ -445,6 +445,9 @@ function Test-EditorParams {
             if ($names -notcontains $required -or $Params.$required -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.$required)) {
                 return New-EditorError -Code 'request-invalid' -Message "app-settings requires a non-empty '$required' string."
             }
+        }
+        if ($names -contains 'managedWindowAssignment' -and ($Params.managedWindowAssignment -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Params.managedWindowAssignment) -or [string]$Params.managedWindowAssignment -notin @('strict', 'flexible'))) {
+            return New-EditorError -Code 'request-invalid' -Message "app-settings 'managedWindowAssignment' must be 'strict' or 'flexible' when supplied."
         }
         if ($names -notcontains 'launchArgs' -or $null -eq $Params.launchArgs -or $Params.launchArgs -isnot [System.Array]) {
             return New-EditorError -Code 'request-invalid' -Message "app-settings requires a 'launchArgs' array."
@@ -1542,6 +1545,14 @@ function Invoke-EditorOperation {
                 }
 
                 $handling = [string]$Params.windowHandling
+                $wasManagedWindows = ((Get-DevWSAppWindowHandling -Item $app) -eq "managedWindows")
+                $existingManagedAssignment = Get-DevWSManagedWindowAssignment -Item $app
+                $requestedManagedAssignment = $null
+
+                if ($null -ne $Params.PSObject.Properties['managedWindowAssignment'] -and -not [string]::IsNullOrWhiteSpace([string]$Params.managedWindowAssignment)) {
+                    $requestedManagedAssignment = Resolve-DevWSManagedWindowAssignmentValue -Value ([string]$Params.managedWindowAssignment)
+                }
+
                 if ($handling -eq "externalSession") {
                     if ($canonicalMode -ne "shared") {
                         throw "Application-managed external sessions require shared instance mode."
@@ -1549,12 +1560,10 @@ function Invoke-EditorOperation {
 
                     $app | Add-Member -NotePropertyName "windowHandling" -NotePropertyValue "externalSession" -Force
 
-                    if ($null -ne $app.PSObject.Properties['managedWindows']) {
-                        $app.PSObject.Properties.Remove('managedWindows')
-                    }
-
-                    if ($null -ne $app.PSObject.Properties['newWindowArgs']) {
-                        $app.PSObject.Properties.Remove('newWindowArgs')
+                    foreach ($propertyName in @('managedWindows', 'managedWindowAssignment', 'newWindowArgs')) {
+                        if ($null -ne $app.PSObject.Properties[$propertyName]) {
+                            $app.PSObject.Properties.Remove($propertyName)
+                        }
                     }
                 }
                 elseif ($handling -eq "managedWindows") {
@@ -1583,13 +1592,22 @@ function Invoke-EditorOperation {
                         ) -Force
                     }
 
+                    if ($null -eq $requestedManagedAssignment -and -not $wasManagedWindows) {
+                        $requestedManagedAssignment = "flexible"
+                    }
+
+                    if ($null -ne $requestedManagedAssignment) {
+                        if (-not $wasManagedWindows -or $requestedManagedAssignment -cne $existingManagedAssignment) {
+                            $app | Add-Member -NotePropertyName "managedWindowAssignment" -NotePropertyValue $requestedManagedAssignment -Force
+                        }
+                    }
                 }
                 else {
                     if ($handling -ne "single") {
                         throw "windowHandling must be 'single', 'externalSession' or 'managedWindows'."
                     }
 
-                    foreach ($propertyName in @('windowHandling', 'managedWindows', 'newWindowArgs')) {
+                    foreach ($propertyName in @('windowHandling', 'managedWindows', 'managedWindowAssignment', 'newWindowArgs')) {
                         if ($null -ne $app.PSObject.Properties[$propertyName]) {
                             $app.PSObject.Properties.Remove($propertyName)
                         }
@@ -1776,6 +1794,11 @@ function Invoke-EditorOperation {
                             $handling = [string]$app.windowHandling
                         }
 
+                        $managedAssignment = ""
+                        if ($null -ne $app.PSObject.Properties['managedWindowAssignment'] -and $app.managedWindowAssignment -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$app.managedWindowAssignment)) {
+                            $managedAssignment = [string]$app.managedWindowAssignment
+                        }
+
                         $item = Add-DevWSApp `
                             -Config $snapshot.Config `
                             -Id $newId `
@@ -1785,6 +1808,7 @@ function Invoke-EditorOperation {
                             -MatchValue ([string]$app.matchValue) `
                             -InstanceMode ([string]$app.instanceMode) `
                             -WindowHandling $handling `
+                            -ManagedWindowAssignment $managedAssignment `
                             -Set $target
 
                         if ($args.Count -gt 0) {

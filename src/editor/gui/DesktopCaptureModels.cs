@@ -51,6 +51,7 @@ public sealed class CaptureExistingItem
     public string SetId { get; init; } = "";
     public string ItemId { get; init; } = "";
     public string WindowHandling { get; init; } = "single";
+    public string ManagedWindowAssignment { get; init; } = "";
     public string InstanceMode { get; init; } = "";
     public IReadOnlyList<CaptureExistingManagedWindow> ManagedWindows { get; init; } =
         Array.Empty<CaptureExistingManagedWindow>();
@@ -169,6 +170,7 @@ public sealed class CaptureApplicationRow : ObservableObject
 {
     private bool _include;
     private string _windowHandling;
+    private string _managedWindowAssignment = "flexible";
     private bool _canInclude = true;
     private bool _restorePositionAvailable = true;
     private bool _appManagedAvailable = true;
@@ -450,6 +452,34 @@ public sealed class CaptureApplicationRow : ObservableObject
     }
 
     public string WindowHandling => _windowHandling;
+    public string ManagedWindowAssignment
+    {
+        get => _managedWindowAssignment;
+        set
+        {
+            var normalized = string.Equals(value, "strict", StringComparison.OrdinalIgnoreCase) ? "strict" : "flexible";
+            if (Set(ref _managedWindowAssignment, normalized))
+            {
+                OnPropertyChanged(nameof(ManagementSummary));
+                OnPropertyChanged(nameof(PolicyNote));
+            }
+        }
+    }
+
+    private void SetManagedWindowAssignment(string value)
+    {
+        var normalized = string.Equals(value, "strict", StringComparison.OrdinalIgnoreCase) ? "strict" : "flexible";
+        if (string.Equals(_managedWindowAssignment, normalized, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _managedWindowAssignment = normalized;
+        OnPropertyChanged(nameof(ManagedWindowAssignment));
+        OnPropertyChanged(nameof(ManagementSummary));
+        OnPropertyChanged(nameof(PolicyNote));
+    }
+
     public string FirstWindowId => Windows.Count > 0 ? Windows[0].Hwnd : "";
 
     public bool IsMultiWindow => Windows.Count > 1;
@@ -516,7 +546,7 @@ public sealed class CaptureApplicationRow : ObservableObject
     }
 
     public string ManagementSummary => ManageWindows
-        ? "Managed windows"
+        ? $"Managed windows ({_managedWindowAssignment})"
         : AppManaged
             ? "Application-managed"
             : "Restore position";
@@ -526,7 +556,9 @@ public sealed class CaptureApplicationRow : ObservableObject
     public string PolicyNote => RequiresDedicatedConversion
         ? "This workspace defines the application as dedicated. Confirm 'Convert to shared managed windows' to convert it. Existing DevWS ownership markers for this app are removed during the update."
         : ManageWindows
-            ? "DevWS restores each selected window independently, creates missing windows, and never closes or rearranges unrelated windows."
+            ? (_managedWindowAssignment == "strict"
+                ? "Strict assignment honors explicit title markers and refuses ambiguous windows. Missing windows are still created; excess windows are left untouched."
+                : "Flexible assignment honors markers, prefers saved geometry for unmarked windows, resolves ties deterministically, creates missing windows, and leaves excess windows untouched. DevWS never closes windows or manipulates browser tabs.")
             : AppManaged
                 ? (IsMultiWindow
                     ? "The application keeps its own window arrangement."
@@ -576,6 +608,7 @@ public sealed class CaptureApplicationRow : ObservableObject
             CanInclude = true;
             TargetNote = "";
             SetManagementAvailability(Windows.Count == 1, true, true);
+            var desiredAssignment = "flexible";
 
             if (createNewWorkspace)
             {
@@ -611,6 +644,14 @@ public sealed class CaptureApplicationRow : ObservableObject
                 else if (targetItems.Length == 1)
                 {
                     var item = targetItems[0];
+
+                    if (string.Equals(item.WindowHandling, "managedWindows", StringComparison.OrdinalIgnoreCase))
+                    {
+                        desiredAssignment = string.IsNullOrWhiteSpace(item.ManagedWindowAssignment)
+                            ? "strict"
+                            : item.ManagedWindowAssignment;
+                    }
+
                     var targetKey = $"{targetSetId}/{item.ItemId}";
                     var foreignOwner = Windows.FirstOrDefault(window =>
                         !string.IsNullOrWhiteSpace(window.OwnerKey) &&
@@ -697,6 +738,7 @@ public sealed class CaptureApplicationRow : ObservableObject
                 _includeBeforePolicy = false;
             }
 
+            SetManagedWindowAssignment(desiredAssignment);
             _lastPolicyTargetSetId = targetSetId;
             _lastPolicyCreateNew = createNewWorkspace;
         }
@@ -1126,6 +1168,7 @@ public sealed class CapturePreviewData
                             SetId = JsonText.String(item, "setId"),
                             ItemId = JsonText.String(item, "itemId"),
                             WindowHandling = JsonText.String(item, "windowHandling"),
+                            ManagedWindowAssignment = JsonText.String(item, "managedWindowAssignment"),
                             InstanceMode = JsonText.String(item, "instanceMode"),
                             ManagedWindows = JsonText.ArrayElements(item, "managedWindows")
                                 .Select(window => new CaptureExistingManagedWindow

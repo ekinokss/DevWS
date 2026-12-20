@@ -698,6 +698,58 @@ function Get-DevWSAppWindowHandling {
     return $value
 }
 
+function Resolve-DevWSManagedWindowAssignmentValue {
+    # Canonical configuration-facing policy for assigning live windows to
+    # managedWindows child definitions. Existing configurations without the
+    # property retain 'strict' behavior; newly created managed groups default
+    # to 'flexible' through their creation paths.
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Value
+    )
+
+    if ($Value -ieq "strict") {
+        return "strict"
+    }
+
+    if ($Value -ieq "flexible") {
+        return "flexible"
+    }
+
+    throw "Unsupported managed-window assignment policy '$Value'. Use 'strict' or 'flexible'."
+}
+
+function Get-DevWSManagedWindowAssignment {
+    param(
+        [Parameter(Mandatory)]
+        $Item
+    )
+
+    if ((Get-DevWSProperty -Object $Item -Name "type") -ne "app") {
+        return $null
+    }
+
+    if ((Get-DevWSAppWindowHandling -Item $Item) -ne "managedWindows") {
+        return $null
+    }
+
+    if (-not (Test-DevWSProperty -Object $Item -Name "managedWindowAssignment")) {
+        return "strict"
+    }
+
+    $value = Get-DevWSProperty -Object $Item -Name "managedWindowAssignment"
+
+    if ($value -isnot [string]) {
+        return $null
+    }
+
+    if ($value -ieq "strict") { return "strict" }
+    if ($value -ieq "flexible") { return "flexible" }
+
+    return $null
+}
+
 function Get-DevWSManagedWindows {
     param(
         [Parameter(Mandatory)]
@@ -817,6 +869,7 @@ function Get-DevWSManagedWindowItems {
             layout              = (Get-DevWSProperty -Object $window -Name "layout")
             layoutMode          = (Get-DevWSProperty -Object $window -Name "layoutMode")
             layoutRelative      = (Get-DevWSProperty -Object $window -Name "layoutRelative")
+            managedWindowAssignment = (Get-DevWSManagedWindowAssignment -Item $App)
         }) | Out-Null
     }
 
@@ -893,6 +946,13 @@ function Get-DevWSSharedAppDefinitionDifference {
 
     if ([string]$leftHandling -cne [string]$rightHandling) {
         return "windowHandling"
+    }
+
+    $leftAssignment  = Get-DevWSManagedWindowAssignment -Item $First
+    $rightAssignment = Get-DevWSManagedWindowAssignment -Item $Second
+
+    if ([string]$leftAssignment -cne [string]$rightAssignment) {
+        return "managedWindowAssignment"
     }
 
     $leftManaged  = ConvertTo-Json -InputObject @(Get-DevWSManagedWindows -Item $First)  -Depth 20 -Compress
@@ -1427,6 +1487,10 @@ function Add-DevWSWindowValidationErrors {
                 $Errors.Add("$label is a terminal and must not define 'newWindowArgs'; managed application windows apply to apps only.")
             }
 
+            if ($RuleSet -eq "v3" -and (Test-DevWSProperty -Object $item -Name "managedWindowAssignment")) {
+                $Errors.Add("$label is a terminal and must not define 'managedWindowAssignment'; managed application windows apply to apps only.")
+            }
+
             $tabs = Get-DevWSProperty -Object $item -Name "tabs"
 
             if (-not (Test-DevWSProperty -Object $item -Name "tabs") -or $tabs -isnot [array] -or @($tabs).Count -lt 1) {
@@ -1637,6 +1701,21 @@ function Add-DevWSWindowValidationErrors {
                     }
                     elseif ($explicitMode -cne "shared") {
                         $Errors.Add("$label 'windowHandling' '$windowHandling' requires 'instanceMode' 'shared' (got '$explicitMode').")
+                    }
+                }
+
+                if (Test-DevWSProperty -Object $item -Name "managedWindowAssignment") {
+                    $rawAssignment = Get-DevWSProperty -Object $item -Name "managedWindowAssignment"
+
+                    if ($rawAssignment -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$rawAssignment)) {
+                        $Errors.Add("$label 'managedWindowAssignment' must be the string 'strict' or 'flexible'.")
+                    }
+                    elseif ($rawAssignment -cne "strict" -and $rawAssignment -cne "flexible") {
+                        $Errors.Add("$label 'managedWindowAssignment' must be exactly 'strict' or 'flexible' in lower case (got '$rawAssignment').")
+                    }
+
+                    if ($windowHandling -cne "managedWindows") {
+                        $Errors.Add("$label 'managedWindowAssignment' is only allowed with 'windowHandling' 'managedWindows'.")
                     }
                 }
 

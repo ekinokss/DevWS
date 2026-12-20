@@ -201,9 +201,10 @@ internal static class Program
         True(application.Include, "unowned app included by default");
         Equal(2, application.ManagedWindows.Count, "managed window rows initialized");
         Equal("Window 1", application.ManagedWindows[0].Name, "first managed window name");
-        application.ApplyTargetPolicy(null);
+        application.ApplyCaptureMode(null, false);
         True(application.ManageWindows, "new workspace defaults to managed windows");
         Equal("managedWindows", application.WindowHandling, "multi-window payload handling");
+        Equal("flexible", application.ManagedWindowAssignment, "new captured managed windows default to flexible assignment");
         True(!application.RestorePositionAvailable, "multi-window restore position is not offered");
         True(application.ManageWindowsAvailable, "managed-window option remains available");
         True(application.AppManagedAvailable, "application-managed option remains available");
@@ -557,7 +558,7 @@ internal static class Program
         Equal(3, preview.Applications.Count, "application count");
 
         var externalSingle = preview.Applications[0];
-        externalSingle.ApplyTargetPolicy("main");
+        externalSingle.ApplyCaptureMode("main", false);
         True(externalSingle.AppManaged, "existing application-managed policy is retained");
         Equal("externalSession", externalSingle.WindowHandling, "application-managed payload handling");
         True(externalSingle.RestorePositionAvailable, "single window can switch back to position policy");
@@ -565,17 +566,18 @@ internal static class Program
         True(externalSingle.Include, "compatible existing application stays included");
 
         var positionSingle = preview.Applications[1];
-        positionSingle.ApplyTargetPolicy("main");
+        positionSingle.ApplyCaptureMode("main", false);
         True(!positionSingle.AppManaged, "existing position policy is retained");
         Equal("single", positionSingle.WindowHandling, "position payload handling");
         True(positionSingle.RestorePositionAvailable, "position option remains available");
         True(positionSingle.AppManagedAvailable, "application-managed option is available for updates");
 
         var positionMulti = preview.Applications[2];
-        positionMulti.ApplyTargetPolicy("main");
+        positionMulti.ApplyCaptureMode("main", false);
         True(positionMulti.CanInclude, "existing single-window definition can be updated");
         True(positionMulti.Include, "compatible application stays included");
         True(positionMulti.ManageWindows, "multi-window update defaults to managed windows");
+        Equal("flexible", positionMulti.ManagedWindowAssignment, "multi-window update defaults to flexible assignment");
         True(!string.IsNullOrWhiteSpace(positionMulti.TargetNote), "policy update is explained");
         return Task.CompletedTask;
     }
@@ -618,10 +620,11 @@ internal static class Program
         using var document = JsonDocument.Parse(json);
         var preview = CapturePreviewData.Parse(document.RootElement);
         var application = preview.Applications[0];
-        application.ApplyTargetPolicy("main");
+        application.ApplyCaptureMode("main", false);
 
         True(application.ManageWindows, "existing managed-window policy is retained");
         Equal("managedWindows", application.WindowHandling, "managed payload handling");
+        Equal("strict", application.ManagedWindowAssignment, "legacy managed group without policy keeps strict assignment");
         True(application.ManageWindowsAvailable, "managed windows remain selectable");
         True(!application.RestorePositionAvailable, "single-window policy is locked out");
         Equal(2, application.ManagedWindows.Count, "managed rows loaded");
@@ -642,6 +645,15 @@ internal static class Program
 
         application.ManagedWindows[0].Name = "";
         True(!application.CanSaveRow, "included managed windows require names");
+
+        var flexibleJson = json.Replace(
+            "\"instanceMode\": \"shared\",",
+            "\"instanceMode\": \"shared\", \"managedWindowAssignment\": \"flexible\",");
+        using var flexibleDocument = JsonDocument.Parse(flexibleJson);
+        var flexiblePreview = CapturePreviewData.Parse(flexibleDocument.RootElement);
+        var flexibleApplication = flexiblePreview.Applications[0];
+        flexibleApplication.ApplyCaptureMode("main", false);
+        Equal("flexible", flexibleApplication.ManagedWindowAssignment, "explicit flexible assignment survives capture target resolution");
         return Task.CompletedTask;
     }
 
@@ -701,7 +713,8 @@ internal static class Program
         {
           "itemId": "firefox", "type": "app", "enabled": true,
           "windowHandling": "managedWindows", "geometryControlledByApp": true,
-          "editableGeometry": false, "source": "managed-windows", "layoutMode": "managed"
+          "editableGeometry": false, "source": "managed-windows", "layoutMode": "managed",
+          "managedWindowAssignment": "flexible"
         }
         """;
         const string childJson = """
@@ -720,6 +733,7 @@ internal static class Program
         True(container.IsManagedWindows, "managed-windows container classification");
         True(container.CanAdminister, "managed-windows container remains administrable");
         Equal("Managed windows", container.BehaviorText, "container behavior text");
+        Equal("flexible", container.Item.ManagedWindowAssignment, "container assignment policy parsed");
 
         using var childDocument = JsonDocument.Parse(childJson);
         var child = new ItemOption(ProjectedItem.Parse(childDocument.RootElement));
@@ -1040,6 +1054,7 @@ internal static class Program
             "notepad.exe",
             "shared",
             "managedWindows",
+            "flexible",
             before);
         True(result.Saved, "managed policy switch saved");
 
@@ -1048,6 +1063,7 @@ internal static class Program
         var container = items.Single(item => JsonText.String(item, "itemId") == "demo-app");
         var child = items.Single(item => JsonText.String(item, "itemId") == "demo-app/window-1");
         Equal("managedWindows", JsonText.String(container, "windowHandling"), "switched container policy");
+        Equal("flexible", JsonText.String(container, "managedWindowAssignment"), "switched managed-window assignment");
         Equal("app-window", JsonText.String(child, "type"), "default child projected");
         Equal("Window 1", JsonText.String(child, "managedWindowName"), "default child name");
         True(JsonText.Bool(child, "enabled"), "default child enabled");
@@ -1130,6 +1146,8 @@ internal static class Program
         var docs = items.Single(item => JsonText.String(item, "itemId") == "firefox/docs");
 
         Equal("managedWindows", JsonText.String(container, "windowHandling"), "container policy");
+        Equal("strict", JsonText.String(container, "managedWindowAssignment"), "legacy container policy defaults to strict");
+        Equal("strict", JsonText.String(work, "managedWindowAssignment"), "managed child carries parent assignment policy");
         True(JsonText.Bool(container, "geometryControlledByApp"), "container has no geometry");
         Equal("app-window", JsonText.String(work, "type"), "child type");
         Equal("firefox", JsonText.String(work, "managedParentId"), "child parent identity");

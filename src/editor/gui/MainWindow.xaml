@@ -722,7 +722,14 @@
                                             <ComboBoxItem Content="Application-managed external session" Tag="externalSession" />
                                             <ComboBoxItem Content="Managed windows" Tag="managedWindows" />
                                         </ComboBox>
-                                        <TextBlock Text="Application-managed and managed windows require shared instance mode. Shared apps with the same id must keep matching launch/match/behavior definitions."
+
+                                        <TextBlock Text="Managed-window assignment" Style="{StaticResource MutedText}" Margin="0,8,0,0" />
+                                        <ComboBox x:Name="AppManagedWindowAssignmentCombo" SelectedValuePath="Tag" Margin="0,3,0,0"
+                                                  AutomationProperties.Name="Managed-window assignment policy">
+                                            <ComboBoxItem Content="Flexible (markers, then saved geometry)" Tag="flexible" />
+                                            <ComboBoxItem Content="Strict (exact markers or sole remainder only)" Tag="strict" />
+                                        </ComboBox>
+                                        <TextBlock Text="Application-managed and managed windows require shared instance mode. Flexible managed-window assignment preserves markers, matches remaining windows by saved geometry with deterministic ties, creates missing windows, and leaves excess windows untouched. Strict keeps fail-closed identity matching. Shared apps with the same id must keep matching launch/match/behavior definitions."
                                                    Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,3,0,0" />
                                     </StackPanel>
                                 </Expander>

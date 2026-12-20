@@ -1559,6 +1559,117 @@ try {
         Stop-Backend -Process $externalProcess
     }
 
+    # Managed-window assignment policy: projection, guardrails, warning policy
+    # and app-settings/add-app plumbing used by the editor GUI.
+    $managedRoot = New-TempRoot
+    $managedStrictApp = [pscustomobject][ordered]@{
+        id = 'ff-strict'
+        type = 'app'
+        enabled = $true
+        match = [pscustomobject][ordered]@{ kind = 'exe'; value = 'firefox.exe' }
+        launch = [pscustomobject][ordered]@{ kind = 'exe'; value = 'C:\Program Files\Mozilla Firefox\firefox.exe'; args = @() }
+        instanceMode = 'shared'
+        windowHandling = 'managedWindows'
+        newWindowArgs = @('-new-window', 'about:blank')
+        layout = [pscustomobject][ordered]@{ x = 0; y = 0; w = 1900; h = 1000 }
+        managedWindows = @(
+            [pscustomobject][ordered]@{ id = 'window-2'; name = 'Left'; enabled = $true; layout = [pscustomobject][ordered]@{ x = 0; y = 0; w = 900; h = 1000 } },
+            [pscustomobject][ordered]@{ id = 'window-3'; name = 'Right'; enabled = $true; layout = [pscustomobject][ordered]@{ x = 1000; y = 0; w = 900; h = 1000 } }
+        )
+    }
+    $managedFlexApp = [pscustomobject][ordered]@{
+        id = 'ff-flex'
+        type = 'app'
+        enabled = $true
+        match = [pscustomobject][ordered]@{ kind = 'exe'; value = 'firefox.exe' }
+        launch = [pscustomobject][ordered]@{ kind = 'exe'; value = 'C:\Program Files\Mozilla Firefox\firefox.exe'; args = @() }
+        instanceMode = 'shared'
+        windowHandling = 'managedWindows'
+        managedWindowAssignment = 'flexible'
+        newWindowArgs = @('-new-window', 'about:blank')
+        layout = [pscustomobject][ordered]@{ x = 0; y = 0; w = 1900; h = 1000 }
+        managedWindows = @(
+            [pscustomobject][ordered]@{ id = 'window-2'; name = 'Left'; enabled = $true; layout = [pscustomobject][ordered]@{ x = 0; y = 0; w = 900; h = 1000 } },
+            [pscustomobject][ordered]@{ id = 'window-3'; name = 'Right'; enabled = $true; layout = [pscustomobject][ordered]@{ x = 1000; y = 0; w = 900; h = 1000 } }
+        )
+    }
+    $managedPath = Write-TestConfig -Config (New-Config -Windows @($managedStrictApp, $managedFlexApp)) -Directory $managedRoot
+    $managedProcess = Start-Backend -ConfigPath $managedPath
+    try {
+        $managedInspect = Send-Request -Process $managedProcess -Id 'ma-i' -Op 'inspect'
+        $managedProject = Send-Request -Process $managedProcess -Id 'ma-p' -Op 'project'
+        Assert-True $managedProject.ok 'managed assignment projection succeeds'
+        $managedItems = @($managedProject.result.set.items)
+        $strictContainer = @($managedItems | Where-Object { $_.itemId -eq 'ff-strict' })[0]
+        $strictChild = @($managedItems | Where-Object { $_.itemId -eq 'ff-strict/window-2' })[0]
+        $flexContainer = @($managedItems | Where-Object { $_.itemId -eq 'ff-flex' })[0]
+        $flexChild = @($managedItems | Where-Object { $_.itemId -eq 'ff-flex/window-2' })[0]
+        Assert-Equal 'strict' ([string]$strictContainer.managedWindowAssignment) 'legacy managed group projects strict assignment'
+        Assert-Equal 'strict' ([string]$strictChild.managedWindowAssignment) 'legacy managed child projects strict assignment'
+        Assert-Equal 'flexible' ([string]$flexContainer.managedWindowAssignment) 'explicit flexible policy is projected'
+        Assert-Equal 'flexible' ([string]$flexChild.managedWindowAssignment) 'flexible child inherits parent assignment policy'
+        $managedWarnings = @($managedProject.warnings)
+        $strictWarnings = @($managedWarnings | Where-Object { $_.code -eq 'managed-window-identity' -and $_.details.itemId -eq 'ff-strict' })
+        $flexWarnings = @($managedWarnings | Where-Object { $_.code -eq 'managed-window-identity' -and $_.details.itemId -eq 'ff-flex' })
+        Assert-Equal 1 $strictWarnings.Count 'strict unmarked managed group warns once'
+        Assert-Contains ([string]$strictWarnings[0].message) 'choose Flexible assignment' 'strict warning explains the remedy'
+        Assert-Equal 0 $flexWarnings.Count 'flexible unmarked managed group needs no identity warning'
+
+        $strictBase = [string]$managedInspect.result.config.sha256
+        $settingsCommon = @{
+            setId = 'main'; itemId = 'ff-strict'
+            launchKind = 'exe'; launchValue = 'C:\Program Files\Mozilla Firefox\firefox.exe'; launchArgs = @()
+            matchKind = 'exe'; matchValue = 'firefox.exe'
+            instanceMode = 'shared'; windowHandling = 'managedWindows'
+        }
+        $preserveParams = @{} + $settingsCommon
+        $preserveParams['expectedSha256'] = $strictBase
+        $preserved = Send-Request -Process $managedProcess -Id 'ma-preserve' -Op 'app-settings' -Params $preserveParams
+        Assert-True $preserved.ok 'app-settings without assignment succeeds for an existing managed group'
+        $preservedConfig = Read-DevWSConfigFile -Path $managedPath
+        $preservedStrict = @($preservedConfig.sets[0].windows | Where-Object { $_.id -eq 'ff-strict' })[0]
+        Assert-True (-not (Test-DevWSProperty -Object $preservedStrict -Name 'managedWindowAssignment')) 'existing absent strict policy is not rewritten implicitly'
+
+        $strictBase = Get-FileSha $managedPath
+        $invalidAssignment = Send-Request -Process $managedProcess -Id 'ma-bad' -Op 'app-settings' -Params ($settingsCommon + @{ managedWindowAssignment = 'sometimes'; expectedSha256 = $strictBase })
+        Assert-Equal 'request-invalid' ([string]$invalidAssignment.error.code) 'invalid assignment policy is refused before write'
+        Assert-Equal $strictBase (Get-FileSha $managedPath) 'invalid assignment leaves config bytes unchanged'
+
+        $toFlexible = Send-Request -Process $managedProcess -Id 'ma-flex' -Op 'app-settings' -Params ($settingsCommon + @{ managedWindowAssignment = 'flexible'; expectedSha256 = $strictBase })
+        Assert-True $toFlexible.ok 'app-settings applies flexible assignment'
+        $flexibleConfig = Read-DevWSConfigFile -Path $managedPath
+        $persistedStrict = @($flexibleConfig.sets[0].windows | Where-Object { $_.id -eq 'ff-strict' })[0]
+        Assert-Equal 'flexible' ([string]$persistedStrict.managedWindowAssignment) 'flexible assignment persisted'
+        Assert-Equal 2 (@($persistedStrict.managedWindows).Count) 'app-settings preserves managed child definitions'
+        Assert-Equal '-new-window,about:blank' (@($persistedStrict.newWindowArgs) -join ',') 'app-settings preserves new-window arguments'
+
+        $afterFlexible = Send-Request -Process $managedProcess -Id 'ma-p2' -Op 'project'
+        $afterStrictWarnings = @($afterFlexible.warnings | Where-Object { $_.code -eq 'managed-window-identity' -and $_.details.itemId -eq 'ff-strict' })
+        Assert-Equal 0 $afterStrictWarnings.Count 'flexible assignment suppresses the identity warning'
+        $afterStrictContainer = @($afterFlexible.result.set.items | Where-Object { $_.itemId -eq 'ff-strict' })[0]
+        Assert-Equal 'flexible' ([string]$afterStrictContainer.managedWindowAssignment) 'projection reflects persisted flexible assignment'
+
+        $addBase = Get-FileSha $managedPath
+        $added = Send-Request -Process $managedProcess -Id 'ma-add' -Op 'item-admin' -Params @{
+            action = 'add-app'; setId = 'main'; newId = 'added-managed'; expectedSha256 = $addBase
+            app = [pscustomobject]@{
+                launchKind = 'exe'; launchValue = 'C:\Apps\added.exe'; matchKind = 'exe'; matchValue = 'added.exe'
+                instanceMode = 'shared'; windowHandling = 'managedWindows'; managedWindowAssignment = 'flexible'; args = @()
+            }
+        }
+        Assert-True $added.ok 'item-admin add-app accepts managed assignment policy'
+        $addedConfig = Read-DevWSConfigFile -Path $managedPath
+        $addedApp = @($addedConfig.sets[0].windows | Where-Object { $_.id -eq 'added-managed' })[0]
+        Assert-Equal 'flexible' ([string]$addedApp.managedWindowAssignment) 'added managed app keeps explicit flexible assignment'
+        Assert-Equal 'window-1' ([string]@($addedApp.managedWindows)[0].id) 'added managed app receives a default child'
+
+        Send-Request -Process $managedProcess -Id 'ma-x' -Op 'shutdown' | Out-Null
+        $managedProcess.WaitForExit(10000) | Out-Null
+    }
+    finally {
+        Stop-Backend -Process $managedProcess
+    }
+
     # Profile-entry and relative saves use the host topology when available. The
     # pure preview tests above already cover resolver behavior with synthetic
     # topology; here the same shapes are persisted through the backend.

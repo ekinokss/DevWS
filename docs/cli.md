@@ -35,7 +35,7 @@ to avoid surprises.
 | Class | Touches live windows | Writes configuration | Commands |
 | --- | --- | --- | --- |
 | **Observational** | no | no | `list` / `show`, `status`, `show-layout`, `bindings`, `sets`, `monitors`, `detect-app`, `doctor` / `health`, `help` |
-| **Configuration only** | no | yes | `enable`, `disable`, `remove`, `add-terminal`, `set-path` / `set`, `set-command`, `add-app`, `add-window`, `set-window`, `set-instance-mode`, `set-launch`, `set-match`, `set-app-args`, `rename`, `clone-terminal`, `clone-app`, `set-geometry`, `reset-layout`, `layout-profile`, `add-set`, `clone-set`, `rename-set`, `remove-set`, `set-default`, `edit` |
+| **Configuration only** | no | yes | `enable`, `disable`, `remove`, `add-terminal`, `set-path` / `set`, `set-command`, `add-app`, `add-window`, `set-window`, `set-instance-mode`, `set-managed-window-assignment`, `set-launch`, `set-match`, `set-app-args`, `rename`, `clone-terminal`, `clone-app`, `set-geometry`, `reset-layout`, `layout-profile`, `add-set`, `clone-set`, `rename-set`, `remove-set`, `set-default`, `edit` |
 | **Configuration + generated hotkeys** | no | yes | `bind`, `unbind`, `sync-hotkeys` |
 | **Layout capture** | reads window geometry | yes | `save-layout`, `save` |
 | **Lifecycle** | **yes** | no | `launch`, `focus` |
@@ -79,7 +79,7 @@ Ensure all enabled items exist and restore their saved layout.
 
 - Existing terminal sessions are preserved; only missing items are created.
 - An `externalSession` app is never moved or assigned a primary window. A present group is left untouched; a genuinely missing group is launched at most once and accepted with one or more visible windows. Conflict/ownership errors refuse that app without launching.
-- A `managedWindows` app resolves each named child independently by its persistent title marker, or by the sole unclaimed window when exactly one unmarked definition remains. Each resolved child is moved to its own saved rectangle. Missing children are created through the app's `newWindowArgs` at most once per child after a bounded session-restore settle period. Unrelated windows are never moved, focused or closed, and enumeration order or changing page titles are never used to assign identity.
+- A `managedWindows` app preserves positively identified live assignments first and honors explicit title markers. Under `flexible` assignment (the default for new captures) it assigns remaining eligible windows deterministically to unmarked saved slots, preferring geometry proximity and resolving ties consistently, creates missing children through the configured `newWindowArgs` at most once after a bounded settle period, and leaves excess windows untouched. Under `strict` assignment it preserves the legacy fail-closed identity rules. Unrelated windows are never closed, focused or moved, and browser tabs are never manipulated.
 - Placement uses the effective layout: the exact topology layout profile when the current monitors match one, otherwise each item's fallback layout.
 - A profile-aware set refuses the launch before any side effect when the topology is unsafe or a matched profile rectangle is unreachable; an unreachable fallback rectangle is reported and that item is left unmoved. A group's stored geometry never participates in this decision.
 - No monitor watcher and no automatic retile: the next explicit launch observes a new topology.
@@ -99,7 +99,7 @@ Bring existing items forward without creating or repositioning anything.
 
 - Does not launch missing items and does not move or resize windows.
 - An `externalSession` group is an explicit no-op: DevWS never chooses or activates one of its windows. A present or missing group produces a diagnostic; conflict/ownership errors refuse the app operation. Other apps and terminals still focus normally.
-- A `managedWindows` app focuses the first resolved child in configured order. Ambiguous identity or an ownership conflict refuses the app instead of choosing by enumeration order.
+- A `managedWindows` app focuses the first resolved child in configured order. Strict ambiguous identity or an ownership conflict refuses the app instead of choosing by enumeration order; flexible assignment resolves deterministic geometry ties as described for `launch`.
 
 ```powershell
 ws focus
@@ -127,7 +127,7 @@ Show the current configured and live state of a workspace set.
 
 - Reports terminals and apps with live presence, ambiguity and ownership observations, plus tracked cwd where available.
 - Reports an `externalSession` app as `present` with its exact visible-window count, `missing`, `conflict` (a member carries DevWS ownership) or `error` (ownership/snapshot integrity). It never reports a primary HWND for a group.
-- Reports a `managedWindows` app by its resolved-child count, with `missing`, `conflict` or `ambiguous` when the configured markers cannot identify each child safely.
+- Reports a `managedWindows` app by its resolved-child count and assignment policy, with `missing`, `conflict` or `ambiguous` (strict policy) when the configured state cannot identify each child safely.
 - Reports `inaccessible` when a live terminal exists but its tab identity cannot be verified. This is distinct from `missing` and is counted separately; a cached HWND alone is never reported as present.
 - Reports broker/coordinator liveness and deployed-generation currency; a stale host is reported, never restarted.
 - Strictly observational: never launches, focuses, repairs, or writes anything.
@@ -297,7 +297,7 @@ Add an app with an explicit dedicated/shared mode and optional window policy (co
 
 - Launch kinds: exe, appId. Match kinds: exe, processPathContains.
 - The instance-mode argument is required; same-id apps across sets share one mode.
-- `managedWindows` requires shared mode, starts with one enabled `window-1` definition, and accepts optional new-window arguments used only when a missing child must be created.
+- `managedWindows` requires shared mode, starts with one enabled `window-1` definition and `managedWindowAssignment: "flexible"`, and accepts optional new-window arguments used only when a missing child must be created. Use `ws set-managed-window-assignment <app-ref> strict|flexible` to change the assignment policy.
 - Copies the last app layout; the app is not launched.
 
 ```powershell
@@ -337,6 +337,18 @@ Set the instance mode for every same-id app across sets (config only).
 
 ```powershell
 ws set-instance-mode notes shared
+```
+
+### `ws set-managed-window-assignment <app-ref> <strict|flexible>`
+
+Set how live windows are paired with a `managedWindows` app's child slots (config only).
+
+- `flexible` preserves live identities and explicit title markers, assigns remaining windows to unmarked slots by saved geometry with deterministic tie resolution, creates missing windows, and leaves excess windows untouched.
+- `strict` keeps the fail-closed legacy identity contract. Configurations without the property retain strict behavior.
+- Only applies to an app whose `windowHandling` is `managedWindows`. No live window is moved, closed, retagged, or relaunched.
+
+```powershell
+ws set-managed-window-assignment firefox flexible
 ```
 
 ### `ws set-launch <app-id> <kind> <value>`

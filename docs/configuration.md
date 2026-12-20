@@ -220,6 +220,7 @@ recreated; they never close or recreate a session by themselves.
 | `instanceMode` | string | yes | Exactly `dedicated` or `shared`, lower case. |
 | `windowHandling` | string | no | Exactly `single`, `externalSession` or `managedWindows`, lower case. Absent means `single`. `externalSession` and `managedWindows` require `instanceMode: "shared"`. |
 | `managedWindows` | array | with `managedWindows` | One or more child definitions. |
+| `managedWindowAssignment` | string | no | `strict` or `flexible`; only with `managedWindows`. Absent means `strict`. Newly created/captured managed-window groups default to `flexible`. |
 | `newWindowArgs` | array | no | Application-supported new-window arguments, only with `managedWindows`. |
 
 ### Match kinds
@@ -270,8 +271,8 @@ silently falls back from one mode to the other.
 - every occurrence of the same id must use the **same** mode. One mode per application id,
   configuration-wide;
 - if that mode is `shared`, all occurrences must agree on the `match`, `launch`,
-  `windowHandling`, `managedWindows` and `newWindowArgs` fields (layouts and enabled state may
-  differ).
+  `windowHandling`, `managedWindowAssignment`, `managedWindows` and `newWindowArgs` fields
+  (layouts and enabled state may differ).
 
 These rules are validated, so a configuration cannot express contradictory intent.
 
@@ -307,13 +308,23 @@ is equivalent to `"single"`.
   rejects `externalSession` with `dedicated` (or with a missing mode) before any
   configuration write.
 
-- `managedWindows` — the shared application has independently managed child windows. Each
+- `managedWindows` - the shared application has independently managed child windows. Each
   child is named, may carry a persistent title marker, and has its own geometry, relative
   intent and inclusion flag. Firefox capture defaults `newWindowArgs` to
   `[ "-new-window", "about:blank" ]`. A window-title extension such as Window Titler can supply
-  a durable marker (`titleMatch`) that survives restarts. Without markers, launch can match
-  windows to their saved positions only when the assignment is unambiguous; the editor warns
-  before saving such a configuration:
+  a durable marker (`titleMatch`) that survives restarts.
+- `managedWindowAssignment` selects how live windows are paired with those children:
+  - `flexible` (default for newly captured/created managed-window groups): positively identified
+    `managedIdentityKey` windows keep their slots, explicit `titleMatch` markers claim their
+    matching windows, and remaining eligible windows are assigned to unmarked saved slots by
+    deterministic minimum geometric distance. Equal geometry resolves consistently by stable
+    window key instead of refusing. Missing slots are created through `newWindowArgs`; excess
+    windows are left untouched. Windows and browser tabs are never closed or manipulated.
+  - `strict` (the default when the property is absent, preserving older configurations):
+    fail-closed markers/sole-unclaimed-window behavior with the legacy spatial-bootstrap
+    safeguards. Ambiguous or unmarked multi-window assignments are refused.
+- Existing configurations without `managedWindowAssignment` keep strict behavior. Capture and
+  newly added managed-window groups write `"managedWindowAssignment": "flexible"` explicitly.
 
 ```json
 {
@@ -328,6 +339,7 @@ is equivalent to `"single"`.
   },
   "instanceMode": "shared",
   "windowHandling": "managedWindows",
+  "managedWindowAssignment": "flexible",
   "newWindowArgs": [ "-new-window", "about:blank" ],
   "layout": { "x": 0, "y": 0, "w": 1920, "h": 1040 },
   "managedWindows": [
@@ -349,11 +361,12 @@ is equivalent to `"single"`.
 ```
 
 The stable child identity is `appId/windowId` for layout profiles and CLI references.
-`titleMatch` accepts `kind: "contains"` or `"regex"`. A definition without a marker may claim
-the sole unclaimed live window only when it is the only unmarked definition; otherwise the
-selection is ambiguous and refused. Live windows are reused; missing children are created at
-most once after a bounded session-restore settle period; unrelated windows are never closed or
-rearranged. See [cli.md](cli.md) for `ws add-window` and `ws set-window`.
+`titleMatch` accepts `kind: "contains"` or `"regex"`. Under `flexible`, explicit markers take
+precedence over geometry for marked slots; an unmarked slot only consumes remaining unmarked
+windows. `strict` retains the sole-unclaimed-window rule. Live windows are reused; missing
+children are created at most once after a bounded session-restore settle period; unrelated
+excess windows are never closed or rearranged. See [cli.md](cli.md) for `ws add-window`,
+`ws set-window` and `ws set-managed-window-assignment`.
 
 Group classification is observational and fail-closed: zero eligible visible windows is
 `missing`; any visible matching window that carries a DevWS ownership property is a conflict;

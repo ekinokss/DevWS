@@ -961,7 +961,8 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         string matchKind,
         string matchValue,
         string instanceMode,
-        string windowHandling)
+        string windowHandling,
+        string managedWindowAssignment)
     {
         if (!CanManageWorkspace || _draft is null)
         {
@@ -985,6 +986,7 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
                 matchValue,
                 instanceMode,
                 windowHandling,
+                managedWindowAssignment,
                 _draft.BaseSha256,
                 _lifetime.Token);
             _statusMessage = result.Message;
@@ -2620,6 +2622,15 @@ public sealed class EditorViewModel : ObservableObject, IDisposable
         DetailRows.Add(new DetailRow("Type", item.Type));
         DetailRows.Add(new DetailRow("Enabled", YesNo(item.Enabled)));
         DetailRows.Add(new DetailRow("Window handling", item.WindowHandling));
+
+        if (string.Equals(item.WindowHandling, "managedWindows", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(item.WindowHandling, "managedWindow", StringComparison.OrdinalIgnoreCase))
+        {
+            DetailRows.Add(new DetailRow(
+                "Window assignment",
+                string.IsNullOrWhiteSpace(item.ManagedWindowAssignment) ? "strict" : item.ManagedWindowAssignment));
+        }
+
         DetailRows.Add(new DetailRow("Layout mode", item.GeometryControlledByApp ? "external session" : item.LayoutMode));
         DetailRows.Add(new DetailRow(
             "Draft mode",

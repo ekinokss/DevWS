@@ -1042,6 +1042,393 @@ function Get-DevWSManagedWindowGeometryAssignments {
     return @($result.ToArray())
 }
 
+function Get-DevWSManagedWindowFlexibleMatchCost {
+    # Flexible assignment always produces a finite preference cost. Windows
+    # without readable geometry sort deterministically after measurable ones;
+    # they are still assigned rather than causing valid restoration to fail.
+    param(
+        [Parameter(Mandatory)]
+        $Definition,
+        [Parameter(Mandatory)]
+        $Window,
+        [Parameter(Mandatory)]
+        $App,
+        [AllowNull()]
+        $Placements = $null
+    )
+
+    $layout = Get-DevWSManagedWindowSelectionLayout -App $App -Window $Definition -Placements $Placements
+
+    if ($null -eq $layout) {
+        $layout = Get-DevWSProperty -Object $Definition -Name "layout"
+    }
+
+    if ($null -eq $layout) {
+        return 1.0e12
+    }
+
+    $rect = Get-DevWSProperty -Object $Window -Name "rect"
+
+    if (($null -eq $rect -or [double]$rect.w -le 0 -or [double]$rect.h -le 0) -and
+        $null -ne (Get-Command Get-DevWSWindowHwndRect -ErrorAction SilentlyContinue)) {
+        try {
+            $rect = Get-DevWSWindowHwndRect -Hwnd ([long]$Window.hwnd)
+        }
+        catch {
+            $rect = $null
+        }
+    }
+
+    $cost = Get-DevWSManagedWindowSelectionMatchCost -Rect $rect -Layout $layout
+
+    if ([double]::IsNaN($cost) -or [double]::IsInfinity($cost) -or $cost -ge 1.0e15) {
+        return 1.0e12
+    }
+
+    return [double]$cost
+}
+
+function Get-DevWSManagedWindowMinCostAssignment {
+    # Deterministic Hungarian (Kuhn-Munkres) minimum-cost perfect assignment on
+    # a square cost matrix. Rows are processed in configured slot order and
+    # columns in stable window-key order; strict comparisons make equal-cost
+    # ties resolve to the lowest column index instead of depending on probe
+    # enumeration order.
+    param(
+        [Parameter(Mandatory)]
+        [double[,]]$Costs,
+        [Parameter(Mandatory)]
+        [int]$Size
+    )
+
+    if ($Size -le 0) {
+        return [int[]]@()
+    }
+
+    $u = [double[]]::new($Size + 1)
+    $v = [double[]]::new($Size + 1)
+    $p = [int[]]::new($Size + 1)
+    $way = [int[]]::new($Size + 1)
+
+    for ($i = 1; $i -le $Size; $i++) {
+        $p[0] = $i
+        $j0 = 0
+        $minv = [double[]]::new($Size + 1)
+        $used = [bool[]]::new($Size + 1)
+
+        for ($j = 0; $j -le $Size; $j++) {
+            $minv[$j] = [double]::PositiveInfinity
+        }
+
+        do {
+            $used[$j0] = $true
+            $i0 = $p[$j0]
+            $delta = [double]::PositiveInfinity
+            $j1 = 0
+
+            for ($j = 1; $j -le $Size; $j++) {
+                if ($used[$j]) {
+                    continue
+                }
+
+                $cur = $Costs[($i0 - 1), ($j - 1)] - $u[$i0] - $v[$j]
+
+                if ($cur -lt $minv[$j]) {
+                    $minv[$j] = $cur
+                    $way[$j] = $j0
+                }
+
+                if ($minv[$j] -lt $delta) {
+                    $delta = $minv[$j]
+                    $j1 = $j
+                }
+            }
+
+            if ($j1 -eq 0) {
+                throw "Managed-window assignment could not find an augmenting path."
+            }
+
+            for ($j = 0; $j -le $Size; $j++) {
+                if ($used[$j]) {
+                    $u[$p[$j]] += $delta
+                    $v[$j] -= $delta
+                }
+                else {
+                    $minv[$j] -= $delta
+                }
+            }
+
+            $j0 = $j1
+        } while ($p[$j0] -ne 0)
+
+        do {
+            $j1 = $way[$j0]
+            $p[$j0] = $p[$j1]
+            $j0 = $j1
+        } while ($j0 -ne 0)
+    }
+
+    $rowToColumn = [int[]]::new($Size)
+
+    for ($j = 1; $j -le $Size; $j++) {
+        if ($p[$j] -gt 0) {
+            $rowToColumn[$p[$j] - 1] = $j - 1
+        }
+    }
+
+    return $rowToColumn
+}
+
+function Resolve-DevWSManagedWindowFlexibleSelection {
+    # Practical assignment policy:
+    #   1. managedIdentityKey wins as a positive live-window identity;
+    #   2. explicit titleMatch rules claim their marked windows (closest
+    #      geometry, then stable HWND, if a marker matches more than one);
+    #   3. remaining unmarked slots and remaining eligible unmarked windows are
+    #      paired by deterministic global minimum geometric distance;
+    #   4. unmatched slots stay missing so launch creates them, and unmatched
+    #      windows remain untouched as excess.
+    # No input enumeration order or page-title heuristic can influence the
+    # result. Ownership conflicts remain failures before this function runs.
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]]$Definitions,
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]]$Matching,
+        [Parameter(Mandatory)]
+        $App,
+        [AllowNull()]
+        $Placements = $null,
+        [Parameter(Mandatory)]
+        [string]$TargetKey,
+        [Parameter(Mandatory)]
+        $Result
+    )
+
+    $records = [System.Collections.Generic.List[object]]::new()
+    $recordById = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($definition in $Definitions) {
+        $windowId = [string]$definition.id
+        $record = [pscustomobject][ordered]@{
+            WindowId          = $windowId
+            Name              = [string]$definition.name
+            Status            = "missing"
+            Hwnd              = [long]0
+            Title             = ""
+            TitleMatch        = (Get-DevWSManagedWindowTitleMatch -Window $definition)
+            Message           = $null
+            GeometryBootstrap = $false
+            ManagedIdentityKey = ""
+            AssignmentSource  = "missing"
+        }
+
+        $records.Add($record) | Out-Null
+        $recordById[$windowId] = $record
+    }
+
+    $claimed = [System.Collections.Generic.Dictionary[long, string]]::new()
+    $blocked = [System.Collections.Generic.HashSet[long]]::new()
+
+    # Phase 1: preserve positively identified windows whose live identity
+    # property names this definition.
+    foreach ($definition in $Definitions) {
+        $windowId = [string]$definition.id
+        $record = $recordById[$windowId]
+        $identityKey = "$TargetKey/$windowId"
+        $identityMatches = @($Matching | Where-Object {
+            [string](Get-DevWSProperty -Object $_ -Name "managedIdentityKey") -ieq $identityKey
+        })
+
+        if ($identityMatches.Count -gt 1) {
+            $record.Status = "ambiguous"
+            $record.Message = "Managed-window identity matched $($identityMatches.Count) windows; no window was chosen."
+            $record.AssignmentSource = "ambiguous-identity"
+
+            foreach ($identityMatch in $identityMatches) {
+                [void]$blocked.Add([long]$identityMatch.hwnd)
+            }
+
+            continue
+        }
+
+        if ($identityMatches.Count -eq 1) {
+            $hwnd = [long]$identityMatches[0].hwnd
+
+            if ($claimed.ContainsKey($hwnd)) {
+                $record.Status = "ambiguous"
+                $record.Message = "Window $hwnd is already claimed by managed window '$($claimed[$hwnd])'."
+                $record.AssignmentSource = "ambiguous"
+                continue
+            }
+
+            $record.Status = "resolved"
+            $record.Hwnd = $hwnd
+            $record.Title = [string]$identityMatches[0].title
+            $record.ManagedIdentityKey = $identityKey
+            $record.AssignmentSource = "identity"
+            $claimed[$hwnd] = $windowId
+        }
+    }
+
+    # Phase 2: explicit title markers claim remaining eligible unmarked-identity
+    # windows. A marker that matches multiple windows picks by geometry then
+    # stable HWND; the marker itself remains authoritative and geometry never
+    # steals a window already positively identified.
+    foreach ($definition in $Definitions) {
+        $windowId = [string]$definition.id
+        $record = $recordById[$windowId]
+
+        if ($record.Status -ne "missing") {
+            continue
+        }
+
+        $rule = Get-DevWSManagedWindowTitleMatch -Window $definition
+
+        if ($null -eq $rule) {
+            continue
+        }
+
+        $candidates = @($Matching | Where-Object {
+            $hwnd = [long]$_.hwnd
+            $candidateIdentity = [string](Get-DevWSProperty -Object $_ -Name "managedIdentityKey")
+
+            (-not $claimed.ContainsKey($hwnd)) -and
+            (-not $blocked.Contains($hwnd)) -and
+            [string]::IsNullOrWhiteSpace($candidateIdentity) -and
+            (Test-DevWSManagedWindowTitleMatch -Title ([string]$_.title) -Rule $rule)
+        })
+
+        if ($candidates.Count -eq 0) {
+            continue
+        }
+
+        $bestCandidate = $null
+        $bestCost = [double]::PositiveInfinity
+        $bestHwnd = [long]::MaxValue
+
+        foreach ($candidate in @($candidates | Sort-Object @{ Expression = { [long]$_.hwnd } })) {
+            $candidateCost = Get-DevWSManagedWindowFlexibleMatchCost -Definition $definition -Window $candidate -App $App -Placements $Placements
+            $candidateHwnd = [long]$candidate.hwnd
+
+            if ($candidateCost -lt $bestCost -or
+                ($candidateCost -eq $bestCost -and $candidateHwnd -lt $bestHwnd)) {
+                $bestCandidate = $candidate
+                $bestCost = $candidateCost
+                $bestHwnd = $candidateHwnd
+            }
+        }
+
+        if ($null -ne $bestCandidate) {
+            $record.Status = "resolved"
+            $record.Hwnd = $bestHwnd
+            $record.Title = [string]$bestCandidate.title
+            $record.ManagedIdentityKey = ""
+            $record.GeometryBootstrap = $false
+            $record.AssignmentSource = "title-marker"
+            $claimed[$bestHwnd] = $windowId
+        }
+    }
+
+    # Phase 3: deterministic geometry-preferred assignment for unmarked slots.
+    $unmarkedDefinitions = @($Definitions | Where-Object {
+        $record = $recordById[[string]$_.id]
+        $null -eq (Get-DevWSManagedWindowTitleMatch -Window $_) -and
+        $record.Status -eq "missing"
+    })
+
+    $unclaimedWindows = @($Matching | Where-Object {
+        $hwnd = [long]$_.hwnd
+        $candidateIdentity = [string](Get-DevWSProperty -Object $_ -Name "managedIdentityKey")
+
+        (-not $claimed.ContainsKey($hwnd)) -and
+        (-not $blocked.Contains($hwnd)) -and
+        [string]::IsNullOrWhiteSpace($candidateIdentity)
+    } | Sort-Object @{ Expression = { [long]$_.hwnd } })
+
+    if ($unmarkedDefinitions.Count -gt 0 -and $unclaimedWindows.Count -gt 0) {
+        $definitionCount = $unmarkedDefinitions.Count
+        $windowCount = $unclaimedWindows.Count
+        $size = [Math]::Max($definitionCount, $windowCount)
+        $costs = [double[,]]::new($size, $size)
+
+        for ($row = 0; $row -lt $size; $row++) {
+            for ($column = 0; $column -lt $size; $column++) {
+                if ($row -lt $definitionCount -and $column -lt $windowCount) {
+                    $costs[$row, $column] = Get-DevWSManagedWindowFlexibleMatchCost `
+                        -Definition $unmarkedDefinitions[$row] `
+                        -Window $unclaimedWindows[$column] `
+                        -App $App `
+                        -Placements $Placements
+                }
+                else {
+                    $costs[$row, $column] = 0.0
+                }
+            }
+        }
+
+        $assignment = @(Get-DevWSManagedWindowMinCostAssignment -Costs $costs -Size $size)
+
+        for ($definitionIndex = 0; $definitionIndex -lt $definitionCount; $definitionIndex++) {
+            $column = [int]$assignment[$definitionIndex]
+
+            if ($column -lt 0 -or $column -ge $windowCount) {
+                continue
+            }
+
+            $definition = $unmarkedDefinitions[$definitionIndex]
+            $window = $unclaimedWindows[$column]
+            $hwnd = [long]$window.hwnd
+            $windowId = [string]$definition.id
+
+            if ($claimed.ContainsKey($hwnd)) {
+                continue
+            }
+
+            $record = $recordById[$windowId]
+            $record.Status = "resolved"
+            $record.Hwnd = $hwnd
+            $record.Title = [string]$window.title
+            $record.GeometryBootstrap = $true
+            $record.ManagedIdentityKey = ""
+            $record.AssignmentSource = "geometry"
+            $claimed[$hwnd] = $windowId
+        }
+    }
+
+    $Result.Windows = @($records.ToArray())
+    $Result.PresentCount = @($records | Where-Object { $_.Status -eq "resolved" }).Count
+    $Result.MissingCount = @($records | Where-Object { $_.Status -eq "missing" }).Count
+    $Result.AmbiguousCount = @($records | Where-Object { $_.Status -eq "ambiguous" }).Count
+    $Result.ExcessCount = @($Matching | Where-Object {
+        $hwnd = [long]$_.hwnd
+        $candidateIdentity = [string](Get-DevWSProperty -Object $_ -Name "managedIdentityKey")
+
+        (-not $claimed.ContainsKey($hwnd)) -and
+        (-not $blocked.Contains($hwnd)) -and
+        [string]::IsNullOrWhiteSpace($candidateIdentity)
+    }).Count
+
+    if ($Result.AmbiguousCount -gt 0) {
+        $details = @($records | Where-Object { $_.Status -eq "ambiguous" } | ForEach-Object { "'$($_.WindowId)': $($_.Message)" }) -join " "
+        $Result.Status = "ambiguous"
+        $Result.Message = "App '$TargetKey' has ambiguous managed windows. $details"
+    }
+    elseif ($Result.PresentCount -eq 0) {
+        $Result.Status = "missing"
+    }
+    elseif ($Result.MissingCount -gt 0) {
+        $Result.Status = "partial"
+    }
+    else {
+        $Result.Status = "ok"
+    }
+
+    return [pscustomobject]$Result
+}
+
 function Resolve-DevWSManagedWindowSelection {
     param(
         [Parameter(Mandatory)]
@@ -1083,6 +1470,7 @@ function Resolve-DevWSManagedWindowSelection {
         PresentCount   = 0
         MissingCount   = 0
         AmbiguousCount = 0
+        ExcessCount    = 0
         Message        = $null
     }
 
@@ -1141,6 +1529,16 @@ function Resolve-DevWSManagedWindowSelection {
         $result.Status = "conflict"
         $result.Message = "App '$targetKey' managed windows cannot own live windows, but $(@($conflicts) -join '; '). Remove the stale DevWS ownership or close the conflicting window. No window was changed."
         return [pscustomobject]$result
+    }
+
+    if ([string](Get-DevWSManagedWindowAssignment -Item $App) -eq "flexible") {
+        return (Resolve-DevWSManagedWindowFlexibleSelection `
+            -Definitions $definitions `
+            -Matching @($matching.ToArray()) `
+            -App $App `
+            -Placements $Placements `
+            -TargetKey $targetKey `
+            -Result $result)
     }
 
     $records = [System.Collections.Generic.List[object]]::new()

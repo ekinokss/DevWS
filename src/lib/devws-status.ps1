@@ -341,6 +341,7 @@ function Get-DevWSStatusModel {
         $scopedId   = "$($target.SetId)/$([string]$item.id)"
         $matchKind  = [string]$item.match.kind
         $matchValue = [string]$item.match.value
+        $managedWindowAssignment = Get-DevWSManagedWindowAssignment -Item $item
 
         if (-not [bool]$item.enabled) {
             $apps.Add([pscustomobject]@{
@@ -349,6 +350,7 @@ function Get-DevWSStatusModel {
                 Enabled        = $false
                 InstanceMode   = (Get-DevWSAppInstanceMode -Item $item)
                 WindowHandling = (Get-DevWSAppWindowHandling -Item $item)
+                ManagedWindowAssignment = $managedWindowAssignment
                 State          = "disabled"
                 Reason         = $null
                 Hwnd           = [long]0
@@ -372,6 +374,7 @@ function Get-DevWSStatusModel {
                 Enabled        = $true
                 InstanceMode   = if ($mode -in @("dedicated", "shared")) { $mode } else { $null }
                 WindowHandling = $windowHandling
+                ManagedWindowAssignment = $managedWindowAssignment
                 State          = "error"
                 Reason         = if ($mode -notin @("dedicated", "shared")) { "no-instanceMode" } else { "invalid-windowHandling" }
                 Hwnd           = [long]0
@@ -393,6 +396,7 @@ function Get-DevWSStatusModel {
             Enabled        = $true
             InstanceMode   = $mode
             WindowHandling = $windowHandling
+            ManagedWindowAssignment = $managedWindowAssignment
             State          = [string]$observation.State
             Reason         = [string]$observation.Reason
             Hwnd           = [long]$observation.Hwnd

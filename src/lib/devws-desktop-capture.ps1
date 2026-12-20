@@ -966,6 +966,7 @@ function Get-DevWSDesktopCapturePreview {
                         setId = [string]$set.id
                         itemId = [string]$app.id
                         windowHandling = (Get-DevWSAppWindowHandling -Item $app)
+                        managedWindowAssignment = (Get-DevWSManagedWindowAssignment -Item $app)
                         instanceMode = (Get-DevWSAppInstanceMode -Item $app)
                         managedWindows = @(
                             foreach ($managedWindow in @(Get-DevWSManagedWindows -Item $app)) {
@@ -1652,6 +1653,11 @@ function Invoke-DevWSDesktopCaptureSave {
 
         $managed = ($requestedHandling -ceq "managedWindows")
         $handling = if ($managed) { "managedWindows" } elseif ($external) { "externalSession" } else { "single" }
+        $requestedAssignment = [string](Get-DevWSProperty -Object $selection -Name "managedWindowAssignment")
+
+        if (-not [string]::IsNullOrWhiteSpace($requestedAssignment)) {
+            $requestedAssignment = Resolve-DevWSManagedWindowAssignmentValue -Value $requestedAssignment
+        }
 
         if ($selected.Count -gt 1 -and -not $external -and -not $managed) {
             throw "Application '$processName' has $($selected.Count) selected windows. Choose managed windows or select one window."
@@ -1765,6 +1771,19 @@ function Invoke-DevWSDesktopCaptureSave {
                     -PreserveUnselected
 
                 $existing | Add-Member -NotePropertyName "windowHandling" -NotePropertyValue "managedWindows" -Force
+
+                if ($existingHandling -cne "managedWindows") {
+                    $assignmentToApply = if ([string]::IsNullOrWhiteSpace($requestedAssignment)) { "flexible" } else { $requestedAssignment }
+                    $existing | Add-Member -NotePropertyName "managedWindowAssignment" -NotePropertyValue $assignmentToApply -Force
+                }
+                elseif (-not [string]::IsNullOrWhiteSpace($requestedAssignment)) {
+                    $existingAssignment = Get-DevWSManagedWindowAssignment -Item $existing
+
+                    if ($requestedAssignment -cne $existingAssignment) {
+                        $existing | Add-Member -NotePropertyName "managedWindowAssignment" -NotePropertyValue $requestedAssignment -Force
+                    }
+                }
+
                 Set-DevWSDesktopCaptureExistingLayout -Item $existing -Rect $layout -Topology $topology
             }
             else {
@@ -1778,6 +1797,10 @@ function Invoke-DevWSDesktopCaptureSave {
 
                 if ($null -ne $existing.PSObject.Properties['newWindowArgs']) {
                     $existing.PSObject.Properties.Remove('newWindowArgs')
+                }
+
+                if ($null -ne $existing.PSObject.Properties['managedWindowAssignment']) {
+                    $existing.PSObject.Properties.Remove('managedWindowAssignment')
                 }
 
                 if ($external) {
@@ -1824,6 +1847,12 @@ function Invoke-DevWSDesktopCaptureSave {
             else {
                 @()
             }
+            $managedAssignment = if ($managed) {
+                if ([string]::IsNullOrWhiteSpace($requestedAssignment)) { "flexible" } else { $requestedAssignment }
+            }
+            else {
+                ""
+            }
 
             $item = Add-DevWSApp `
                 -Config $config `
@@ -1834,6 +1863,7 @@ function Invoke-DevWSDesktopCaptureSave {
                 -MatchValue $processName `
                 -InstanceMode "shared" `
                 -WindowHandling $handling `
+                -ManagedWindowAssignment $managedAssignment `
                 -NewWindowArgs @($newWindowArgs) `
                 -Set $targetSet
             Set-DevWSLayout -Item $item -Rect $layout

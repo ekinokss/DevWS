@@ -249,34 +249,45 @@ container; its `managedWindows` children are flattened to stable `appId/windowId
 for the existing effective-layout, relative and profile resolver. The container has no effective
 rectangle and is never moved.
 
-`Resolve-DevWSManagedWindowSelection` is a pure, fail-closed assignment:
+`Resolve-DevWSManagedWindowSelection` is a pure assignment selected by the app property
+`managedWindowAssignment` (`strict` or `flexible`; absent means `strict` for compatibility, and
+newly captured/created groups default to `flexible`):
 
-- an explicit `titleMatch` (`contains` or `regex`) claims exactly one eligible, unowned window;
-- a definition without a marker may claim the sole unclaimed window only when it is the only
-  unmarked definition;
-- two definitions claiming one handle, duplicate markers, multiple unclaimed windows, any
-  ownership tag or unreadable ownership make the selection ambiguous/conflicting and resolve
-  nothing;
-- enumeration order and changing page titles are never identity inputs.
+- Under `strict`, the legacy fail-closed contract is preserved: an explicit `titleMatch`
+  (`contains` or `regex`) claims exactly one eligible, unowned window; a definition without a
+  marker may claim the sole unclaimed window only when it is the only unmarked definition;
+  duplicate markers, multiple unclaimed windows, collisions, any ownership tag or unreadable
+  ownership make the selection ambiguous/conflicting and resolve nothing.
+- Under `flexible`, positively identified live windows keep their slots, explicit title markers
+  claim their matching windows next, and remaining eligible unowned windows are paired with
+  unmarked saved slots by deterministic global minimum geometric distance (Hungarian assignment).
+  Missing slots remain missing so launch can create them; excess windows remain unclaimed and
+  untouched. Enumeration order and changing page titles are never identity inputs, and equal-cost
+  ties resolve deterministically by configured slot order and stable window key.
+- In both policies, enumeration order and changing page titles are never identity inputs, and
+  ownership conflicts or unreadable ownership still refuse the whole selection.
 
 A resolved child receives a scoped Win32 property (`DevWS.AppWindow.<hash>` of set/item/window)
 for the lifetime of that live window. Capture and launch attach it, and later observations use it
-before any marker or remainder rule, so page-title changes and application-driven window reordering
-cannot move an already-identified window to another definition. The property is evidence only: it
-never owns the window and disappears with it.
+before any marker or assignment rule, so page-title changes and application-driven window
+reordering cannot move an already-identified window to another definition. The property is
+evidence only: it never owns the window and disappears with it.
 
 Title markers remain the preferred cross-restart identity and are compatible with existing
-window-title extensions (for example Window Titler). When all definitions of a multi-window
-application are unmarked, launch may bootstrap identities from a clear one-to-one match between
-each live window and its saved rectangle. Every pair must be close and the best assignment must be
-clearly better than the next; overlapping or indistinct windows stay unresolved and launch refuses
-instead of guessing. The editor warns when a multi-window application has no persistent markers.
+window-title extensions (for example Window Titler). Under `strict`, geometry bootstrap is only
+used by launch finalization and requires a clear one-to-one match where every pair is close and
+the best assignment is clearly better than the next; overlapping or indistinct windows stay
+unresolved and launch refuses instead of guessing. Under `flexible`, geometry is the normal
+practical fallback for unmarked slots and always produces a deterministic full or partial
+allocation. The editor warns only for strict unmarked multi-window groups and exposes the policy
+in app settings, Add Application, capture and projected item details.
 
 Launch reuses resolved children and moves each to its own placement. A missing child is created
 at most once through `newWindowArgs`, after a bounded settle period when the application was
-just launched, so Firefox session restore is not duplicated. Creation, reuse, focus and status
-never close or rearrange unrelated windows. Capture and `ws save` store each enabled child
-independently in `managedWindows[n].layout` or the profile key `appId/windowId`; a missing or
+just launched, so Firefox session restore is not duplicated. Under `flexible`, excess matching
+windows beyond the configured slots stay open and are never moved, claimed or closed; missing
+slots are still created. Creation, reuse, focus and status never close or rearrange unrelated
+windows. Capture and `ws save` store each enabled child independently in `managedWindows[n].layout` or the profile key `appId/windowId`; a missing or
 ambiguous child refuses the all-or-nothing save. The editor projects the container plus each
 child item, allowing child selection, naming, markers, inclusion and independent geometry while
 the backend still refuses geometry writes to the container.

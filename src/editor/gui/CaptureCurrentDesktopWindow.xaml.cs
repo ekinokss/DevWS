@@ -1229,6 +1229,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
         var actionText = CreateNewWorkspace ? "Create" : "Update";
         var unmarkedManagedApps = applications
             .Where(application => application.ManageWindows)
+            .Where(application => string.Equals(application.ManagedWindowAssignment, "strict", StringComparison.OrdinalIgnoreCase))
             .Where(application => application.ManagedWindows.Count(window => window.Included) > 1)
             .Where(application => application.ManagedWindows
                 .Where(window => window.Included)
@@ -1239,7 +1240,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
             .ToArray();
         var identityNote = unmarkedManagedApps.Length == 0
             ? ""
-            : $"\n\nWarning: {string.Join(", ", unmarkedManagedApps)} has multiple managed windows without persistent title markers. DevWS will match them by saved screen position only; if they are moved or overlap, restore refuses instead of guessing. For a durable identity across restarts, set a unique title marker per window where the application supports one (for Firefox, a window-title extension such as Window Titler).";
+            : $"\n\nWarning: {string.Join(", ", unmarkedManagedApps)} uses Strict managed-window assignment without persistent title markers. Strict can only claim a sole unmarked window and may refuse after reboot. Choose Flexible assignment to match remaining windows by saved geometry, or set a unique title marker per window.";
         var confirmed = EditorDialog.ShowConfirm(
             this,
             $"{actionText} workspace",
@@ -1283,6 +1284,7 @@ public partial class CaptureCurrentDesktopWindow : Window, INotifyPropertyChange
                         ["pid"] = window.Pid
                     }).ToArray(),
                     ["windowHandling"] = application.WindowHandling,
+                    ["managedWindowAssignment"] = application.ManageWindows ? application.ManagedWindowAssignment : null,
                     ["externalSession"] = application.AppManaged,
                     ["managedWindows"] = application.ManageWindows
                         ? application.ManagedWindows

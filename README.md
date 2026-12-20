@@ -338,11 +338,15 @@ Window handling is chosen separately:
 
 - `single` (default) — DevWS restores one matched window;
 - `externalSession` — the application keeps its own arrangement; DevWS only ensures it is running;
-- `managedWindows` — DevWS defines named child windows for the same shared application. Each child has its own geometry, inclusion flag and optional persistent title marker supplied by the application or an existing browser extension. A missing child is created through the configured new-window arguments; unrelated windows are never closed or rearranged, and ambiguous identity is refused rather than resolved by enumeration order or changing page titles.
+- `managedWindows` - DevWS defines named child windows for the same shared application. Each child has its own geometry, inclusion flag and optional persistent title marker supplied by the application or an existing browser extension. `managedWindowAssignment` chooses how live windows are matched:
+  - `flexible` (default for newly captured/created groups) preserves positively identified windows and explicit title markers, then pairs remaining windows to unmarked saved slots by deterministic geometry proximity, creating missing windows through the configured new-window arguments and leaving excess windows untouched;
+  - `strict` (the compatibility default when the property is absent) keeps the fail-closed exact marker/sole-remainder identity rules and refuses ambiguity.
 
-Capturing multiple windows of one application defaults to `managedWindows`; the editor exposes each child on the monitor canvas and in the inspector. Existing Firefox definitions keep their current policy until changed explicitly.
+  Unrelated windows are never closed or rearranged, browser tabs are never manipulated, and identity is never guessed from enumeration order or changing page titles.
 
-DevWS never guesses: an ambiguous match is refused rather than resolved by a heuristic.
+Capturing multiple windows of one application defaults to `managedWindows` with `flexible` assignment; the editor exposes each child on the monitor canvas and in the inspector, and exposes the assignment policy in app settings, Add Application and capture. Existing Firefox definitions keep their current policy until changed explicitly (for example with `ws set-managed-window-assignment firefox flexible`).
+
+DevWS fails closed whenever configured identity is genuinely ambiguous or conflicting; flexible geometry matching is an explicit, deterministic policy rather than an implicit heuristic.
 
 ## Capturing layout
 

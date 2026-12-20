@@ -323,6 +323,35 @@ public sealed class EditorSession : IDisposable
         string baseSha256,
         CancellationToken cancellationToken = default)
     {
+        return await SaveAppSettingsAsync(
+            setId,
+            itemId,
+            launchKind,
+            launchValue,
+            launchArgs,
+            matchKind,
+            matchValue,
+            instanceMode,
+            windowHandling,
+            "",
+            baseSha256,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<ItemAdminResult> SaveAppSettingsAsync(
+        string setId,
+        string itemId,
+        string launchKind,
+        string launchValue,
+        IReadOnlyList<string> launchArgs,
+        string matchKind,
+        string matchValue,
+        string instanceMode,
+        string windowHandling,
+        string managedWindowAssignment,
+        string baseSha256,
+        CancellationToken cancellationToken = default)
+    {
         if (_disposed)
         {
             throw new ObjectDisposedException(nameof(EditorSession));
@@ -341,6 +370,11 @@ public sealed class EditorSession : IDisposable
             ["windowHandling"] = windowHandling,
             ["expectedSha256"] = baseSha256
         };
+
+        if (!string.IsNullOrWhiteSpace(managedWindowAssignment))
+        {
+            parameters["managedWindowAssignment"] = managedWindowAssignment;
+        }
 
         var response = await _client
             .SendMutationAsync("app-settings", parameters, cancellationToken)

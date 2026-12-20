@@ -60,6 +60,7 @@ public partial class MainWindow : Window
         AppMatchKindCombo.SelectedIndex = 0;
         AppInstanceModeCombo.SelectedIndex = 0;
         AppWindowHandlingCombo.SelectedIndex = 0;
+        AppManagedWindowAssignmentCombo.SelectedIndex = 0;
         SavedModeButton.IsChecked = true;
         UpdateModeChrome();
         Loaded += Window_Loaded;
@@ -1035,6 +1036,7 @@ public partial class MainWindow : Window
             matchValue = draft.MatchValue,
             instanceMode = draft.InstanceMode,
             windowHandling = draft.WindowHandling,
+            managedWindowAssignment = draft.ManagedWindowAssignment,
             args = draft.Args
         };
 
@@ -1268,6 +1270,7 @@ public partial class MainWindow : Window
         var matchValue = AppMatchValueBox.Text.Trim();
         var instanceMode = SelectedTag(AppInstanceModeCombo) ?? "dedicated";
         var windowHandling = SelectedTag(AppWindowHandlingCombo) ?? "single";
+        var managedWindowAssignment = SelectedTag(AppManagedWindowAssignmentCombo) ?? "flexible";
         var args = AppArgsBox.Text
             .Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries)
             .Select(argument => argument.Trim())
@@ -1313,7 +1316,8 @@ public partial class MainWindow : Window
             matchKind,
             matchValue,
             instanceMode,
-            windowHandling);
+            windowHandling,
+            managedWindowAssignment);
 
         if (result is null)
         {
@@ -1343,6 +1347,10 @@ public partial class MainWindow : Window
         AppMatchValueBox.Text = item.Item.MatchValue;
         SelectTag(AppInstanceModeCombo, string.IsNullOrWhiteSpace(item.Item.InstanceMode) ? "dedicated" : item.Item.InstanceMode);
         SelectTag(AppWindowHandlingCombo, string.IsNullOrWhiteSpace(item.Item.WindowHandling) ? "single" : item.Item.WindowHandling);
+        var assignment = string.Equals(item.Item.WindowHandling, "managedWindows", StringComparison.OrdinalIgnoreCase)
+            ? (string.IsNullOrWhiteSpace(item.Item.ManagedWindowAssignment) ? "strict" : item.Item.ManagedWindowAssignment)
+            : "flexible";
+        SelectTag(AppManagedWindowAssignmentCombo, assignment);
         AppBrowseButton.IsEnabled = SelectedTag(AppLaunchKindCombo) == "exe";
     }
 

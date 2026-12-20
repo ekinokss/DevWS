@@ -1023,7 +1023,7 @@ function Complete-DevWSAppLaunchPlan {
                     $preCreateHwnds = @($postProbe | ForEach-Object { [long]$_.hwnd })
 
                     try {
-                        Invoke-DevWSManagedWindowLaunchCommand `
+                        $null = Invoke-DevWSManagedWindowLaunchCommand `
                             -App $record.App `
                             -SetId ([string]$Plan.SetId) `
                             -ItemId ([string]$record.App.id) `

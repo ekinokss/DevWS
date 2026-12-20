@@ -690,6 +690,12 @@ function Get-EditorWarnings {
             continue
         }
 
+        $assignmentPolicy = [string](Get-DevWSProperty -Object $group.Group[0] -Name "ManagedWindowAssignment")
+
+        if ($assignmentPolicy -and $assignmentPolicy -cne 'strict') {
+            continue
+        }
+
         $unmarked = @($group.Group | Where-Object {
             $rule = Get-DevWSProperty -Object $_ -Name "TitleMatch"
 
@@ -711,7 +717,7 @@ function Get-EditorWarnings {
         $warnings.Add([pscustomobject][ordered]@{
             id                      = $id
             code                    = 'managed-window-identity'
-            message                 = "Managed windows for '$parentId' have no persistent title marker. DevWS can only match them by saved position; a moved or overlapping window will make launch refuse instead of guessing. Set a unique title marker per window (for example with the Window Titler extension) and capture again."
+            message                 = "Managed windows for '$parentId' use Strict assignment and have no persistent title marker. Strict can only claim a sole unmarked window and may refuse after a reboot; choose Flexible assignment to match remaining windows by saved geometry, or set a unique title marker (for example with the Window Titler extension)."
             requiresAcknowledgement = $false
             details                 = [pscustomobject][ordered]@{
                 setId           = $SetId
@@ -821,6 +827,12 @@ function Get-EditorProjection {
         $matchKind = [string](Get-DevWSProperty -Object $match -Name "kind")
         $matchValue = [string](Get-DevWSProperty -Object $match -Name "value")
         $instanceMode = [string](Get-DevWSProperty -Object $appConfigItem -Name "instanceMode")
+        $managedWindowAssignment = if ($windowHandling -eq 'managedWindows' -or $windowHandling -eq 'managedWindow') {
+            Get-DevWSManagedWindowAssignment -Item $appConfigItem
+        }
+        else {
+            $null
+        }
         $terminalPath = [string](Get-DevWSProperty -Object $configItem -Name "path")
         $terminalCommand = [string](Get-DevWSProperty -Object $activeTabInfo -Name "command")
         $terminalArgs = if (Test-DevWSProperty -Object $activeTabInfo -Name "args") { @($activeTabInfo.args) } else { @() }
@@ -888,6 +900,7 @@ function Get-EditorProjection {
             matchKind                 = $matchKind
             matchValue                = $matchValue
             instanceMode              = $instanceMode
+            managedWindowAssignment   = $managedWindowAssignment
             path                      = $terminalPath
             command                   = $terminalCommand
             args                      = @($terminalArgs)

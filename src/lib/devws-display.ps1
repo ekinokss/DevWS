@@ -24,7 +24,14 @@ function Get-DevWSListLines {
             $lines += ("  {0,-14} {1,-9} {2,-9} {3}  tabs: {4} (active {5})" -f $item.id, $item.type, $state, $item.path, $summary, $item.activeTab)
         }
         else {
-            $lines += ("  {0,-14} {1,-9} {2,-9} {3}  {4}" -f $item.id, $item.type, $state, (Get-DevWSAppLaunchSummary -App $item), (Get-DevWSAppMatchSummary -App $item))
+            $appLine = ("  {0,-14} {1,-9} {2,-9} {3}  {4}" -f $item.id, $item.type, $state, (Get-DevWSAppLaunchSummary -App $item), (Get-DevWSAppMatchSummary -App $item))
+
+            if ((Get-DevWSAppWindowHandling -Item $item) -eq "managedWindows") {
+                $assignment = Get-DevWSManagedWindowAssignment -Item $item
+                $appLine += "  assignment=$assignment"
+            }
+
+            $lines += $appLine
 
             if ((Get-DevWSAppWindowHandling -Item $item) -eq "managedWindows") {
                 foreach ($managedWindow in @(Get-DevWSManagedWindows -Item $item)) {
@@ -67,7 +74,8 @@ function Get-DevWSLayoutLines {
         }
 
         if ($item.type -eq "app" -and (Get-DevWSAppWindowHandling -Item $item) -eq "managedWindows") {
-            $lines += ("  {0,-14} {1,-9} managed windows{2}" -f $item.id, $item.type, $suffix)
+            $assignment = Get-DevWSManagedWindowAssignment -Item $item
+            $lines += ("  {0,-14} {1,-9} managed windows ({2} assignment){3}" -f $item.id, $item.type, $assignment, $suffix)
 
             foreach ($managedItem in @(Get-DevWSManagedWindowItems -App $item | Where-Object { [bool]$_.enabled })) {
                 $managedRect = $managedItem.layout
@@ -218,19 +226,21 @@ function Get-DevWSStatusLines {
 
         if ([string]$a.WindowHandling -eq "managedWindows") {
             $windowCount = if (Test-DevWSProperty -Object $a -Name "WindowCount") { [int]$a.WindowCount } else { 0 }
-            $detail = "managed windows · $windowCount resolved"
+            $assignment = [string](Get-DevWSProperty -Object $a -Name "ManagedWindowAssignment")
+            $assignmentLabel = if ([string]::IsNullOrWhiteSpace($assignment)) { "" } else { " [$assignment]" }
+            $detail = "managed windows$assignmentLabel - $windowCount resolved"
 
             if ([string]$a.State -eq "error") {
-                $detail = "managed windows · $([string]$a.Reason)"
+                $detail = "managed windows$assignmentLabel - $([string]$a.Reason)"
             }
             elseif ([string]$a.State -eq "conflict") {
-                $detail = "managed windows · ownership conflict"
+                $detail = "managed windows$assignmentLabel - ownership conflict"
             }
             elseif ([string]$a.State -eq "ambiguous") {
-                $detail = "managed windows · ambiguous identity"
+                $detail = "managed windows$assignmentLabel - ambiguous identity"
             }
             elseif ([string]$a.State -eq "missing") {
-                $detail = "managed windows · none present"
+                $detail = "managed windows$assignmentLabel - none present"
             }
 
             $lines += ("  {0,-10}{1,-15}{2,-11}{3}" -f "app", [string]$a.ItemId, [string]$a.State, $detail)
@@ -663,8 +673,10 @@ function Get-DevWSEffectiveLayoutLines {
         }
 
         if ([string]$item.WindowHandling -eq "managedWindows") {
-            $lines += ("  {0,-14} {1,-9} managed windows — each child window is positioned independently{2}" -f `
-                $item.ItemId, $item.Type, $suffix)
+            $assignment = [string](Get-DevWSProperty -Object $item -Name "ManagedWindowAssignment")
+            if ([string]::IsNullOrWhiteSpace($assignment)) { $assignment = "strict" }
+            $lines += ("  {0,-14} {1,-9} managed windows ({2} assignment) - each child window is positioned independently{3}" -f `
+                $item.ItemId, $item.Type, $assignment, $suffix)
             continue
         }
 

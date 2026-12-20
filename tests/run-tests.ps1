@@ -3741,6 +3741,7 @@ try {
             -WindowHandling "managedWindows" `
             -NewWindowArgs @()
         Assert-True (-not (Test-DevWSProperty -Object $emptyArgsApp -Name "newWindowArgs")) "empty new-window args are not materialized"
+        Assert-Equal "flexible" ([string]$emptyArgsApp.managedWindowAssignment) "new managed-window app defaults to flexible assignment"
         Assert-DevWSConfig -Config $emptyArgsConfig -Source "test"
     }
 
@@ -3816,6 +3817,260 @@ try {
         $otherApp = New-TestWindowHandlingApp -Id "editor" -WindowHandling "managedWindows" -MatchValue "editor.exe"
         $otherApp = (ConvertTo-TestConfig -Windows @($otherApp)).sets[0].windows[0]
         Assert-Equal 0 @(Get-DevWSManagedWindowDefaultNewArguments -App $otherApp).Count "other apps get no implicit arguments"
+    }
+
+    Test-Case "managedWindowAssignment validates policy values and shared consistency" {
+        $app = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $app["managedWindows"] = @(
+            [pscustomobject]@{ id = "one"; name = "One"; layout = [pscustomobject]@{ x = 0; y = 0; w = 800; h = 600 } }
+        )
+
+        $default = ConvertTo-TestConfig -Windows @($app)
+        Assert-DevWSConfig -Config $default -Source "test"
+        Assert-Equal "strict" (Get-DevWSManagedWindowAssignment -Item $default.sets[0].windows[0]) "absent policy defaults to strict"
+        Assert-True (-not (Test-DevWSProperty -Object $default.sets[0].windows[0] -Name "managedWindowAssignment")) "absent policy is not materialized"
+
+        foreach ($policy in @("strict", "flexible")) {
+            $withPolicy = ConvertTo-TestConfig -Windows @($app | ConvertTo-Json -Depth 12 | ConvertFrom-Json)
+            $withPolicy.sets[0].windows[0] | Add-Member -NotePropertyName managedWindowAssignment -NotePropertyValue $policy -Force
+            Assert-DevWSConfig -Config $withPolicy -Source "test"
+            Assert-Equal $policy (Get-DevWSManagedWindowAssignment -Item $withPolicy.sets[0].windows[0]) "policy '$policy' read back"
+            $roundTrip = $withPolicy | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+            Assert-Equal $policy ([string]$roundTrip.sets[0].windows[0].managedWindowAssignment) "policy '$policy' survives JSON"
+        }
+
+        foreach ($bad in @("Flexible", "Strict", "bogus", " flexible", 1, $null)) {
+            $invalid = ConvertTo-TestConfig -Windows @($app | ConvertTo-Json -Depth 12 | ConvertFrom-Json)
+            $invalid.sets[0].windows[0] | Add-Member -NotePropertyName managedWindowAssignment -NotePropertyValue $bad -Force
+            Assert-Throws { Assert-DevWSConfig -Config $invalid -Source "test" } "managedWindowAssignment" "invalid policy rejected: $bad"
+        }
+
+        $single = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "single"
+        $single["managedWindowAssignment"] = "flexible"
+        Assert-Throws { Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($single)) -Source "test" } "only allowed with" "policy rejected outside managedWindows"
+
+        $terminal = New-TerminalDefinition -Id "term" -WindowId "DevWS-policy-term" -Path $TestRoot
+        $terminal["managedWindowAssignment"] = "flexible"
+        Assert-Throws { Assert-DevWSConfig -Config (ConvertTo-TestConfig -Windows @($terminal)) -Source "test" } "terminal" "policy rejected on terminal"
+
+        $left = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $left["managedWindows"] = @($app.managedWindows[0])
+        $left["managedWindowAssignment"] = "flexible"
+        $right = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $right["managedWindows"] = @($app.managedWindows[0])
+        $mismatch = ConvertTo-TestConfig -Sets @(
+            (New-TestSet -Id "main" -Windows @($left)),
+            (New-TestSet -Id "secondary" -Windows @($right))
+        )
+        Assert-Throws { Assert-DevWSConfig -Config $mismatch -Source "test" } "managedWindowAssignment" "shared definitions must agree on assignment policy"
+
+        $right["managedWindowAssignment"] = "strict"
+        $leftAbsentStrict = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $leftAbsentStrict["managedWindows"] = @($app.managedWindows[0])
+        $rightExplicitStrict = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $rightExplicitStrict["managedWindows"] = @($app.managedWindows[0])
+        $rightExplicitStrict["managedWindowAssignment"] = "strict"
+        Assert-True ($null -eq (Get-DevWSSharedAppDefinitionDifference -First $leftAbsentStrict -Second $rightExplicitStrict)) "absent strict and explicit strict are equivalent shared definitions"
+    }
+
+    Test-Case "flexible managed-window assignment handles zero one two ambiguous and excess windows" {
+        function New-FlexibleManagedApp {
+            param([string]$Policy = "flexible")
+            $definition = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+            $definition["managedWindowAssignment"] = $Policy
+            $definition["managedWindows"] = @(
+                [pscustomobject]@{ id = "one"; name = "One"; layout = [pscustomobject]@{ x = 0; y = 0; w = 1000; h = 1000 } },
+                [pscustomobject]@{ id = "two"; name = "Two"; layout = [pscustomobject]@{ x = 1000; y = 0; w = 1000; h = 1000 } }
+            )
+            return (ConvertTo-TestConfig -Windows @($definition)).sets[0].windows[0]
+        }
+        function New-FlexibleWindow {
+            param([long]$Hwnd, [int]$X, [string]$Title = "Mozilla Firefox", [string]$Identity = $null)
+            $window = New-TestGroupWindow -Hwnd $Hwnd -ProcessId 900 -Rect ([pscustomobject]@{ x = $X; y = 0; w = 1000; h = 1000 })
+            $window.title = $Title
+            $window | Add-Member -NotePropertyName managedIdentityKey -NotePropertyValue $Identity -Force
+            return $window
+        }
+
+        $app = New-FlexibleManagedApp
+        Assert-Equal "flexible" (Get-DevWSManagedWindowAssignment -Item $app) "flexible policy configured"
+
+        $zero = Resolve-DevWSManagedWindowSelection -Probed @() -SetId "main" -ItemId "firefox" -App $app
+        Assert-Equal "missing" ([string]$zero.Status) "zero windows are all missing"
+        Assert-Equal 0 ([int]$zero.PresentCount) "zero present"
+        Assert-Equal 2 ([int]$zero.MissingCount) "two missing slots"
+        Assert-Equal 0 ([int]$zero.ExcessCount) "no excess windows"
+
+        $right = New-FlexibleWindow -Hwnd 22 -X 1100
+        $one = Resolve-DevWSManagedWindowSelection -Probed @($right) -SetId "main" -ItemId "firefox" -App $app
+        Assert-Equal "partial" ([string]$one.Status) "one window resolves one slot and leaves one missing"
+        Assert-Equal "missing" ([string]@($one.Windows | Where-Object { $_.WindowId -eq "one" })[0].Status) "far slot is missing"
+        $resolvedTwo = @($one.Windows | Where-Object { $_.WindowId -eq "two" })[0]
+        Assert-Equal "resolved" ([string]$resolvedTwo.Status) "near slot resolves"
+        Assert-Equal 22 ([long]$resolvedTwo.Hwnd) "one window assigned by geometry proximity"
+        Assert-Equal "geometry" ([string]$resolvedTwo.AssignmentSource) "geometry assignment is explicit"
+        Assert-Equal 1 ([int]$one.ExcessCount + [int]$one.MissingCount) "allocation consumed the only window once"
+
+        $left = New-FlexibleWindow -Hwnd 21 -X 0
+        $two = Resolve-DevWSManagedWindowSelection -Probed @($left, $right) -SetId "main" -ItemId "firefox" -App $app
+        Assert-Equal "ok" ([string]$two.Status) "two windows resolve both slots"
+        Assert-Equal 21 ([long]@($two.Windows | Where-Object { $_.WindowId -eq "one" })[0].Hwnd) "left window takes left slot"
+        Assert-Equal 22 ([long]@($two.Windows | Where-Object { $_.WindowId -eq "two" })[0].Hwnd) "right window takes right slot"
+        Assert-Equal 0 ([int]$two.ExcessCount) "no excess windows"
+
+        $reverse = Resolve-DevWSManagedWindowSelection -Probed @($right, $left) -SetId "main" -ItemId "firefox" -App $app
+        Assert-Equal "21,22" (@($reverse.Windows | ForEach-Object { [long]$_.Hwnd }) -join ",") "probe order does not change assignment"
+
+        # Ambiguous/equal geometry still resolves deterministically by stable HWND.
+        $overlapA = New-FlexibleWindow -Hwnd 52 -X 500
+        $overlapB = New-FlexibleWindow -Hwnd 50 -X 500
+        $ambiguousA = Resolve-DevWSManagedWindowSelection -Probed @($overlapA, $overlapB) -SetId "main" -ItemId "firefox" -App $app
+        $ambiguousB = Resolve-DevWSManagedWindowSelection -Probed @($overlapB, $overlapA) -SetId "main" -ItemId "firefox" -App $app
+        Assert-Equal "ok" ([string]$ambiguousA.Status) "ambiguous geometry still restores flexibly"
+        Assert-Equal "50,52" (@($ambiguousA.Windows | ForEach-Object { [long]$_.Hwnd }) -join ",") "equal geometry ties resolve by stable window key"
+        Assert-Equal "50,52" (@($ambiguousB.Windows | ForEach-Object { [long]$_.Hwnd }) -join ",") "tie result is invariant to enumeration order"
+        Assert-Equal 0 ([int]$ambiguousA.AmbiguousCount) "no ambiguity refusal in flexible policy"
+
+        # Excess windows stay unclaimed and untouched.
+        $extra = New-FlexibleWindow -Hwnd 99 -X 3000
+        $excess = Resolve-DevWSManagedWindowSelection -Probed @($left, $right, $extra) -SetId "main" -ItemId "firefox" -App $app
+        Assert-Equal "ok" ([string]$excess.Status) "two slots resolve with an excess window"
+        Assert-Equal 1 ([int]$excess.ExcessCount) "excess window is reported once"
+        Assert-Equal 0 @($excess.Windows | Where-Object { [long]$_.Hwnd -eq 99 }).Count "excess window is not assigned"
+
+        # Positive live identity survives geometry swaps.
+        $bound = New-FlexibleWindow -Hwnd 80 -X 1100 -Identity "main/firefox/one"
+        $unbound = New-FlexibleWindow -Hwnd 81 -X 0
+        $identityFirst = Resolve-DevWSManagedWindowSelection -Probed @($bound, $unbound) -SetId "main" -ItemId "firefox" -App $app
+        Assert-Equal 80 ([long]@($identityFirst.Windows | Where-Object { $_.WindowId -eq "one" })[0].Hwnd) "positively identified window keeps its slot"
+        Assert-Equal 81 ([long]@($identityFirst.Windows | Where-Object { $_.WindowId -eq "two" })[0].Hwnd) "remaining slot takes the other window"
+        Assert-Equal "identity" ([string]@($identityFirst.Windows | Where-Object { $_.WindowId -eq "one" })[0].AssignmentSource) "identity source is labelled"
+
+        # Explicit title markers claim first and are not displaced by geometry.
+        $markedApp = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $markedApp["managedWindowAssignment"] = "flexible"
+        $markedApp["managedWindows"] = @(
+            [pscustomobject]@{ id = "work"; name = "Work"; titleMatch = [pscustomobject]@{ kind = "contains"; value = "[Work]" }; layout = [pscustomobject]@{ x = 0; y = 0; w = 1000; h = 1000 } },
+            [pscustomobject]@{ id = "docs"; name = "Docs"; layout = [pscustomobject]@{ x = 1000; y = 0; w = 1000; h = 1000 } }
+        )
+        $markedApp = (ConvertTo-TestConfig -Windows @($markedApp)).sets[0].windows[0]
+        $markedWork = New-FlexibleWindow -Hwnd 71 -X 1100 -Title "Mozilla Firefox [Work]"
+        $plainDocs = New-FlexibleWindow -Hwnd 72 -X 0 -Title "Mozilla Firefox"
+        $markerSelection = Resolve-DevWSManagedWindowSelection -Probed @($markedWork, $plainDocs) -SetId "main" -ItemId "firefox" -App $markedApp
+        Assert-Equal "ok" ([string]$markerSelection.Status) "marker plus unmarked slot resolves"
+        Assert-Equal 71 ([long]@($markerSelection.Windows | Where-Object { $_.WindowId -eq "work" })[0].Hwnd) "title marker overrides geometric proximity"
+        Assert-Equal 72 ([long]@($markerSelection.Windows | Where-Object { $_.WindowId -eq "docs" })[0].Hwnd) "unmarked slot takes remaining unmarked window"
+        Assert-Equal "title-marker" ([string]@($markerSelection.Windows | Where-Object { $_.WindowId -eq "work" })[0].AssignmentSource) "marker source is labelled"
+
+        # A missing marker slot stays missing; it does not steal an unmarked window.
+        $onlyPlain = Resolve-DevWSManagedWindowSelection -Probed @($plainDocs) -SetId "main" -ItemId "firefox" -App $markedApp
+        Assert-Equal "missing" ([string]@($onlyPlain.Windows | Where-Object { $_.WindowId -eq "work" })[0].Status) "missing marker slot stays missing"
+        Assert-Equal 72 ([long]@($onlyPlain.Windows | Where-Object { $_.WindowId -eq "docs" })[0].Hwnd) "unmarked slot claims unmarked window"
+
+        # Existing strict policy remains fail-closed.
+        $strictApp = New-FlexibleManagedApp -Policy "strict"
+        $strict = Resolve-DevWSManagedWindowSelection -Probed @($right) -SetId "main" -ItemId "firefox" -App $strictApp
+        Assert-Equal "ambiguous" ([string]$strict.Status) "strict policy still refuses unmarked ambiguity"
+        Assert-Equal 2 ([int]$strict.AmbiguousCount) "strict marks both unmarked slots ambiguous"
+    }
+
+    Test-Case "flexible managed-window launch creates only missing slots and repeats without duplicates" {
+        $definition = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $definition["managedWindowAssignment"] = "flexible"
+        $definition["newWindowArgs"] = @("-new-window", "about:blank")
+        $definition["managedWindows"] = @(
+            [pscustomobject]@{ id = "window-2"; name = "Window 1"; layout = [pscustomobject]@{ x = 0; y = 0; w = 1000; h = 1000 } },
+            [pscustomobject]@{ id = "window-3"; name = "Window 2"; layout = [pscustomobject]@{ x = 1000; y = 0; w = 1000; h = 1000 } }
+        )
+        $config = ConvertTo-TestConfig -Windows @($definition)
+        $app = $config.sets[0].windows[0]
+
+        $script:flexLiveWindows = [System.Collections.Generic.List[object]]::new()
+        $script:flexCreateCalls = [System.Collections.Generic.List[string]]::new()
+        $script:flexMoveCalls = [System.Collections.Generic.List[string]]::new()
+        $script:flexNextHwnd = 200
+
+        function Get-DevWSAppWindowProbe {
+            param($Config, $Candidates, [switch]$TolerantOwnership)
+            return @($script:flexLiveWindows.ToArray())
+        }
+        function Move-DevWSWindowHwnd {
+            param([long]$Hwnd, $Layout, [string]$Context)
+            $script:flexMoveCalls.Add("$Hwnd|$($Layout.x)|$Context") | Out-Null
+        }
+        function Invoke-DevWSManagedWindowLaunchCommand {
+            param($App, [string]$SetId, [string]$ItemId, [string]$WindowId, [long[]]$PreHwnds)
+
+            $argText = (@($App.newWindowArgs) -join " ")
+            $script:flexCreateCalls.Add("$SetId/$ItemId/$WindowId|$argText") | Out-Null
+            $script:flexNextHwnd++
+            $hwnd = $script:flexNextHwnd
+            $x = if ($WindowId -eq "window-2") { 0 } else { 1000 }
+            $created = New-TestGroupWindow -Hwnd $hwnd -ProcessId 900 -Rect ([pscustomobject]@{ x = $x; y = 0; w = 1000; h = 1000 })
+            $created.title = "Mozilla Firefox"
+            $script:flexLiveWindows.Add($created) | Out-Null
+            return 0
+        }
+
+        $plan = [pscustomobject]@{ SetId = "main"; Placements = @{}; ProbeHwnds = @() }
+        $kick = [pscustomobject]@{
+            Ref = "main/firefox"; App = $app; WindowHandling = "managedWindows"; PreLaunchHwnds = @()
+            Deadline = $null; LaunchTimeoutSeconds = 5; AppLaunched = $true
+            SettledUntil = (Get-Date).AddMilliseconds(-100); Attempts = @{}
+        }
+
+        $first = Complete-DevWSAppLaunchPlan -Plan $plan -Config $config -Kicks @($kick) -PollMilliseconds 1 -LaunchTimeoutSeconds 5
+        Assert-Equal 2 $script:flexCreateCalls.Count "zero existing windows create both configured slots"
+        Assert-Contains $script:flexCreateCalls[0] "window-2|-new-window about:blank" "first creation uses configured arguments"
+        Assert-Contains $script:flexCreateCalls[1] "window-3|-new-window about:blank" "second creation uses configured arguments"
+        Assert-Equal 2 $script:flexLiveWindows.Count "exactly two windows exist after creation"
+        Assert-Equal 2 $script:flexMoveCalls.Count "both created windows are positioned"
+        Assert-Equal 0 @($first.Failures).Count "zero-window creation finalizes cleanly"
+        Assert-Contains (@($first.Finalized) -join ",") "main/firefox" "managed app finalizes"
+
+        # One existing window: the other slot alone is created.
+        $script:flexLiveWindows.RemoveAt(1)
+        $script:flexCreateCalls.Clear()
+        $script:flexMoveCalls.Clear()
+        $onePlan = New-DevWSAppLaunchPlan -Config $config -SetId "main" -Apps @($app)
+        $oneStart = Start-DevWSAppLaunchPlan -Plan $onePlan -Config $config -LaunchTimeoutSeconds 5
+        $oneStart.Kicks[0].SettledUntil = (Get-Date).AddMilliseconds(-100)
+        $oneComplete = Complete-DevWSAppLaunchPlan -Plan $onePlan -Config $config -Kicks $oneStart.Kicks -PollMilliseconds 1 -LaunchTimeoutSeconds 5
+        Assert-Equal 1 $script:flexCreateCalls.Count "one existing window creates only the missing slot"
+        Assert-Contains $script:flexCreateCalls[0] "window-3|-new-window about:blank" "missing slot creation uses configured arguments"
+        Assert-Equal 2 $script:flexLiveWindows.Count "one existing window becomes two without duplication"
+        Assert-Equal 0 @($oneComplete.Failures).Count ("one-window restoration finalizes cleanly: " + (@($oneComplete.Failures) | ConvertTo-Json -Compress -Depth 6))
+
+        # Repeated restoration with two windows never creates or duplicates windows.
+        $script:flexCreateCalls.Clear()
+        $script:flexMoveCalls.Clear()
+        $repeatPlan = New-DevWSAppLaunchPlan -Config $config -SetId "main" -Apps @($app)
+        Assert-Equal 0 @($repeatPlan.Missing).Count "both existing windows are classified present"
+        Assert-Equal 1 @($repeatPlan.Present).Count "managed app is present"
+        $repeatStart = Start-DevWSAppLaunchPlan -Plan $repeatPlan -Config $config -LaunchTimeoutSeconds 5
+        $repeatStart.Kicks[0].SettledUntil = (Get-Date).AddMilliseconds(-100)
+        $repeatComplete = Complete-DevWSAppLaunchPlan -Plan $repeatPlan -Config $config -Kicks $repeatStart.Kicks -PollMilliseconds 1 -LaunchTimeoutSeconds 5
+        Assert-Equal 0 $script:flexCreateCalls.Count "repeated restoration creates no additional windows"
+        Assert-Equal 2 $script:flexLiveWindows.Count "repeated restoration leaves exactly two windows"
+        Assert-Equal 2 $script:flexMoveCalls.Count "each existing window is moved once per restoration"
+        Assert-Equal 0 @($repeatComplete.Failures).Count "repeated restoration finalizes cleanly"
+        Assert-Contains (@($repeatComplete.Finalized) -join ",") "main/firefox" "repeated managed app finalizes"
+
+        # Excess windows remain open, unclaimed, and untouched.
+        $extraWindow = New-TestGroupWindow -Hwnd 301 -ProcessId 900 -Rect ([pscustomobject]@{ x = 3000; y = 0; w = 1000; h = 1000 })
+        $extraWindow.title = "Mozilla Firefox"
+        $script:flexLiveWindows.Add($extraWindow) | Out-Null
+        $script:flexCreateCalls.Clear()
+        $script:flexMoveCalls.Clear()
+        $excessPlan = New-DevWSAppLaunchPlan -Config $config -SetId "main" -Apps @($app)
+        $excessStart = Start-DevWSAppLaunchPlan -Plan $excessPlan -Config $config -LaunchTimeoutSeconds 5
+        $excessStart.Kicks[0].SettledUntil = (Get-Date).AddMilliseconds(-100)
+        $excessComplete = Complete-DevWSAppLaunchPlan -Plan $excessPlan -Config $config -Kicks $excessStart.Kicks -PollMilliseconds 1 -LaunchTimeoutSeconds 5
+        Assert-Equal 0 $script:flexCreateCalls.Count "excess window causes no extra creation"
+        Assert-Equal 2 $script:flexMoveCalls.Count "only configured slots are moved when an excess window exists"
+        Assert-Equal 0 @($script:flexMoveCalls | Where-Object { $_ -like "301|*" }).Count "excess window is never moved"
+        Assert-Equal 3 $script:flexLiveWindows.Count "excess window is left open"
+        Assert-Equal 0 @($excessComplete.Failures).Count "excess window does not fail restoration"
     }
 
     Test-Case "managedWindows expand into independent lifecycle placements" {
@@ -9921,10 +10176,82 @@ public sealed class DevWSPhase61BFakeTabCollection
         $newApp = @($newSet.windows | Where-Object { $_.type -eq "app" })[0]
         Assert-Equal "shared" ([string]$newApp.instanceMode) "new workspace app is independent and shared"
         Assert-Equal "managedWindows" ([string]$newApp.windowHandling) "new workspace app uses managed windows"
+        Assert-Equal "flexible" ([string]$newApp.managedWindowAssignment) "new captured managed-window group defaults to flexible"
         Assert-Equal 2 (@($newApp.managedWindows).Count) "new workspace gets both Firefox windows"
         $original = @(@($after.sets | Where-Object { $_.id -eq "main" })[0].windows | Where-Object { $_.id -eq "firefox" })[0]
         Assert-Equal "dedicated" ([string]$original.instanceMode) "selected workspace dedicated definition is unchanged"
         Assert-True (-not (Test-DevWSProperty -Object $original -Name "managedWindows")) "selected workspace definition did not inherit new managed windows"
+    }
+
+    Test-Case "capture preserves legacy strict assignment and accepts explicit flexible updates" {
+        $dir = Join-Path $TestRoot "desktop-capture-managed-assignment"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        $legacy = New-TestWindowHandlingApp -Id "firefox" -WindowHandling "managedWindows"
+        $legacy["managedWindows"] = @(
+            [pscustomobject]@{ id = "window-2"; name = "Left"; enabled = $true; layout = [pscustomobject]@{ x = 0; y = 0; w = 700; h = 500 } },
+            [pscustomobject]@{ id = "window-3"; name = "Right"; enabled = $true; layout = [pscustomobject]@{ x = 720; y = 0; w = 700; h = 500 } }
+        )
+        (ConvertTo-TestConfig -Windows @($legacy)) | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $target -Encoding UTF8
+        $location = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target
+        $config = Get-DevWSConfig -Location $location
+        $context = [pscustomobject]@{ Location = $location; Config = $config }
+        $topology = [pscustomobject]@{ Available = $true; Fingerprint = "test-topology"; Monitors = @() }
+        $preview = [pscustomobject]@{
+            applications = @([pscustomobject]@{
+                candidateId = "app:firefox-assignment"
+                processName = "firefox.exe"
+                processPath = "C:\Program Files\Mozilla Firefox\firefox.exe"
+                displayName = "firefox"
+                windows     = @(
+                    [pscustomobject]@{ hwnd = "hwnd:7401"; pid = 9401; title = "Firefox One"; rect = [pscustomobject]@{ x = 0; y = 0; w = 700; h = 500 }; ownerKey = ""; ownerError = "" },
+                    [pscustomobject]@{ hwnd = "hwnd:7402"; pid = 9401; title = "Firefox Two"; rect = [pscustomobject]@{ x = 720; y = 0; w = 700; h = 500 }; ownerKey = ""; ownerError = "" }
+                )
+                existing    = @([pscustomobject]@{ setId = "main"; itemId = "firefox"; windowHandling = "managedWindows"; instanceMode = "shared"; managedWindows = @() })
+            })
+            terminals    = @()
+        }
+        function New-ManagedAssignmentPayload {
+            param([string]$BaseSha, [AllowNull()][string]$Assignment)
+            $selection = [ordered]@{
+                candidateId    = "app:firefox-assignment"
+                windows        = @(
+                    [pscustomobject]@{ hwnd = "hwnd:7401"; pid = 9401 },
+                    [pscustomobject]@{ hwnd = "hwnd:7402"; pid = 9401 }
+                )
+                windowHandling = "managedWindows"
+                managedWindows = @(
+                    [pscustomobject]@{ hwnd = "hwnd:7401"; windowId = "window-2"; name = "Left"; titleMatchKind = "contains"; titleMatchValue = "" },
+                    [pscustomobject]@{ hwnd = "hwnd:7402"; windowId = "window-3"; name = "Right"; titleMatchKind = "contains"; titleMatchValue = "" }
+                )
+            }
+            if ($null -ne $Assignment) {
+                $selection["managedWindowAssignment"] = $Assignment
+            }
+            return [pscustomobject]@{
+                baseSha256          = $BaseSha
+                topologyFingerprint = "test-topology"
+                setId               = "main"
+                newSetId            = $null
+                makeDefault         = $false
+                applications        = @([pscustomobject]$selection)
+                terminals           = @()
+            }
+        }
+
+        $baseSha = Get-DevWSFileSha256 -Path $target
+        $null = Invoke-DevWSDesktopCaptureSave -Context $context -Payload (New-ManagedAssignmentPayload -BaseSha $baseSha -Assignment $null) -PreviewOverride $preview -TopologyOverride $topology
+        $afterLegacy = Read-DevWSConfigFile -Path $target
+        $legacyApp = @(@($afterLegacy.sets | Where-Object { $_.id -eq "main" })[0].windows | Where-Object { $_.id -eq "firefox" })[0]
+        Assert-True (-not (Test-DevWSProperty -Object $legacyApp -Name "managedWindowAssignment")) "capture does not materialize flexible over an absent legacy strict policy"
+        Assert-Equal "strict" (Get-DevWSManagedWindowAssignment -Item $legacyApp) "legacy captured managed group remains strict"
+
+        $baseSha = Get-DevWSFileSha256 -Path $target
+        $null = Invoke-DevWSDesktopCaptureSave -Context $context -Payload (New-ManagedAssignmentPayload -BaseSha $baseSha -Assignment "flexible") -PreviewOverride $preview -TopologyOverride $topology
+        $afterFlexible = Read-DevWSConfigFile -Path $target
+        $flexibleApp = @(@($afterFlexible.sets | Where-Object { $_.id -eq "main" })[0].windows | Where-Object { $_.id -eq "firefox" })[0]
+        Assert-Equal "flexible" ([string]$flexibleApp.managedWindowAssignment) "capture persists an explicit flexible override"
+        Assert-Equal 2 (@($flexibleApp.managedWindows).Count) "capture preserves the managed children"
     }
 
     Test-Case "capture update converts a dedicated app to shared managed windows and clears its ownership" {
@@ -9985,6 +10312,7 @@ public sealed class DevWSPhase61BFakeTabCollection
         $app = @(@($after.sets | Where-Object { $_.id -eq "main" })[0].windows | Where-Object { $_.id -eq "firefox" })[0]
         Assert-Equal "shared" ([string]$app.instanceMode) "dedicated app was converted to shared"
         Assert-Equal "managedWindows" ([string]$app.windowHandling) "dedicated app was converted to managed windows"
+        Assert-Equal "flexible" ([string]$app.managedWindowAssignment) "converted managed-window group defaults to flexible"
         Assert-Equal 2 (@($app.managedWindows).Count) "converted app has the reviewed managed windows"
         Assert-Equal 3 $removedOwnershipCalls.Count "ownership was removed from selected and unselected owned windows"
         Assert-True ($removedOwnershipCalls -contains "main/firefox@29187") "unselected owned window was released"
@@ -12629,7 +12957,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
             "launch", "focus", "list", "show", "status", "save", "save-layout", "show-layout", "capture-desktop",
             "enable", "disable", "remove",
             "add-terminal", "clone-terminal", "set-path", "set-command",
-            "add-app", "add-window", "set-window", "clone-app", "set-launch", "set-match", "set-app-args", "set-instance-mode",
+            "add-app", "add-window", "set-window", "set-managed-window-assignment", "clone-app", "set-launch", "set-match", "set-app-args", "set-instance-mode",
             "rename", "edit", "editor",
             "set-geometry", "reset-layout", "layout-profile",
             "sets", "add-set", "clone-set", "rename-set", "remove-set", "set-default",
@@ -12685,6 +13013,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
             @{ Args = @("help", "add-terminal");     Needles = @("ws add-terminal <id> <path> [command] [args...]", "config only", "ws add-terminal notes .") },
             @{ Args = @("help", "set-command");      Needles = @("ws set-command <id-or-ref> <command> [args...]", "-w 5 pass through unchanged") },
             @{ Args = @("help", "add-app");          Needles = @("ws add-app <id>", "instance-mode argument is required") },
+            @{ Args = @("help", "set-managed-window-assignment"); Needles = @("ws set-managed-window-assignment <app-ref> <strict|flexible>", "Flexible preserves managed identities", "Configurations without the property keep strict behavior") },
             @{ Args = @("help", "bind");             Needles = @("ws bind <set> <hotkey>", "Alt+T and Alt+Shift+T stay reserved") },
             @{ Args = @("help", "reset");            Needles = @("ws reset <id|number|set/id>", "Destructive:", "Alias: reset-terminal") },
             @{ Args = @("help", "reset-terminals");  Needles = @("ws reset-terminals [set] [-Force]", "Destructive:") },
@@ -12712,7 +13041,7 @@ function Find-DevWSReversiblyEncodedPrintableContent {
         $target = New-WritableConfigCopy "help-topic"
 
         $topics = @(
-            @{ Name = "items";   Needles = @("Item configuration", "ws enable", "ws add-terminal", "ws set-path", "ws set-instance-mode", "ws clone-app", 'Run `ws help <command>` for details.') },
+            @{ Name = "items";   Needles = @("Item configuration", "ws enable", "ws add-terminal", "ws set-path", "ws set-instance-mode", "ws set-managed-window-assignment", "ws clone-app", 'Run `ws help <command>` for details.') },
             @{ Name = "sets";    Needles = @("Workspace sets", "ws sets", "ws add-set", "ws clone-set", "ws remove-set", "ws set-default") },
             @{ Name = "layout";  Needles = @("Layout", "ws save-layout", "ws save [set]", "ws show-layout", "ws set-geometry", "ws reset-layout") },
             @{ Name = "hotkeys"; Needles = @("Hotkeys", "ws bind", "ws unbind", "ws bindings", "ws sync-hotkeys") },
@@ -13393,6 +13722,58 @@ function Find-DevWSReversiblyEncodedPrintableContent {
             @{ Name = "match usage";            Args = @("set-match", "firefox", "exe"); Error = "Usage: ws set-match" }
         )
 
+        foreach ($failure in $failures) {
+            $result = Invoke-WsCli -ConfigPath $target -Arguments $failure.Args
+            Assert-Equal 1 $result.ExitCode "$($failure.Name) exit"
+            Assert-Contains $result.Output $failure.Error "$($failure.Name) error"
+            Assert-Equal $stable ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($target))) "$($failure.Name) left bytes unchanged"
+        }
+    }
+
+    Test-Case "CLI set-managed-window-assignment updates only a managed-windows app" {
+        $dir = Join-Path $TestRoot "cli-managed-window-assignment"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        $config = ConvertTo-TestConfig -Windows @(
+            [pscustomobject][ordered]@{
+                id = "browser"; type = "app"; enabled = $true
+                match = [pscustomobject][ordered]@{ kind = "exe"; value = "browser.exe" }
+                launch = [pscustomobject][ordered]@{ kind = "exe"; value = "C:\Apps\browser.exe"; args = @("--profile", "work") }
+                instanceMode = "shared"
+                windowHandling = "managedWindows"
+                newWindowArgs = @("-new-window", "about:blank")
+                layout = [pscustomobject][ordered]@{ x = 1; y = 2; w = 800; h = 600 }
+                managedWindows = @(
+                    [pscustomobject][ordered]@{ id = "one"; name = "One"; enabled = $true; layout = [pscustomobject][ordered]@{ x = 1; y = 2; w = 400; h = 600 } },
+                    [pscustomobject][ordered]@{ id = "two"; name = "Two"; enabled = $true; layout = [pscustomobject][ordered]@{ x = 401; y = 2; w = 400; h = 600 } }
+                )
+            }
+        )
+        $config | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $target -Encoding UTF8
+
+        $result = Invoke-WsCli -ConfigPath $target -Arguments @("set-managed-window-assignment", "browser", "flexible")
+        Assert-Equal 0 $result.ExitCode "set-managed-window-assignment exit"
+        Assert-Contains $result.Output "set to 'flexible'" "policy change reported"
+        $after = Read-DevWSConfigFile -Path $target
+        $app = @($after.sets[0].windows | Where-Object { $_.id -eq "browser" })[0]
+        Assert-Equal "flexible" ([string]$app.managedWindowAssignment) "flexible policy persisted"
+        Assert-Equal "C:\Apps\browser.exe" ([string]$app.launch.value) "launch value preserved"
+        Assert-Equal "--profile,work" (@($app.launch.args) -join ",") "launch args preserved"
+        Assert-Equal "-new-window,about:blank" (@($app.newWindowArgs) -join ",") "new-window args preserved"
+        Assert-Equal 2 @($app.managedWindows).Count "child definitions preserved"
+        Assert-Equal 401 ([int]@($app.managedWindows)[1].layout.x) "child geometry preserved"
+
+        $result = Invoke-WsCli -ConfigPath $target -Arguments @("set-managed-window-assignment", "browser", "strict")
+        Assert-Equal 0 $result.ExitCode "strict policy exit"
+        Assert-Equal "strict" ([string](@((Read-DevWSConfigFile -Path $target).sets[0].windows | Where-Object { $_.id -eq "browser" })[0]).managedWindowAssignment) "strict policy persisted"
+
+        $stable = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($target))
+        $failures = @(
+            @{ Name = "invalid policy"; Args = @("set-managed-window-assignment", "browser", "sometimes"); Error = "Unsupported managed-window assignment policy" },
+            @{ Name = "unknown target"; Args = @("set-managed-window-assignment", "missing", "flexible"); Error = "Unknown workspace item" },
+            @{ Name = "missing value"; Args = @("set-managed-window-assignment", "browser"); Error = "Usage: ws set-managed-window-assignment" },
+            @{ Name = "extra value"; Args = @("set-managed-window-assignment", "browser", "strict", "extra"); Error = "Usage: ws set-managed-window-assignment" }
+        )
         foreach ($failure in $failures) {
             $result = Invoke-WsCli -ConfigPath $target -Arguments $failure.Args
             Assert-Equal 1 $result.ExitCode "$($failure.Name) exit"
@@ -17450,7 +17831,7 @@ public static class DevWSAppCandidateTestWindow
             "launch", "focus", "list", "show", "status", "save", "save-layout", "show-layout", "capture-desktop",
             "enable", "disable", "remove",
             "add-terminal", "clone-terminal", "set-path", "set-command",
-            "add-app", "add-window", "set-window", "clone-app", "set-launch", "set-match", "set-app-args", "set-instance-mode",
+            "add-app", "add-window", "set-window", "set-managed-window-assignment", "clone-app", "set-launch", "set-match", "set-app-args", "set-instance-mode",
             "rename", "edit", "editor",
             "set-geometry", "reset-layout", "layout-profile",
             "sets", "add-set", "clone-set", "rename-set", "remove-set", "set-default",
@@ -38339,7 +38720,7 @@ Start-Sleep -Seconds 6
 
     Test-Case "status help surface documents the observational command" {
         $commands = @(Get-DevWSHelpCommandInfo)
-        Assert-Equal 45 $commands.Count "command catalog grows to 45"
+        Assert-Equal 46 $commands.Count "command catalog grows to 46"
         Assert-Equal 5 @(Get-DevWSHelpTopicInfo).Count "topic count stays five"
 
         $entry = @($commands | Where-Object { $_.Name -eq "status" })[0]
@@ -38983,7 +39364,7 @@ Start-Sleep -Seconds 6
 
     Test-Case "monitors help surface documents the observational command" {
         $commands = @(Get-DevWSHelpCommandInfo)
-        Assert-Equal 45 $commands.Count "command catalog grows to 45"
+        Assert-Equal 46 $commands.Count "command catalog grows to 46"
         Assert-Equal 5 @(Get-DevWSHelpTopicInfo).Count "topic count stays five"
 
         $entry = @($commands | Where-Object { $_.Name -eq "monitors" })[0]
@@ -40216,7 +40597,7 @@ Start-Sleep -Seconds 6
 
     Test-Case "help surface documents the profile policy and lifecycle usage" {
         $commands = @(Get-DevWSHelpCommandInfo)
-        Assert-Equal 45 $commands.Count "command catalog grows to 45"
+        Assert-Equal 46 $commands.Count "command catalog grows to 46"
         Assert-Equal 5 @(Get-DevWSHelpTopicInfo).Count "topic count stays five"
 
         $entry = @($commands | Where-Object { $_.Name -eq "layout-profile" })[0]

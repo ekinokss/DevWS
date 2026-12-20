@@ -14,6 +14,7 @@ public sealed record ApplicationItemDraft(
     string MatchValue,
     string InstanceMode,
     string WindowHandling,
+    string ManagedWindowAssignment,
     IReadOnlyList<string> Args);
 
 public partial class ApplicationItemDialog : Window
@@ -32,6 +33,7 @@ public partial class ApplicationItemDialog : Window
         MatchKindCombo.SelectedIndex = 0;
         InstanceModeCombo.SelectedIndex = 0;
         WindowHandlingCombo.SelectedIndex = 0;
+        ManagedWindowAssignmentCombo.SelectedIndex = 0;
         SourceInitialized += (_, _) => WindowTheme.ApplyDarkTitleBar(this);
         Loaded += (_, _) =>
         {
@@ -148,6 +150,7 @@ public partial class ApplicationItemDialog : Window
         var matchValue = MatchValueBox.Text.Trim();
         var instanceMode = SelectedTag(InstanceModeCombo) ?? "dedicated";
         var windowHandling = SelectedTag(WindowHandlingCombo) ?? "single";
+        var managedWindowAssignment = SelectedTag(ManagedWindowAssignmentCombo) ?? "flexible";
         var args = ArgsBox.Text
             .Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries)
             .Select(argument => argument.Trim())
@@ -198,6 +201,7 @@ public partial class ApplicationItemDialog : Window
             matchValue,
             instanceMode,
             windowHandling,
+            managedWindowAssignment,
             args);
         DialogResult = true;
         Close();
