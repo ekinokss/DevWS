@@ -1797,7 +1797,27 @@ function Invoke-DevWSDesktopCaptureSave {
         }
         else {
             $appId = Get-DevWSDesktopCaptureAppId -Config $config -TargetSet $targetSet -DisplayName ([string]$appGroup.displayName)
+            $processId = [uint32]0
+
+            foreach ($window in @($selected)) {
+                if ($null -ne $window -and [long]$window.pid -gt 0) {
+                    $processId = [uint32]$window.pid
+                    break
+                }
+            }
+
+            $captureIdentity = Resolve-DevWSProcessPackageIdentity -ProcessPath $processPath -ProcessId $processId
+            $launchKind = "exe"
             $launchValue = if (-not [string]::IsNullOrWhiteSpace($processPath)) { $processPath } else { $processName }
+
+            if ([string]$captureIdentity.Status -eq "resolved") {
+                $launchKind = "appId"
+                $launchValue = [string]$captureIdentity.AppId
+            }
+            elseif ([string]$captureIdentity.Status -ne "not-packaged") {
+                throw "Packaged application '$processName' cannot be captured with a stable launch identity ($($captureIdentity.Status)): $($captureIdentity.Reason)"
+            }
+
             $newWindowArgs = if ($managed -and $processName -ieq "firefox.exe") {
                 @("-new-window", "about:blank")
             }
@@ -1808,7 +1828,7 @@ function Invoke-DevWSDesktopCaptureSave {
             $item = Add-DevWSApp `
                 -Config $config `
                 -Id $appId `
-                -LaunchKind "exe" `
+                -LaunchKind $launchKind `
                 -LaunchValue $launchValue `
                 -MatchKind "exe" `
                 -MatchValue $processName `

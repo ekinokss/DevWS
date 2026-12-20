@@ -338,13 +338,48 @@ function Invoke-DevWSLaunch {
 
     # One canonical transaction shared with the warm coordinator: the same
     # validation, the same worker/terminal overlap and the same batch app
-    # fan-out run on both paths. The transaction throws on failure and never
-    # rolls back already-started work.
+    # fan-out run on both paths. The transaction throws when nothing was
+    # restored; a mixed outcome returns Status 'partial' with itemized
+    # FailureDetails and never claims full success here.
     $result = Invoke-DevWSLaunchTransaction -Config $context.Config -SetId $SetId
 
     if ($result.NoEnabledItems) {
         Write-Host "Set '$($result.SetId)' has no enabled items; nothing to launch." -ForegroundColor DarkGray
         return
+    }
+
+    if ([string]$result.Status -eq "partial") {
+        $failureDetails = if ($null -ne $result.AppSummary -and @($result.AppSummary.FailureDetails).Count -gt 0) {
+            @($result.AppSummary.FailureDetails)
+        }
+        else {
+            @($result.AppFailureDetails)
+        }
+        $restoredApps = if ($null -ne $result.AppSummary) { @($result.AppSummary.Restored) } else { @($result.RestoredApps) }
+
+        Write-Host "Workspace '$($result.SetId)' partially restored." -ForegroundColor Yellow
+
+        if ($restoredApps.Count -gt 0) {
+            Write-Host ("  Restored applications: {0}" -f ($restoredApps -join ", ")) -ForegroundColor DarkGray
+        }
+
+        if ([bool]$result.TerminalRestored) {
+            Write-Host "  Managed terminals restored." -ForegroundColor DarkGray
+        }
+
+        foreach ($detail in @($failureDetails)) {
+            Write-Host ("  {0} failed ({1}): {2}" -f [string]$detail.Ref, [string]$detail.Kind, [string]$detail.Message) -ForegroundColor Yellow
+        }
+
+        foreach ($warning in @($result.LayoutWarnings)) {
+            Write-Host $warning -ForegroundColor Yellow
+        }
+
+        throw (Format-DevWSLaunchPartialMessage `
+            -SetId ([string]$result.SetId) `
+            -AppSummary $result.AppSummary `
+            -TerminalRestored ([bool]$result.TerminalRestored) `
+            -FailureDetails @($failureDetails))
     }
 
     Write-Host "Workspace '$($result.SetId)' restored." -ForegroundColor Green

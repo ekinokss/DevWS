@@ -771,6 +771,36 @@ function Invoke-DevWSCoordinatorLaunch {
     try {
         $result = Invoke-DevWSLaunchTransaction -Config $Config -SetId $SetId -LayoutPlan $LayoutPlan
 
+        if ([string]$result.Status -eq "partial") {
+            $failureDetails = if ($null -ne $result.AppSummary -and @($result.AppSummary.FailureDetails).Count -gt 0) {
+                @($result.AppSummary.FailureDetails)
+            }
+            else {
+                @($result.AppFailureDetails)
+            }
+
+            return [ordered]@{
+                version        = $protocolVersion
+                ok             = $false
+                command        = "launch"
+                status         = "partial"
+                requestId      = $RequestId
+                setId          = $result.SetId
+                noEnabledItems = [bool]$result.NoEnabledItems
+                layoutSource   = [string]$result.LayoutSource
+                profileId      = if ($null -ne $result.ProfileId) { [string]$result.ProfileId } else { $null }
+                layoutWarnings = @($result.LayoutWarnings)
+                message        = (Format-DevWSLaunchPartialMessage `
+                    -SetId ([string]$result.SetId) `
+                    -AppSummary $result.AppSummary `
+                    -TerminalRestored ([bool]$result.TerminalRestored) `
+                    -FailureDetails @($failureDetails))
+                failures       = @($failureDetails | ForEach-Object {
+                    [ordered]@{ ref = [string]$_.Ref; kind = [string]$_.Kind; message = [string]$_.Message }
+                })
+            }
+        }
+
         return [ordered]@{
             version        = $protocolVersion
             ok             = $true

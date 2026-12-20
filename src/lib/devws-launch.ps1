@@ -1269,6 +1269,137 @@ function New-DevWSCaptureRequestId {
     return [long]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() * 1000000 + (Get-Random -Minimum 0 -Maximum 1000000))
 }
 
+function Get-DevWSAppLaunchOutcome {
+    # Aggregates the per-app failure records from preparation, kickoff and
+    # finalization without discarding the itemized diagnostics. Every failed
+    # app reference (including managed-window child refs) is counted; every
+    # other configured app reference is reported as restored so callers can
+    # describe a mixed outcome accurately.
+    param(
+        [Parameter(Mandatory)]
+        [string]$SetId,
+        [AllowEmptyCollection()]
+        [object[]]$Apps = @(),
+        [AllowEmptyCollection()]
+        [object[]]$Failures = @(),
+        $StartResult = $null,
+        $CompleteResult = $null
+    )
+
+    $details = [System.Collections.Generic.List[object]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($failure in @($Failures)) {
+        if ($null -eq $failure) { continue }
+
+        $ref = [string]$failure.Ref
+        $kind = [string]$failure.Kind
+        $message = [string]$failure.Message
+
+        if ([string]::IsNullOrWhiteSpace($message)) {
+            $message = "application launch failed"
+        }
+
+        if ($seen.Add("$ref|$kind|$message")) {
+            $details.Add([pscustomobject]@{
+                Ref     = $ref
+                Kind    = $kind
+                Message = $message
+            }) | Out-Null
+        }
+    }
+
+    $failedAppRefs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $restored = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($app in @($Apps)) {
+        if ($null -eq $app) { continue }
+
+        $appRef = "$SetId/$([string]$app.id)"
+        $failed = $false
+
+        foreach ($detail in $details) {
+            if ([string]::Equals([string]$detail.Ref, $appRef, [System.StringComparison]::OrdinalIgnoreCase) -or
+                ([string]$detail.Ref).StartsWith(($appRef + '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
+                $failed = $true
+                break
+            }
+        }
+
+        if ($failed) {
+            [void]$failedAppRefs.Add($appRef)
+        }
+        else {
+            $restored.Add($appRef) | Out-Null
+        }
+    }
+
+    $messages = @($details | ForEach-Object { [string]$_.Message })
+
+    $summary = [pscustomobject]@{
+        Present        = if ($null -ne $StartResult) { @($StartResult.Moved) } else { @() }
+        External       = if ($null -ne $StartResult) { @($StartResult.External) } else { @() }
+        Launched       = if ($null -ne $StartResult) { @($StartResult.Kicks | ForEach-Object { [string]$_.Ref }) } else { @() }
+        Finalized      = if ($null -ne $CompleteResult) { @($CompleteResult.Finalized) } else { @() }
+        Failures       = @($messages)
+        FailureDetails = @($details.ToArray())
+        Restored       = @($restored.ToArray())
+    }
+
+    return [pscustomobject]@{
+        Summary = $summary
+        Details = @($details.ToArray())
+        Messages = @($messages)
+        FailedAppRefs = @($failedAppRefs)
+        Restored = @($restored.ToArray())
+    }
+}
+
+function Format-DevWSLaunchPartialMessage {
+    # One concise structured description shared by the CLI and coordinator
+    # terminal frame for a partially restored workspace.
+    param(
+        [Parameter(Mandatory)]
+        [string]$SetId,
+        $AppSummary = $null,
+        [bool]$TerminalRestored = $false,
+        [AllowEmptyCollection()]
+        [object[]]$FailureDetails = @()
+    )
+
+    $detailList = if ($null -ne $AppSummary -and @($AppSummary.FailureDetails).Count -gt 0) {
+        @($AppSummary.FailureDetails)
+    }
+    else {
+        @($FailureDetails)
+    }
+
+    $restoredApps = if ($null -ne $AppSummary) { @($AppSummary.Restored) } else { @() }
+    $failedRefs = @($detailList | ForEach-Object { [string]$_.Ref } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    $contextParts = [System.Collections.Generic.List[string]]::new()
+
+    if ($restoredApps.Count -gt 0) {
+        $contextParts.Add(("restored apps: {0}" -f ($restoredApps -join ", "))) | Out-Null
+    }
+
+    if ($TerminalRestored) {
+        $contextParts.Add("managed terminals restored") | Out-Null
+    }
+
+    if ($failedRefs.Count -gt 0) {
+        $contextParts.Add(("failed apps: {0}" -f ($failedRefs -join ", "))) | Out-Null
+    }
+
+    $contextText = if ($contextParts.Count -gt 0) { " (" + ($contextParts -join "; ") + ")" } else { "" }
+    $messages = @($detailList | ForEach-Object {
+        $message = [string]$_.Message
+        if ([string]::IsNullOrWhiteSpace($message)) { "application launch failed" } else { $message }
+    })
+    $failureText = if ($messages.Count -gt 0) { $messages -join " | " } else { "application launch failed" }
+
+    return "Workspace '$SetId' partially restored$contextText; app launch failed: $failureText"
+}
+
 function Invoke-DevWSLaunchTransaction {
     # Canonical `launch` orchestration: pure validation (including the
     # Pass-5D lifecycle placement preflight) before the lifecycle lock, every
@@ -1281,6 +1412,12 @@ function Invoke-DevWSLaunchTransaction {
     # warm coordinator (built before its accepted ACK). When supplied it is
     # validated and NEVER re-derived; when absent exactly one lifecycle plan
     # is computed here before any side effect.
+    #
+    # Returns Status 'completed', or 'partial' when one or more app launches
+    # failed while unrelated apps or managed terminals were still restored.
+    # The partial result carries itemized FailureDetails; it is never thrown
+    # as a whole-workspace failure. Terminal failures and app failures with
+    # no unrelated restoration still throw.
     param(
         [Parameter(Mandatory)]
         $Config,
@@ -1304,10 +1441,14 @@ function Invoke-DevWSLaunchTransaction {
         return [pscustomobject]@{
             SetId          = $target.SetId
             NoEnabledItems = $true
+            Status         = "completed"
             AppSummary     = $null
             LayoutSource   = $null
             ProfileId      = $null
             LayoutWarnings = @()
+            TerminalRestored = $false
+            AppFailureDetails = @()
+            RestoredApps   = @()
         }
     }
 
@@ -1360,11 +1501,15 @@ function Invoke-DevWSLaunchTransaction {
     })
 
     $state = [pscustomobject]@{
-        AppSummary       = $null
-        AppFailures      = @()
-        TerminalFailures = @()
-        BrokerUsed       = $false
-        BrokerUncertain  = $false
+        AppSummary         = $null
+        AppFailures        = @()
+        AppFailureDetails  = @()
+        RestoredApps       = @()
+        TerminalFailures   = @()
+        TerminalRestored   = $false
+        Status             = "completed"
+        BrokerUsed         = $false
+        BrokerUncertain    = $false
     }
 
     Write-DevWSLaunchTrace -Event "transaction-start" -Data ([ordered]@{
@@ -1408,7 +1553,13 @@ function Invoke-DevWSLaunchTransaction {
                 $appPlan = New-DevWSAppLaunchPlan -Config $Config -SetId $target.SetId -Apps $apps -Placements $appPlacements -AllowGeometryBootstrap
             }
             catch {
-                $state.AppFailures = @($_.Exception.Message)
+                $message = [string]$_.Exception.Message
+                $state.AppFailures = @($state.AppFailures) + @($message)
+                $state.AppFailureDetails = @($state.AppFailureDetails) + @([pscustomobject]@{
+                    Ref     = [string]$target.SetId
+                    Kind    = "prepare"
+                    Message = $message
+                })
             }
         }
 
@@ -1449,7 +1600,13 @@ function Invoke-DevWSLaunchTransaction {
                 $appPlan = Update-DevWSAppLaunchPlan -Plan $appPlan -Config $Config -SetId $target.SetId -AllowGeometryBootstrap
             }
             catch {
-                $state.AppFailures = @($state.AppFailures) + @($_.Exception.Message)
+                $message = [string]$_.Exception.Message
+                $state.AppFailures = @($state.AppFailures) + @($message)
+                $state.AppFailureDetails = @($state.AppFailureDetails) + @([pscustomobject]@{
+                    Ref     = [string]$target.SetId
+                    Kind    = "refresh"
+                    Message = $message
+                })
             }
         }
 
@@ -1509,20 +1666,18 @@ function Invoke-DevWSLaunchTransaction {
                 $completeResult = Complete-DevWSAppLaunchPlan -Plan $appPlan -Config $Config -Kicks $startResult.Kicks
             }
 
-            $appFailuresByRef = [ordered]@{}
+            if ($null -ne $appPlan) {
+                $appOutcome = Get-DevWSAppLaunchOutcome `
+                    -SetId $target.SetId `
+                    -Apps $apps `
+                    -Failures (@($state.AppFailureDetails) + @($appPlan.Failures) + @($startResult.Failures) + @($completeResult.Failures)) `
+                    -StartResult $startResult `
+                    -CompleteResult $completeResult
 
-            foreach ($failure in @($appPlan.Failures) + @($startResult.Failures) + @($completeResult.Failures)) {
-                if (-not $appFailuresByRef.Contains([string]$failure.Ref)) {
-                    $appFailuresByRef[[string]$failure.Ref] = [string]$failure.Message
-                }
-            }
-
-            foreach ($app in $apps) {
-                $appRef = "$($target.SetId)/$([string]$app.id)"
-
-                if ($appFailuresByRef.Contains($appRef)) {
-                    $state.AppFailures = @($state.AppFailures) + @([string]$appFailuresByRef[$appRef])
-                }
+                $state.AppSummary = $appOutcome.Summary
+                $state.AppFailures = @($appOutcome.Messages)
+                $state.AppFailureDetails = @($appOutcome.Details)
+                $state.RestoredApps = @($appOutcome.Restored)
             }
 
             if ($null -ne $appPlan) {
@@ -1551,6 +1706,10 @@ function Invoke-DevWSLaunchTransaction {
 
                 $state.TerminalFailures = @($final.summary.failures)
 
+                if (@($state.TerminalFailures).Count -eq 0 -and $terminals.Count -gt 0) {
+                    $state.TerminalRestored = $true
+                }
+
                 Write-DevWSLaunchTrace -Event "stage2-terminal-final" -Data ([ordered]@{
                     finalized = @($final.summary.finalized).Count
                     failures  = @($final.summary.failures).Count
@@ -1561,14 +1720,6 @@ function Invoke-DevWSLaunchTransaction {
                 Write-DevWSLaunchTrace -Event "stage2-app-finalized" -Data ([ordered]@{
                     finalized = @($completeResult.Finalized).Count
                 })
-            }
-
-            $state.AppSummary = [pscustomobject]@{
-                Present   = @($startResult.Moved)
-                External  = @($startResult.External)
-                Launched  = @($startResult.Kicks | ForEach-Object { [string]$_.Ref })
-                Finalized = @($completeResult.Finalized)
-                Failures  = @($state.AppFailures)
             }
         }
         else {
@@ -1611,32 +1762,18 @@ function Invoke-DevWSLaunchTransaction {
                     $completeResult = Complete-DevWSAppLaunchPlan -Plan $appPlan -Config $Config -Kicks $startResult.Kicks
                 }
 
-                $appFailuresByRef = [ordered]@{}
-
                 if ($null -ne $appPlan) {
-                    foreach ($failure in @($appPlan.Failures) + @($startResult.Failures) + @($completeResult.Failures)) {
-                        if (-not $appFailuresByRef.Contains([string]$failure.Ref)) {
-                            $appFailuresByRef[[string]$failure.Ref] = [string]$failure.Message
-                        }
-                    }
-                }
+                    $appOutcome = Get-DevWSAppLaunchOutcome `
+                        -SetId $target.SetId `
+                        -Apps $apps `
+                        -Failures (@($state.AppFailureDetails) + @($appPlan.Failures) + @($startResult.Failures) + @($completeResult.Failures)) `
+                        -StartResult $startResult `
+                        -CompleteResult $completeResult
 
-                foreach ($app in $apps) {
-                    $appRef = "$($target.SetId)/$([string]$app.id)"
-
-                    if ($appFailuresByRef.Contains($appRef)) {
-                        $state.AppFailures = @($state.AppFailures) + @([string]$appFailuresByRef[$appRef])
-                    }
-                }
-
-                if ($null -ne $appPlan) {
-                    $state.AppSummary = [pscustomobject]@{
-                        Present   = @($startResult.Moved)
-                        External  = @($startResult.External)
-                        Launched  = @($startResult.Kicks | ForEach-Object { [string]$_.Ref })
-                        Finalized = @($completeResult.Finalized)
-                        Failures  = @($state.AppFailures)
-                    }
+                    $state.AppSummary = $appOutcome.Summary
+                    $state.AppFailures = @($appOutcome.Messages)
+                    $state.AppFailureDetails = @($appOutcome.Details)
+                    $state.RestoredApps = @($appOutcome.Restored)
                 }
             }
             catch {
@@ -1650,6 +1787,10 @@ function Invoke-DevWSLaunchTransaction {
             if ($null -ne $workerRequest) {
                 try {
                     [void](Complete-DevWSWorkerRequest -Request $workerRequest)
+
+                    if ($terminals.Count -gt 0) {
+                        $state.TerminalRestored = $true
+                    }
                 }
                 catch {
                     $state.TerminalFailures = @($state.TerminalFailures) + @("Terminal worker failed: $($_.Exception.Message)")
@@ -1675,17 +1816,29 @@ function Invoke-DevWSLaunchTransaction {
             throw "App launch failed: $appFailureText | Terminal launch failed: $terminalFailureText"
         }
 
-        if ($null -ne $appFailureText) {
-            throw $appFailureText
-        }
-
         if ($null -ne $terminalFailureText) {
             throw $terminalFailureText
+        }
+
+        if ($null -ne $appFailureText) {
+            $hasUnrelatedRestoration = (@($state.RestoredApps).Count -gt 0 -or [bool]$state.TerminalRestored)
+
+            if ($hasUnrelatedRestoration) {
+                $state.Status = "partial"
+
+                if ($null -ne $state.AppSummary) {
+                    $state.AppSummary | Add-Member -NotePropertyName "Status" -NotePropertyValue "partial" -Force
+                }
+            }
+            else {
+                throw $appFailureText
+            }
         }
     })
 
     Write-DevWSLaunchTrace -Event "transaction-end" -Data ([ordered]@{
         set         = $target.SetId
+        status      = [string]$state.Status
         broker      = [bool]$state.BrokerUsed
         uncertain   = [bool]$state.BrokerUncertain
         layoutSource = [string]$frozenPlan.Source
@@ -1694,11 +1847,15 @@ function Invoke-DevWSLaunchTransaction {
     })
 
     return [pscustomobject]@{
-        SetId          = $target.SetId
-        NoEnabledItems = $false
-        AppSummary     = $state.AppSummary
-        LayoutSource   = [string]$frozenPlan.Source
-        ProfileId      = $frozenPlan.ProfileId
-        LayoutWarnings = @($frozenPlan.Warnings)
+        SetId             = $target.SetId
+        NoEnabledItems    = $false
+        Status            = [string]$state.Status
+        AppSummary        = $state.AppSummary
+        AppFailureDetails = @($state.AppFailureDetails)
+        RestoredApps      = @($state.RestoredApps)
+        TerminalRestored  = [bool]$state.TerminalRestored
+        LayoutSource      = [string]$frozenPlan.Source
+        ProfileId         = $frozenPlan.ProfileId
+        LayoutWarnings    = @($frozenPlan.Warnings)
     }
 }

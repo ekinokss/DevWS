@@ -189,6 +189,12 @@ DevWSRequestCoordinatorLaunch(requestId, setId := "") {
             return {Outcome: "failed", SetId: setId, Detail: detail, LegacyV1: false}
         }
 
+        if (status = "partial") {
+            DllCall("CloseHandle", "Ptr", h)
+            detail := messageText != "" ? messageText : "workspace launch partially restored"
+            return {Outcome: "partial", SetId: setId, Detail: detail, LegacyV1: false}
+        }
+
         if (status = "rejected") {
             DllCall("CloseHandle", "Ptr", h)
             detail := errorText != "" ? errorText : (messageText != "" ? messageText : "workspace launch was rejected")
@@ -447,7 +453,7 @@ DevWSWriteDiagnostic(outcome, requestId, setId, elapsedMs, detail) {
 }
 
 DevWSNotifyFailure(outcome, detail) {
-    text := "DevWS hotkey launch " . outcome
+    text := (outcome = "partial") ? "DevWS hotkey launch partially restored" : "DevWS hotkey launch " . outcome
     if (detail != "")
         text .= ": " . DevWSSanitize(detail, 240)
     try TrayTip(text, "DevWS")

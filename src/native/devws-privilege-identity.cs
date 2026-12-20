@@ -46,6 +46,67 @@ public static class DevWSPrivilegeNative
     public static extern int GetPackagePathByFullName(
         string packageFullName, ref uint pathLength, StringBuilder path);
 
+    // Queries the Application User Model Id of one live packaged process for
+    // capture identity. The process handle is opened with the minimum
+    // PROCESS_QUERY_LIMITED_INFORMATION right and always closed here.
+    public const uint ProcessQueryLimitedInformation = 0x1000;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(
+        uint desiredAccess, bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern int GetApplicationUserModelId(
+        IntPtr processHandle, ref uint applicationUserModelIdLength, StringBuilder applicationUserModelId);
+
+    public static bool TryGetApplicationUserModelId(uint processId, out string applicationUserModelId)
+    {
+        applicationUserModelId = "";
+
+        if (processId == 0)
+        {
+            return false;
+        }
+
+        IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+        if (handle == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            uint length = 0;
+            int status = GetApplicationUserModelId(handle, ref length, null);
+
+            if (status != ErrorInsufficientBuffer || length == 0 || length > 4096)
+            {
+                return false;
+            }
+
+            StringBuilder builder = new StringBuilder((int)length);
+            status = GetApplicationUserModelId(handle, ref length, builder);
+
+            if (status != 0)
+            {
+                return false;
+            }
+
+            string value = builder.ToString();
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return false;
+            }
+
+            applicationUserModelId = value;
+            return true;
+        }
+        finally
+        {
+            CloseHandle(handle);
+        }
+    }
+
     // ---- process token integrity ------------------------------------------
 
     // TOKEN_QUERY access right for OpenProcessToken.

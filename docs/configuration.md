@@ -237,7 +237,23 @@ exact; see [architecture.md](architecture.md) §5.
 | Kind | Meaning | Arguments |
 | --- | --- | --- |
 | `exe` | An executable path. | Supported. |
-| `appId` | An AppsFolder application id. | **Not supported.** |
+| `appId` | A stable AppsFolder AUMID (`<PackageFamilyName>!<ApplicationId>`). | **Not supported.** |
+
+Packaged (MSIX / Store) applications are captured with `launch.kind: "appId"` whenever
+the running process has a registered package identity and a launchable manifest
+application. At launch time the AUMID is resolved against the current package
+registration and manifest before `shell:AppsFolder` activation, so package updates that
+change the versioned `WindowsApps` directory do not invalidate the definition.
+
+Existing configurations that still contain a versioned
+`...\WindowsApps\<PackageFullName>\<relative executable>` `exe` launch path are recovered
+at launch time through the same package identity data: the package family is derived from
+the saved path, the current registration for that family is queried, and the manifest
+application for the relative executable is resolved. A bare executable launch maps to the
+unique launchable application with no implicit manifest parameters; launches with
+arguments or parameterized applications keep direct-executable semantics using the current
+package's executable path. Ambiguous application identities are refused instead of
+guessed, and the configuration file is not rewritten by recovery.
 
 ### Instance mode
 

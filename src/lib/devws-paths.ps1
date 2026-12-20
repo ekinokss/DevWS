@@ -2445,6 +2445,624 @@ function Get-DevWSPackageRecords {
     return $records.ToArray()
 }
 
+function Get-DevWSXmlAttributeValue {
+    # Returns the value of the first attribute whose local name matches. XML
+    # manifests use namespace prefixes (uap10:Parameters, uap:VisualElements)
+    # that vary by package; local names are the stable part.
+    param(
+        $Element,
+        [Parameter(Mandatory)]
+        [string]$LocalName
+    )
+
+    if ($null -eq $Element) {
+        return $null
+    }
+
+    foreach ($attribute in @($Element.Attributes)) {
+        if ($null -ne $attribute -and $attribute.LocalName -ieq $LocalName) {
+            return [string]$attribute.Value
+        }
+    }
+
+    return $null
+}
+
+function ConvertTo-DevWSPackageRelativePath {
+    # Normalizes one relative package path to a canonical backslash-separated
+    # form without a leading separator. Absolute paths, drive-qualified paths,
+    # empty segments and parent traversal are refused.
+    param(
+        [AllowEmptyString()]
+        [string]$Path
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $null
+    }
+
+    $normalized = $Path.Trim() -replace '/', '\'
+
+    if ($normalized -match '^[A-Za-z]:' -or $normalized.StartsWith('\')) {
+        return $null
+    }
+
+    $segments = [System.Collections.Generic.List[string]]::new()
+    $invalidChars = [System.IO.Path]::GetInvalidFileNameChars()
+
+    foreach ($segment in @($normalized -split '\\')) {
+        if ([string]::IsNullOrEmpty($segment) -or $segment -eq '.') {
+            continue
+        }
+
+        if ($segment -eq '..' -or $segment.IndexOfAny($invalidChars) -ge 0) {
+            return $null
+        }
+
+        $segments.Add($segment) | Out-Null
+    }
+
+    if ($segments.Count -eq 0) {
+        return $null
+    }
+
+    return ($segments -join '\')
+}
+
+function Get-DevWSWindowsAppsPackagePathInfo {
+    # Pure path decomposition for an executable inside a versioned WindowsApps
+    # package directory. Returns $null for every ordinary executable path and
+    # for malformed WindowsApps paths. Package identity is NOT trusted from
+    # this syntax alone; callers verify the family through the OS package API.
+    param(
+        [AllowEmptyString()]
+        [string]$Path
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $null
+    }
+
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath($Path.Trim())
+    }
+    catch {
+        return $null
+    }
+
+    if (-not [System.IO.Path]::IsPathRooted($fullPath)) {
+        return $null
+    }
+
+    $segments = @($fullPath -split '\\')
+    $pattern = '^(?<name>.+)_(?<version>\d+(?:\.\d+)*)_(?<arch>[^_]+)__(?<publisher>[^_]+)$'
+
+    for ($index = 1; $index -lt ($segments.Count - 2); $index++) {
+        if ($segments[$index] -ine 'WindowsApps') {
+            continue
+        }
+
+        $packageFullName = [string]$segments[$index + 1]
+        $match = [regex]::Match($packageFullName, $pattern, [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+
+        if (-not $match.Success) {
+            continue
+        }
+
+        $relativeSegments = @($segments[($index + 2)..($segments.Count - 1)])
+        $relativePath = ConvertTo-DevWSPackageRelativePath -Path ($relativeSegments -join '\')
+
+        if ([string]::IsNullOrWhiteSpace($relativePath)) {
+            continue
+        }
+
+        $windowsAppsRoot = ($segments[0..$index] -join '\')
+        $packageRoot = "$windowsAppsRoot\$packageFullName"
+
+        if (-not $fullPath.StartsWith(($packageRoot + '\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+
+        return [pscustomobject]@{
+            FullPath          = $fullPath
+            WindowsAppsRoot   = $windowsAppsRoot
+            PackageRoot       = $packageRoot
+            PackageFullName   = $packageFullName
+            PackageName       = [string]$match.Groups['name'].Value
+            PackageVersion    = [string]$match.Groups['version'].Value
+            PackageArch       = [string]$match.Groups['arch'].Value
+            PublisherId       = [string]$match.Groups['publisher'].Value
+            PackageFamilyName = ("{0}_{1}" -f [string]$match.Groups['name'].Value, [string]$match.Groups['publisher'].Value)
+            RelativePath      = $relativePath
+        }
+    }
+
+    return $null
+}
+
+function Get-DevWSRegisteredPackageIdentity {
+    # Queries the current-user registration of one package family through the
+    # native appmodel API and requires exactly one valid installed identity.
+    # Enumeration order is never trusted; incompatible or malformed records
+    # fail closed instead of selecting an arbitrary candidate.
+    param(
+        [Parameter(Mandatory)]
+        [string]$PackageFamilyName
+    )
+
+    $family = $PackageFamilyName.Trim()
+
+    if ([string]::IsNullOrWhiteSpace($family)) {
+        throw "A package family name is required."
+    }
+
+    $records = @(Get-DevWSPackageRecords -PackageFamilyName $family -Label "package family '$family'")
+    $distinct = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($record in $records) {
+        if ($null -eq $record) {
+            throw "The OS package query returned a null record for package family '$family'."
+        }
+
+        $recordFamily = [string](Get-DevWSProperty -Object $record -Name "PackageFamilyName")
+        $fullName     = [string](Get-DevWSProperty -Object $record -Name "PackageFullName")
+        $location     = [string](Get-DevWSProperty -Object $record -Name "InstallLocation")
+
+        if ([string]::IsNullOrWhiteSpace($recordFamily) -or $recordFamily -ine $family) {
+            throw "The OS package query for family '$family' returned mismatched package identity '$recordFamily'; refusing to use it."
+        }
+
+        if ([string]::IsNullOrWhiteSpace($fullName) -or [string]::IsNullOrWhiteSpace($location)) {
+            throw "The registered package '$fullName' for family '$family' has incomplete identity or install location."
+        }
+
+        $normalizedLocation = $null
+
+        try {
+            $normalizedLocation = [System.IO.Path]::GetFullPath($location)
+        }
+        catch {
+            $normalizedLocation = $null
+        }
+
+        if ($null -eq $normalizedLocation -or -not [System.IO.Path]::IsPathRooted($normalizedLocation)) {
+            throw "The registered package '$fullName' for family '$family' has a malformed install location '$location'."
+        }
+
+        $key = "$fullName|$normalizedLocation"
+
+        if (-not $distinct.ContainsKey($key)) {
+            $distinct[$key] = [pscustomobject]@{
+                Name              = [string](Get-DevWSProperty -Object $record -Name "Name")
+                PackageFamilyName = $recordFamily
+                PublisherId       = [string](Get-DevWSProperty -Object $record -Name "PublisherId")
+                Version           = [string](Get-DevWSProperty -Object $record -Name "Version")
+                Architecture      = [string](Get-DevWSProperty -Object $record -Name "Architecture")
+                PackageFullName   = $fullName
+                InstallLocation   = $normalizedLocation.TrimEnd('\')
+            }
+        }
+    }
+
+    if ($distinct.Count -eq 0) {
+        throw "No registered package was found for package family '$family' for the current user."
+    }
+
+    if ($distinct.Count -gt 1) {
+        $locations = @($distinct.Values | ForEach-Object { "$($_.PackageFullName) at '$($_.InstallLocation)'" }) | Sort-Object
+        throw "Multiple registered packages were found for package family '$family' ($($locations -join ', ')); refusing to choose an enumeration order."
+    }
+
+    $selected = @($distinct.Values)[0]
+
+    if ([string]::IsNullOrWhiteSpace($selected.Name) -or
+        [string]::IsNullOrWhiteSpace($selected.Version) -or
+        [string]::IsNullOrWhiteSpace($selected.Architecture)) {
+        throw "The registered package '$($selected.PackageFullName)' for family '$family' has incomplete manifest identity fields."
+    }
+
+    return $selected
+}
+
+function Resolve-DevWSPackageChildPath {
+    # Resolves one normalized relative package path under the registered
+    # install location and refuses any escape from that root.
+    param(
+        [Parameter(Mandatory)]
+        [string]$InstallLocation,
+        [Parameter(Mandatory)]
+        [string]$RelativePath
+    )
+
+    $relative = ConvertTo-DevWSPackageRelativePath -Path $RelativePath
+
+    if ([string]::IsNullOrWhiteSpace($relative)) {
+        throw "Package relative path '$RelativePath' is not a safe relative path."
+    }
+
+    $root = [System.IO.Path]::GetFullPath($InstallLocation).TrimEnd('\')
+    $candidate = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($root, $relative))
+
+    if (-not $candidate.StartsWith(($root + '\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Package relative path '$RelativePath' escapes the registered install location '$root'."
+    }
+
+    return $candidate
+}
+
+function Get-DevWSPackageManifestApplications {
+    # Reads the manifest of one OS-verified package registration and exposes
+    # its launchable application identities. The manifest is used only to map
+    # a package-relative executable to an Application Id/AUMID; package
+    # identity itself always comes from the native package query.
+    param(
+        [Parameter(Mandatory)]
+        $PackageRecord
+    )
+
+    $installRoot = [System.IO.Path]::GetFullPath([string]$PackageRecord.InstallLocation)
+    $manifestPath = Join-Path $installRoot 'AppxManifest.xml'
+
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "The registered package '$($PackageRecord.PackageFullName)' has no readable AppxManifest.xml at '$manifestPath'."
+    }
+
+    $settings = [System.Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $reader = $null
+
+    try {
+        $reader = [System.Xml.XmlReader]::Create($manifestPath, $settings)
+        $document = [System.Xml.XmlDocument]::new()
+        $document.XmlResolver = $null
+        $document.Load($reader)
+    }
+    catch {
+        throw "The AppxManifest.xml for package '$($PackageRecord.PackageFullName)' could not be read: $($_.Exception.Message)"
+    }
+    finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+    }
+
+    $packageNode = $document.DocumentElement
+
+    if ($null -eq $packageNode -or $packageNode.LocalName -ine 'Package') {
+        throw "The AppxManifest.xml for package '$($PackageRecord.PackageFullName)' has no Package root element."
+    }
+
+    $identityNodes = @($packageNode.ChildNodes | Where-Object { $_.NodeType -eq [System.Xml.XmlNodeType]::Element -and $_.LocalName -ieq 'Identity' })
+
+    if ($identityNodes.Count -ne 1) {
+        throw "The AppxManifest.xml for package '$($PackageRecord.PackageFullName)' has no unique Identity element."
+    }
+
+    $identityNode     = $identityNodes[0]
+    $manifestName     = Get-DevWSXmlAttributeValue -Element $identityNode -LocalName 'Name'
+    $manifestVersion  = Get-DevWSXmlAttributeValue -Element $identityNode -LocalName 'Version'
+    $manifestArch     = Get-DevWSXmlAttributeValue -Element $identityNode -LocalName 'ProcessorArchitecture'
+
+    if ($manifestName -ine [string]$PackageRecord.Name -or
+        $manifestVersion -ine [string]$PackageRecord.Version -or
+        $manifestArch -ine [string]$PackageRecord.Architecture) {
+        throw "The AppxManifest.xml identity ('$manifestName' $manifestVersion $manifestArch) does not match registered package '$($PackageRecord.PackageFullName)' ('$($PackageRecord.Name)' $($PackageRecord.Version) $($PackageRecord.Architecture))."
+    }
+
+    $applications = [System.Collections.Generic.List[object]]::new()
+    $seenIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $applicationsNode = @($packageNode.ChildNodes | Where-Object { $_.NodeType -eq [System.Xml.XmlNodeType]::Element -and $_.LocalName -ieq 'Applications' }) | Select-Object -First 1
+
+    if ($null -ne $applicationsNode) {
+        foreach ($applicationNode in @($applicationsNode.ChildNodes | Where-Object { $_.NodeType -eq [System.Xml.XmlNodeType]::Element -and $_.LocalName -ieq 'Application' })) {
+            $applicationId = Get-DevWSXmlAttributeValue -Element $applicationNode -LocalName 'Id'
+            $executableRaw = Get-DevWSXmlAttributeValue -Element $applicationNode -LocalName 'Executable'
+
+            if ([string]::IsNullOrWhiteSpace($applicationId) -or
+                $applicationId -match '[!\x00-\x1f]' -or
+                [string]::IsNullOrWhiteSpace($executableRaw)) {
+                continue
+            }
+
+            if (-not $seenIds.Add($applicationId)) {
+                throw "The AppxManifest.xml for package '$($PackageRecord.PackageFullName)' declares duplicate Application Id '$applicationId'."
+            }
+
+            $executable = ConvertTo-DevWSPackageRelativePath -Path $executableRaw
+
+            if ([string]::IsNullOrWhiteSpace($executable)) {
+                throw "The AppxManifest.xml for package '$($PackageRecord.PackageFullName)' has an unsafe executable path '$executableRaw' for Application Id '$applicationId'."
+            }
+
+            $parameters = ""
+            $launchable = $true
+
+            foreach ($attribute in @($applicationNode.Attributes)) {
+                if ($null -ne $attribute -and $attribute.LocalName -ieq 'Parameters') {
+                    $value = [string]$attribute.Value
+
+                    if (-not [string]::IsNullOrWhiteSpace($parameters) -and $parameters -cne $value) {
+                        throw "The AppxManifest.xml for package '$($PackageRecord.PackageFullName)' declares conflicting parameters on Application Id '$applicationId'."
+                    }
+
+                    $parameters = $value
+                }
+            }
+
+            foreach ($visual in @($applicationNode.SelectNodes(".//*[local-name()='VisualElements']"))) {
+                $entryValue = Get-DevWSXmlAttributeValue -Element $visual -LocalName 'AppListEntry'
+
+                if ($entryValue -ieq 'none') {
+                    $launchable = $false
+                }
+            }
+
+            $applications.Add([pscustomobject]@{
+                Id            = $applicationId
+                ApplicationId = $applicationId
+                AppUserModelId = "$($PackageRecord.PackageFamilyName)!$applicationId"
+                Executable    = $executable
+                Parameters    = $parameters
+                Launchable    = $launchable
+            }) | Out-Null
+        }
+    }
+
+    return [pscustomobject]@{
+        PackageFullName   = [string]$PackageRecord.PackageFullName
+        PackageFamilyName = [string]$PackageRecord.PackageFamilyName
+        InstallLocation   = $installRoot
+        ManifestPath      = $manifestPath
+        Applications      = @($applications.ToArray())
+    }
+}
+
+function Select-DevWSPackageManifestApplication {
+    # Pure manifest-application selection. The running process AUMID, when
+    # available, is authoritative and must also reference the same executable.
+    # Without it, a single matching application resolves; otherwise only an
+    # explicit unparameterized-match fallback (used for legacy bare executable
+    # paths) may select a uniquely unparameterized application. Everything else
+    # remains ambiguous and fails closed.
+    param(
+        [AllowEmptyCollection()]
+        [object[]]$Applications = @(),
+        [Parameter(Mandatory)]
+        [string]$RelativeExecutable,
+        [AllowEmptyString()]
+        [string]$ApplicationUserModelId = "",
+        [switch]$AllowUnparameterizedFallback
+    )
+
+    $make = {
+        param($status, $application, $reason, $matching)
+        [pscustomobject]@{
+            Status      = [string]$status
+            Application = $application
+            Reason      = [string]$reason
+            Matching    = @($matching)
+        }
+    }
+
+    $relative = ConvertTo-DevWSPackageRelativePath -Path $RelativeExecutable
+
+    if ([string]::IsNullOrWhiteSpace($relative)) {
+        return (& $make "invalid" $null "Relative executable '$RelativeExecutable' is not a safe package path." @())
+    }
+
+    $all = @($Applications | Where-Object { $null -ne $_ })
+    $matching = @($all | Where-Object { [string]$_.Executable -ieq $relative })
+
+    if (-not [string]::IsNullOrWhiteSpace($ApplicationUserModelId)) {
+        $aumidMatches = @($all | Where-Object { [string]$_.AppUserModelId -ieq $ApplicationUserModelId })
+
+        if ($aumidMatches.Count -eq 0) {
+            return (& $make "aumid-not-found" $null "The running process application id '$ApplicationUserModelId' is not present in the current package manifest." $matching)
+        }
+
+        if ($aumidMatches.Count -gt 1) {
+            return (& $make "ambiguous" $null "The current package manifest declares application id '$ApplicationUserModelId' more than once." $matching)
+        }
+
+        $aumidApplication = $aumidMatches[0]
+
+        if (@($matching | Where-Object { [string]$_.ApplicationId -ieq [string]$aumidApplication.ApplicationId }).Count -eq 0) {
+            return (& $make "aumid-executable-mismatch" $null "The running process application id '$ApplicationUserModelId' refers to executable '$($aumidApplication.Executable)', not '$relative'." $matching)
+        }
+
+        if (-not [bool]$aumidApplication.Launchable) {
+            return (& $make "not-launchable" $null "The running process application id '$ApplicationUserModelId' is marked AppListEntry=none in the package manifest." $matching)
+        }
+
+        return (& $make "resolved" $aumidApplication "Resolved from the running process application id." $matching)
+    }
+
+    if ($matching.Count -eq 0) {
+        return (& $make "not-found" $null "No manifest application declares executable '$relative'." $matching)
+    }
+
+    if ($matching.Count -eq 1) {
+        $single = $matching[0]
+
+        if (-not [bool]$single.Launchable) {
+            return (& $make "not-launchable" $null "The manifest application '$($single.ApplicationId)' declaring executable '$relative' is marked AppListEntry=none." $matching)
+        }
+
+        return (& $make "resolved" $single "Resolved as the only manifest application declaring executable '$relative'." $matching)
+    }
+
+    if ($AllowUnparameterizedFallback) {
+        $unparameterized = @($matching | Where-Object { [bool]$_.Launchable -and [string]::IsNullOrWhiteSpace([string]$_.Parameters) })
+
+        if ($unparameterized.Count -eq 1) {
+            return (& $make "resolved" $unparameterized[0] "Resolved as the only launchable manifest application declaring executable '$relative' without implicit parameters." $matching)
+        }
+    }
+
+    $available = @($matching | ForEach-Object { "$($_.AppUserModelId) (executable '$($_.Executable)'" + $(if ([string]::IsNullOrWhiteSpace([string]$_.Parameters)) { ", no implicit parameters)" } else { ", parameters '$($_.Parameters)')" }) }) -join "; "
+
+    return (& $make "ambiguous" $null "Multiple manifest applications declare executable '$relative': $available. Refusing to guess." $matching)
+}
+
+function Resolve-DevWSPackageApplicationUserModelId {
+    # Resolves one configured AUMID at launch time against the current
+    # registration and manifest of its package family. Returns the verified
+    # application identity plus the current executable path.
+    param(
+        [Parameter(Mandatory)]
+        [string]$ApplicationUserModelId
+    )
+
+    $value = $ApplicationUserModelId.Trim()
+    $parts = $value -split '!'
+
+    if ($parts.Count -ne 2 -or [string]::IsNullOrWhiteSpace($parts[0]) -or [string]::IsNullOrWhiteSpace($parts[1])) {
+        throw "Application id '$ApplicationUserModelId' is not in the '<PackageFamilyName>!<ApplicationId>' format."
+    }
+
+    $family = $parts[0]
+    $applicationId = $parts[1]
+
+    if ($family -notmatch '^[A-Za-z0-9._-]+_[A-Za-z0-9]+$' -or $applicationId -match '[!\x00-\x1f]') {
+        throw "Application id '$ApplicationUserModelId' is malformed."
+    }
+
+    $record = Get-DevWSRegisteredPackageIdentity -PackageFamilyName $family
+    $manifest = Get-DevWSPackageManifestApplications -PackageRecord $record
+    $matches = @($manifest.Applications | Where-Object { [string]$_.ApplicationId -ieq $applicationId })
+
+    if ($matches.Count -eq 0) {
+        throw "Application id '$value' is not declared by the current manifest of package '$($record.PackageFullName)'."
+    }
+
+    if ($matches.Count -gt 1) {
+        throw "Application id '$value' is declared more than once by the current manifest of package '$($record.PackageFullName)'."
+    }
+
+    $application = $matches[0]
+
+    if (-not [bool]$application.Launchable) {
+        throw "Application id '$value' is marked AppListEntry=none by the current manifest of package '$($record.PackageFullName)' and cannot be launched through AppsFolder."
+    }
+
+    $executablePath = Resolve-DevWSPackageChildPath -InstallLocation $record.InstallLocation -RelativePath $application.Executable
+
+    if (-not (Test-Path -LiteralPath $executablePath -PathType Leaf)) {
+        throw "Application id '$value' resolves to '$executablePath', which no longer exists in package '$($record.PackageFullName)'."
+    }
+
+    return [pscustomobject]@{
+        Status               = "resolved"
+        AppUserModelId       = "$($record.PackageFamilyName)!$($application.ApplicationId)"
+        PackageFamilyName    = $record.PackageFamilyName
+        PackageFullName      = $record.PackageFullName
+        InstallLocation      = $record.InstallLocation
+        ApplicationId        = $application.ApplicationId
+        Executable           = $application.Executable
+        ExecutablePath       = $executablePath
+        Parameters           = $application.Parameters
+        PackageRecord        = $record
+        Manifest             = $manifest
+        Application          = $application
+    }
+}
+
+function Resolve-DevWSProcessPackageIdentity {
+    # Maps one live process path (and optional PID for its reported AUMID) to
+    # a stable AppsFolder identity. Returns Status=not-packaged for ordinary
+    # executables; package-shaped paths are verified through the registered
+    # package record, manifest and current executable presence. Ambiguity or
+    # inconsistency is reported as a structured non-resolved status, never as
+    # an invented identity.
+    param(
+        [AllowEmptyString()]
+        [string]$ProcessPath,
+        [uint32]$ProcessId = 0
+    )
+
+    $info = Get-DevWSWindowsAppsPackagePathInfo -Path $ProcessPath
+
+    if ($null -eq $info) {
+        return [pscustomobject]@{
+            Status            = "not-packaged"
+            AppId             = $null
+            Reason            = $null
+            ProcessPathInfo   = $null
+            PackageRecord     = $null
+            Manifest          = $null
+            Application       = $null
+            ExecutablePath    = $null
+        }
+    }
+
+    try {
+        $record = Get-DevWSRegisteredPackageIdentity -PackageFamilyName $info.PackageFamilyName
+        $manifest = Get-DevWSPackageManifestApplications -PackageRecord $record
+        $applicationUserModelId = ""
+
+        if ($ProcessId -gt 0) {
+            Initialize-DevWSPrivilegeNativeRuntime
+            $ignored = [DevWSPrivilegeNative]::TryGetApplicationUserModelId([uint32]$ProcessId, [ref]$applicationUserModelId)
+        }
+
+        $selection = Select-DevWSPackageManifestApplication `
+            -Applications $manifest.Applications `
+            -RelativeExecutable $info.RelativePath `
+            -ApplicationUserModelId $applicationUserModelId
+
+        if ([string]$selection.Status -ne "resolved") {
+            return [pscustomobject]@{
+                Status          = [string]$selection.Status
+                AppId           = $null
+                Reason          = [string]$selection.Reason
+                ProcessPathInfo = $info
+                PackageRecord   = $record
+                Manifest        = $manifest
+                Application     = $null
+                ExecutablePath  = $null
+            }
+        }
+
+        $application = $selection.Application
+        $executablePath = Resolve-DevWSPackageChildPath -InstallLocation $record.InstallLocation -RelativePath ([string]$application.Executable)
+
+        if (-not (Test-Path -LiteralPath $executablePath -PathType Leaf)) {
+            return [pscustomobject]@{
+                Status          = "executable-missing"
+                AppId           = $null
+                Reason          = "The resolved package executable '$executablePath' no longer exists in package '$($record.PackageFullName)'."
+                ProcessPathInfo = $info
+                PackageRecord   = $record
+                Manifest        = $manifest
+                Application     = $application
+                ExecutablePath  = $executablePath
+            }
+        }
+
+        return [pscustomobject]@{
+            Status          = "resolved"
+            AppId           = [string]$application.AppUserModelId
+            Reason          = [string]$selection.Reason
+            ProcessPathInfo = $info
+            PackageRecord   = $record
+            Manifest        = $manifest
+            Application     = $application
+            ExecutablePath  = $executablePath
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            Status          = "error"
+            AppId           = $null
+            Reason          = $_.Exception.Message
+            ProcessPathInfo = $info
+            PackageRecord   = $null
+            Manifest        = $null
+            Application     = $null
+            ExecutablePath  = $null
+        }
+    }
+}
+
 function Get-DevWSWindowsTerminalPackageRecords {
     # Windows Terminal-specific wrapper over the generic appmodel package query.
     return (Get-DevWSPackageRecords -PackageFamilyName $script:DevWSOfficialWindowsTerminalPackageFamilyName -Label "Windows Terminal package family")

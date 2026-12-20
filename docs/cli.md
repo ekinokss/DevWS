@@ -83,6 +83,8 @@ Ensure all enabled items exist and restore their saved layout.
 - Placement uses the effective layout: the exact topology layout profile when the current monitors match one, otherwise each item's fallback layout.
 - A profile-aware set refuses the launch before any side effect when the topology is unsafe or a matched profile rectangle is unreachable; an unreachable fallback rectangle is reported and that item is left unmoved. A group's stored geometry never participates in this decision.
 - No monitor watcher and no automatic retile: the next explicit launch observes a new topology.
+- A missing packaged application is resolved from its stable `appId` against the currently registered package and manifest before activation. A legacy versioned `WindowsApps` executable path is recovered through the same current package registration; an ambiguous packaged identity is refused rather than guessed.
+- If one application fails to launch while unrelated applications or managed terminals still restore, the command reports a partial restoration with the failed item and its error, and exits non-zero. The warm coordinator reports the same partial outcome as `status: "partial"`; the hotkey client distinguishes partial restoration from both full completion and full failure.
 - Omitting [set] uses defaultSet.
 
 ```powershell

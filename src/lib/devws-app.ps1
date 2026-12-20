@@ -51,22 +51,27 @@ function Get-DevWSAppLaunchSummary {
     return "launch=$($App.launch.kind) '$($App.launch.value)'$suffix"
 }
 
-function Get-DevWSAppLaunchCommandLine {
+function Get-DevWSAppLaunchCommandLineForDefinition {
     param(
         [Parameter(Mandatory)]
-        $App
+        [string]$Id,
+        [Parameter(Mandatory)]
+        [string]$Kind,
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Value,
+        [AllowEmptyCollection()]
+        [object[]]$Arguments = @()
     )
 
-    $kind = [string]$App.launch.kind
-    $value = [string]$App.launch.value
-    $arguments = @($App.launch.args)
+    $argumentList = @($Arguments)
 
-    switch ($kind) {
+    switch ($Kind) {
         "exe" {
             # Always quote the executable path, matching v1 behavior.
-            $parts = @('"' + ($value -replace '"', '\"') + '"')
+            $parts = @('"' + ($Value -replace '"', '\"') + '"')
 
-            foreach ($argument in $arguments) {
+            foreach ($argument in $argumentList) {
                 $parts += ConvertTo-DevWSWindowsArgument ([string]$argument)
             }
 
@@ -74,16 +79,148 @@ function Get-DevWSAppLaunchCommandLine {
         }
 
         "appId" {
-            if ($arguments.Count -gt 0) {
-                throw "App '$($App.id)': launch.kind 'appId' does not support launch args. Remove launch.args for this app, or use an executable (launch.kind 'exe') definition when arguments are required."
+            if ($argumentList.Count -gt 0) {
+                throw "App '$Id': launch.kind 'appId' does not support launch args. Remove launch.args for this app, or use an executable (launch.kind 'exe') definition when arguments are required."
             }
 
-            return "explorer.exe `"shell:AppsFolder\$value`""
+            return "explorer.exe `"shell:AppsFolder\$Value`""
         }
 
         default {
-            throw "App '$($App.id)': unsupported launch.kind '$kind' (supported: exe, appId)."
+            throw "App '$Id': unsupported launch.kind '$Kind' (supported: exe, appId)."
         }
+    }
+}
+
+function Get-DevWSAppLaunchCommandLine {
+    param(
+        [Parameter(Mandatory)]
+        $App
+    )
+
+    return (Get-DevWSAppLaunchCommandLineForDefinition `
+        -Id ([string]$App.id) `
+        -Kind ([string]$App.launch.kind) `
+        -Value ([string]$App.launch.value) `
+        -Arguments @($App.launch.args))
+}
+
+function Resolve-DevWSAppLaunchTarget {
+    # Resolves the launch intent at invocation time.
+    #
+    # - appId: verify the stable AppsFolder identity against the currently
+    #   installed package and manifest before Explorer is invoked.
+    # - exe: ordinary paths are unchanged. A path inside a versioned
+    #   WindowsApps package is recovered through its package family and the
+    #   current registration: a bare executable whose manifest exposes exactly
+    #   one launchable unparameterized application becomes that stable appId;
+    #   otherwise the current package's executable path is used (preserving
+    #   direct-executable arguments and semantics). Ambiguous manifest
+    #   application identities are never guessed.
+    param(
+        [Parameter(Mandatory)]
+        $App,
+        [switch]$PreferExecutable
+    )
+
+    $id = [string]$App.id
+    $kind = [string]$App.launch.kind
+    $value = [string]$App.launch.value
+    $arguments = @($App.launch.args)
+
+    if ($kind -eq "appId") {
+        if ($arguments.Count -gt 0) {
+            $null = Get-DevWSAppLaunchCommandLineForDefinition -Id $id -Kind $kind -Value $value -Arguments $arguments
+        }
+
+        try {
+            $resolved = Resolve-DevWSPackageApplicationUserModelId -ApplicationUserModelId $value
+        }
+        catch {
+            throw "App '$id': launch.appId '$value' is not available: $($_.Exception.Message)"
+        }
+
+        return [pscustomobject]@{
+            Kind             = "appId"
+            Value            = [string]$resolved.AppUserModelId
+            Arguments        = @()
+            ExecutablePath   = [string]$resolved.ExecutablePath
+            Parameters       = [string]$resolved.Parameters
+            Recovered        = $false
+            OriginalKind     = "appId"
+            OriginalValue    = $value
+            CommandLine      = (Get-DevWSAppLaunchCommandLineForDefinition -Id $id -Kind "appId" -Value ([string]$resolved.AppUserModelId) -Arguments @())
+        }
+    }
+
+    if ($kind -ne "exe") {
+        $null = Get-DevWSAppLaunchCommandLineForDefinition -Id $id -Kind $kind -Value $value -Arguments $arguments
+    }
+
+    $packagePath = Get-DevWSWindowsAppsPackagePathInfo -Path $value
+
+    if ($null -eq $packagePath) {
+        return [pscustomobject]@{
+            Kind             = "exe"
+            Value            = $value
+            Arguments        = $arguments
+            ExecutablePath   = $value
+            Recovered        = $false
+            OriginalKind     = "exe"
+            OriginalValue    = $value
+            CommandLine      = (Get-DevWSAppLaunchCommandLineForDefinition -Id $id -Kind "exe" -Value $value -Arguments $arguments)
+        }
+    }
+
+    try {
+        $record = Get-DevWSRegisteredPackageIdentity -PackageFamilyName $packagePath.PackageFamilyName
+        $manifest = Get-DevWSPackageManifestApplications -PackageRecord $record
+        $currentExecutable = Resolve-DevWSPackageChildPath -InstallLocation $record.InstallLocation -RelativePath $packagePath.RelativePath
+
+        if (-not (Test-Path -LiteralPath $currentExecutable -PathType Leaf)) {
+            throw "relative executable '$($packagePath.RelativePath)' no longer exists in the current package '$($record.PackageFullName)'"
+        }
+
+        if (-not $PreferExecutable -and $arguments.Count -eq 0) {
+            $selection = Select-DevWSPackageManifestApplication `
+                -Applications $manifest.Applications `
+                -RelativeExecutable $packagePath.RelativePath `
+                -AllowUnparameterizedFallback
+
+            if ([string]$selection.Status -eq "ambiguous") {
+                throw "the current package manifest has multiple matching application identities ($($selection.Reason))"
+            }
+
+            if ([string]$selection.Status -eq "resolved" -and
+                [string]::IsNullOrWhiteSpace([string]$selection.Application.Parameters)) {
+                $stableAppId = [string]$selection.Application.AppUserModelId
+
+                return [pscustomobject]@{
+                    Kind             = "appId"
+                    Value            = $stableAppId
+                    Arguments        = @()
+                    ExecutablePath   = [string]$currentExecutable
+                    Recovered        = $true
+                    OriginalKind     = "exe"
+                    OriginalValue    = $value
+                    CommandLine      = (Get-DevWSAppLaunchCommandLineForDefinition -Id $id -Kind "appId" -Value $stableAppId -Arguments @())
+                }
+            }
+        }
+
+        return [pscustomobject]@{
+            Kind             = "exe"
+            Value            = [string]$currentExecutable
+            Arguments        = $arguments
+            ExecutablePath   = [string]$currentExecutable
+            Recovered        = ($currentExecutable -ine $value)
+            OriginalKind     = "exe"
+            OriginalValue    = $value
+            CommandLine      = (Get-DevWSAppLaunchCommandLineForDefinition -Id $id -Kind "exe" -Value ([string]$currentExecutable) -Arguments $arguments)
+        }
+    }
+    catch {
+        throw "App '$id': saved packaged executable '$value' could not be resolved to the current package: $($_.Exception.Message). Set an explicit stable launch with 'ws set-launch $id appId <PackageFamilyName>!<ApplicationId>'."
     }
 }
 
@@ -135,12 +272,13 @@ function Invoke-DevWSManagedWindowLaunchCommand {
     }
 
     $null = Get-DevWSAppLaunchCommandLine -App $App
+    $target = Resolve-DevWSAppLaunchTarget -App $App -PreferExecutable
 
-    if ([string]$App.launch.kind -eq "appId") {
+    if ([string]$target.Kind -eq "appId") {
         throw "App '$([string]$App.id)' uses an application-id launch and cannot receive new-window arguments. Configure an executable launch or open the missing window manually."
     }
 
-    $value = [string]$App.launch.value
+    $value = [string]$target.Value
     $argumentString = (@($newWindowArgs | ForEach-Object { ConvertTo-DevWSWindowsArgument ([string]$_) }) -join " ")
     Start-Process -FilePath $value -ArgumentList $argumentString | Out-Null
 
@@ -200,21 +338,22 @@ function Invoke-DevWSAppLaunchCommand {
         $App
     )
 
-    # One controlled launch invocation. Get-DevWSAppLaunchCommandLine validates
-    # the definition first, so unsupported kinds and appId arguments fail
-    # before any process starts. Exact-window acquisition is the caller's job.
-    $null = Get-DevWSAppLaunchCommandLine -App $App
+    # One controlled launch invocation. Resolution validates the definition
+    # first (including unsupported kinds, appId arguments and packaged launch
+    # identities) before any process starts. Exact-window acquisition is the
+    # caller's job.
+    $target = Resolve-DevWSAppLaunchTarget -App $App
 
-    if ([string]$App.launch.kind -eq "appId") {
+    if ([string]$target.Kind -eq "appId") {
         Start-Process `
             -FilePath "explorer.exe" `
-            -ArgumentList ('"shell:AppsFolder\{0}"' -f [string]$App.launch.value) | Out-Null
+            -ArgumentList ('"shell:AppsFolder\{0}"' -f [string]$target.Value) | Out-Null
 
         return
     }
 
-    $value     = [string]$App.launch.value
-    $arguments = @($App.launch.args)
+    $value     = [string]$target.Value
+    $arguments = @($target.Arguments)
 
     if ($arguments.Count -eq 0) {
         Start-Process -FilePath $value | Out-Null

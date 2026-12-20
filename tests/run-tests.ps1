@@ -5392,6 +5392,430 @@ try {
         Assert-Throws { Invoke-DevWSAppLaunchCommand -App $codex } "does not support launch args"
     }
 
+    Test-Case "packaged path decomposition extracts version family and relative executable" {
+        $info = Get-DevWSWindowsAppsPackagePathInfo -Path 'C:\Program Files\WindowsApps\Example.App_1.2.3.4_x64__abc123def456\app\Studio.exe'
+
+        Assert-True ($null -ne $info) "packaged path is recognized"
+        Assert-Equal 'Example.App_1.2.3.4_x64__abc123def456' ([string]$info.PackageFullName) "package full name extracted"
+        Assert-Equal 'Example.App_abc123def456' ([string]$info.PackageFamilyName) "stable family derived"
+        Assert-Equal 'app\Studio.exe' ([string]$info.RelativePath) "relative executable normalized"
+        Assert-Equal 'C:\Program Files\WindowsApps' ([string]$info.WindowsAppsRoot) "WindowsApps root preserved"
+
+        $nested = Get-DevWSWindowsAppsPackagePathInfo -Path 'D:\StoreApps\WindowsApps\Example.App_2.0.0.0_arm64__abc123def456\app\bin\tool.exe'
+        Assert-Equal 'app\bin\tool.exe' ([string]$nested.RelativePath) "nested executable normalized"
+        Assert-Equal 'Example.App_abc123def456' ([string]$nested.PackageFamilyName) "family is root-independent"
+
+        Assert-True ($null -eq (Get-DevWSWindowsAppsPackagePathInfo -Path 'C:\Apps\Studio\Studio.exe')) "ordinary executable is not packaged"
+        Assert-True ($null -eq (Get-DevWSWindowsAppsPackagePathInfo -Path 'C:\Program Files\WindowsApps\not-a-package\app\Studio.exe')) "malformed package directory is not packaged"
+        Assert-True ($null -eq (Get-DevWSWindowsAppsPackagePathInfo -Path 'C:\Program Files\WindowsApps\Example.App_1.0.0.0_x64__abc123def456\..\..\evil.exe')) "package traversal is refused"
+    }
+
+    Test-Case "package manifest parsing and application selection are identity based and fail closed" {
+        $root = Join-Path $TestRoot ("package-identity-" + [guid]::NewGuid().ToString("N"))
+        $appDir = Join-Path $root "app"
+        New-Item -ItemType Directory -Path $appDir -Force | Out-Null
+        [System.IO.File]::WriteAllBytes((Join-Path $appDir "Studio.exe"), [byte[]]@(1))
+        [System.IO.File]::WriteAllBytes((Join-Path $appDir "Helper.exe"), [byte[]]@(1))
+
+        $manifestXml = @'
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10">
+  <Identity Name="Example.App" ProcessorArchitecture="x64" Version="1.2.3.4" Publisher="CN=Example" />
+  <Applications>
+    <Application Id="Main" Executable="app/Studio.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Studio" AppListEntry="default" />
+    </Application>
+    <Application Id="Mode" Executable="app\Studio.exe" uap10:Parameters="--mode" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Studio Mode" AppListEntry="default" />
+    </Application>
+    <Application Id="HiddenHelper" Executable="app/Helper.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Hidden Helper" AppListEntry="none" />
+    </Application>
+    <Application Id="SideHelper" Executable="app/Helper.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Side Helper" AppListEntry="default" />
+    </Application>
+  </Applications>
+</Package>
+'@
+        Set-Content -LiteralPath (Join-Path $root "AppxManifest.xml") -Value $manifestXml -Encoding UTF8
+
+        $record = [pscustomobject]@{
+            Name              = "Example.App"
+            PackageFamilyName = "Example.App_abc123def456"
+            PublisherId       = "abc123def456"
+            Version           = "1.2.3.4"
+            Architecture      = "x64"
+            PackageFullName   = "Example.App_1.2.3.4_x64__abc123def456"
+            InstallLocation   = $root
+        }
+
+        $manifest = Get-DevWSPackageManifestApplications -PackageRecord $record
+        Assert-Equal 4 @($manifest.Applications).Count "all manifest applications parsed"
+        $main = @($manifest.Applications | Where-Object { $_.ApplicationId -eq "Main" })[0]
+        $mode = @($manifest.Applications | Where-Object { $_.ApplicationId -eq "Mode" })[0]
+        $hidden = @($manifest.Applications | Where-Object { $_.ApplicationId -eq "HiddenHelper" })[0]
+
+        Assert-Equal "app\Studio.exe" ([string]$main.Executable) "forward slash executable normalized"
+        Assert-Equal "Example.App_abc123def456!Main" ([string]$main.AppUserModelId) "AUMID composed from verified family"
+        Assert-Equal "--mode" ([string]$mode.Parameters) "implicit manifest parameters captured"
+        Assert-Equal $false ([bool]$hidden.Launchable) "AppListEntry=none is not launchable"
+
+        $fromAumid = Select-DevWSPackageManifestApplication -Applications $manifest.Applications -RelativeExecutable "app\Studio.exe" -ApplicationUserModelId "Example.App_abc123def456!Mode"
+        Assert-Equal "resolved" ([string]$fromAumid.Status) "process AUMID resolves the exact application"
+        Assert-Equal "Mode" ([string]$fromAumid.Application.ApplicationId) "parameterized application selected by AUMID"
+
+        $mismatch = Select-DevWSPackageManifestApplication -Applications $manifest.Applications -RelativeExecutable "app\Helper.exe" -ApplicationUserModelId "Example.App_abc123def456!Main"
+        Assert-Equal "aumid-executable-mismatch" ([string]$mismatch.Status) "AUMID must match the running executable"
+
+        $needsChoice = Select-DevWSPackageManifestApplication -Applications $manifest.Applications -RelativeExecutable "app\Studio.exe"
+        Assert-Equal "ambiguous" ([string]$needsChoice.Status) "multiple shared executable entries require proof"
+        Assert-Contains ([string]$needsChoice.Reason) "Refusing to guess" "ambiguity is actionable"
+
+        $bare = Select-DevWSPackageManifestApplication -Applications $manifest.Applications -RelativeExecutable "app\Studio.exe" -AllowUnparameterizedFallback
+        Assert-Equal "resolved" ([string]$bare.Status) "unique unparameterized entry resolves a legacy bare executable"
+        Assert-Equal "Main" ([string]$bare.Application.ApplicationId) "unparameterized main application selected"
+
+        $hiddenSelection = Select-DevWSPackageManifestApplication -Applications $manifest.Applications -RelativeExecutable "app\Helper.exe" -ApplicationUserModelId "Example.App_abc123def456!HiddenHelper"
+        Assert-Equal "not-launchable" ([string]$hiddenSelection.Status) "AppListEntry=none is refused"
+
+        $syntheticApps = @(
+            [pscustomobject]@{ ApplicationId = "One"; AppUserModelId = "Example.App_abc123def456!One"; Executable = "app\Studio.exe"; Parameters = ""; Launchable = $true },
+            [pscustomobject]@{ ApplicationId = "Two"; AppUserModelId = "Example.App_abc123def456!Two"; Executable = "app\Studio.exe"; Parameters = ""; Launchable = $true }
+        )
+        $stillAmbiguous = Select-DevWSPackageManifestApplication -Applications $syntheticApps -RelativeExecutable "app\Studio.exe" -AllowUnparameterizedFallback
+        Assert-Equal "ambiguous" ([string]$stillAmbiguous.Status) "multiple unparameterized entries still fail closed"
+
+        $wrongIdentityRoot = Join-Path $TestRoot ("package-identity-mismatch-" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $wrongIdentityRoot -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $wrongIdentityRoot "AppxManifest.xml") -Value ($manifestXml -replace 'Version="1.2.3.4"', 'Version="9.9.9.9"') -Encoding UTF8
+        $wrongRecord = $record.PSObject.Copy()
+        $wrongRecord.InstallLocation = $wrongIdentityRoot
+        Assert-Throws { Get-DevWSPackageManifestApplications -PackageRecord $wrongRecord } "does not match registered package" "manifest identity mismatch is refused"
+    }
+
+    Test-Case "packaged launch resolution recovers stale paths and current appIds without guessing" {
+        $root = Join-Path $TestRoot ("package-launch-" + [guid]::NewGuid().ToString("N"))
+        $appDir = Join-Path $root "app"
+        New-Item -ItemType Directory -Path $appDir -Force | Out-Null
+        [System.IO.File]::WriteAllBytes((Join-Path $appDir "Studio.exe"), [byte[]]@(1))
+
+        $record = [pscustomobject]@{
+            Name              = "Example.App"
+            PackageFamilyName = "Example.App_abc123def456"
+            PublisherId       = "abc123def456"
+            Version           = "1.2.3.4"
+            Architecture      = "x64"
+            PackageFullName   = "Example.App_1.2.3.4_x64__abc123def456"
+            InstallLocation   = $root
+        }
+        $manifestXml = @'
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10">
+  <Identity Name="Example.App" ProcessorArchitecture="x64" Version="1.2.3.4" Publisher="CN=Example" />
+  <Applications>
+    <Application Id="Main" Executable="app/Studio.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Studio" />
+    </Application>
+    <Application Id="Mode" Executable="app/Studio.exe" uap10:Parameters="--mode" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Studio Mode" />
+    </Application>
+  </Applications>
+</Package>
+'@
+        Set-Content -LiteralPath (Join-Path $root "AppxManifest.xml") -Value $manifestXml -Encoding UTF8
+
+        function Get-DevWSRegisteredPackageIdentity {
+            param([string]$PackageFamilyName)
+            if ($PackageFamilyName -ne "Example.App_abc123def456") { throw "unexpected family '$PackageFamilyName'" }
+            return $record
+        }
+
+        $stalePath = 'C:\Program Files\WindowsApps\Example.App_1.0.0.0_x64__abc123def456\app\Studio.exe'
+
+        $bareApp = [pscustomobject]@{ id = "studio"; launch = [pscustomobject]@{ kind = "exe"; value = $stalePath; args = @() } }
+        $resolved = Resolve-DevWSAppLaunchTarget -App $bareApp
+        Assert-Equal "appId" ([string]$resolved.Kind) "stale bare path recovers to stable appId"
+        Assert-Equal "Example.App_abc123def456!Main" ([string]$resolved.Value) "stable AUMID selected from manifest"
+        Assert-Equal $true ([bool]$resolved.Recovered) "recovery is explicit"
+        Assert-Equal $stalePath ([string]$resolved.OriginalValue) "original configured path retained in result"
+        Assert-Equal 'explorer.exe "shell:AppsFolder\Example.App_abc123def456!Main"' ([string]$resolved.CommandLine) "shell command uses stable identity"
+        Assert-Equal (Join-Path $appDir "Studio.exe") ([string]$resolved.ExecutablePath) "current executable path resolved from package record"
+
+        $argApp = [pscustomobject]@{ id = "studio"; launch = [pscustomobject]@{ kind = "exe"; value = $stalePath; args = @("--project", "demo") } }
+        $withArgs = Resolve-DevWSAppLaunchTarget -App $argApp
+        Assert-Equal "exe" ([string]$withArgs.Kind) "args keep direct executable semantics"
+        Assert-Equal (Join-Path $appDir "Studio.exe") ([string]$withArgs.Value) "current package executable resolved at launch time"
+        Assert-Equal "--project,demo" (@($withArgs.Arguments) -join ",") "arguments preserved"
+        Assert-Equal $true ([bool]$withArgs.Recovered) "path recovery is explicit"
+
+        $configured = Resolve-DevWSAppLaunchTarget -App ([pscustomobject]@{ id = "studio"; launch = [pscustomobject]@{ kind = "appId"; value = "Example.App_abc123def456!Mode"; args = @() } })
+        Assert-Equal "appId" ([string]$configured.Kind) "configured appId resolves against the current package"
+        Assert-Equal "Example.App_abc123def456!Mode" ([string]$configured.Value) "configured identity preserved"
+        Assert-Equal "--mode" ([string]$configured.Parameters) "manifest application verified"
+
+        $ordinary = Resolve-DevWSAppLaunchTarget -App ([pscustomobject]@{ id = "notes"; launch = [pscustomobject]@{ kind = "exe"; value = "C:\Apps\notes.exe"; args = @() } })
+        Assert-Equal "exe" ([string]$ordinary.Kind) "ordinary executable unchanged"
+        Assert-Equal "C:\Apps\notes.exe" ([string]$ordinary.Value) "ordinary path unchanged"
+        Assert-Equal $false ([bool]$ordinary.Recovered) "ordinary path is not marked recovered"
+
+        $captureIdentity = Resolve-DevWSProcessPackageIdentity -ProcessPath $stalePath
+        Assert-Equal "ambiguous" ([string]$captureIdentity.Status) "capture without process AUMID does not guess between apps"
+        Assert-True ([string]::IsNullOrWhiteSpace([string]$captureIdentity.AppId)) "no identity fabricated on ambiguity"
+
+        function Get-DevWSPackageManifestApplications {
+            param($PackageRecord)
+            $allApps = @(
+                [pscustomobject]@{ Id = "One"; ApplicationId = "One"; AppUserModelId = "Example.App_abc123def456!One"; Executable = "app\Studio.exe"; Parameters = ""; Launchable = $true },
+                [pscustomobject]@{ Id = "Two"; ApplicationId = "Two"; AppUserModelId = "Example.App_abc123def456!Two"; Executable = "app\Studio.exe"; Parameters = ""; Launchable = $true }
+            )
+            return [pscustomobject]@{ PackageFullName = $PackageRecord.PackageFullName; PackageFamilyName = $PackageRecord.PackageFamilyName; InstallLocation = $PackageRecord.InstallLocation; ManifestPath = (Join-Path $PackageRecord.InstallLocation "AppxManifest.xml"); Applications = $allApps }
+        }
+
+        Assert-Throws { Resolve-DevWSAppLaunchTarget -App $bareApp } "multiple matching application identities" "ambiguous stale packaged path fails closed"
+        Assert-Throws { Resolve-DevWSPackageApplicationUserModelId -ApplicationUserModelId "Example.App_abc123def456!Missing" } "not declared" "unknown appId fails before launch"
+    }
+
+    Test-Case "desktop capture stores stable appId launches for packaged applications" {
+        $dir = Join-Path $TestRoot ("desktop-capture-packaged-" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $target = Join-Path $dir "workspace.json"
+        Copy-Item -LiteralPath $WorkspaceFixturePath -Destination $target
+
+        $location = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target
+        $config = Get-DevWSConfig -Location $location
+        $context = [pscustomobject]@{ Location = $location; Config = $config }
+        $baseSha = Get-DevWSFileSha256 -Path $target
+        $topology = [pscustomobject]@{ Available = $true; Fingerprint = "test-topology"; Monitors = @() }
+        $preview = [pscustomobject]@{
+            applications = @([pscustomobject]@{
+                candidateId = "app:packagedapp"
+                processName = "PackagedApp.exe"
+                processPath = 'C:\Program Files\WindowsApps\Example.App_1.0.0.0_x64__abc123def456\app\PackagedApp.exe'
+                displayName = "packagedapp"
+                windows     = @([pscustomobject]@{ hwnd = "hwnd:8101"; pid = 10101; rect = [pscustomobject]@{ x = 10; y = 10; w = 400; h = 300 }; ownerKey = ""; ownerError = "" })
+                existing    = @()
+            })
+            terminals    = @()
+        }
+        $payload = [pscustomobject]@{
+            baseSha256          = $baseSha
+            topologyFingerprint = "test-topology"
+            setId               = $null
+            newSetId            = "packaged-capture"
+            makeDefault         = $false
+            applications        = @([pscustomobject]@{
+                candidateId = "app:packagedapp"
+                windows     = @([pscustomobject]@{ hwnd = "hwnd:8101"; pid = 10101 })
+            })
+            terminals           = @()
+        }
+
+        function Resolve-DevWSProcessPackageIdentity {
+            param([string]$ProcessPath, [uint32]$ProcessId)
+            return [pscustomobject]@{
+                Status = "resolved"
+                AppId  = "Example.App_abc123def456!Main"
+                Reason = "test"
+                Application = [pscustomobject]@{ Parameters = "" }
+            }
+        }
+
+        $null = Invoke-DevWSDesktopCaptureSave -Context $context -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        $after = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+        $newSet = @($after.sets | Where-Object { $_.id -eq "packaged-capture" })[0]
+        $captured = @($newSet.windows | Where-Object { $_.type -eq "app" })[0]
+
+        Assert-Equal "appId" ([string]$captured.launch.kind) "captured packaged app uses stable launch kind"
+        Assert-Equal "Example.App_abc123def456!Main" ([string]$captured.launch.value) "captured packaged app stores stable AUMID"
+        Assert-Equal "packagedapp" ([string]$captured.id) "captured app id unchanged by stable launch"
+
+        $dir2 = Join-Path $TestRoot ("desktop-capture-packaged-fail-" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $dir2 -Force | Out-Null
+        $target2 = Join-Path $dir2 "workspace.json"
+        Copy-Item -LiteralPath $WorkspaceFixturePath -Destination $target2
+        $location2 = Resolve-DevWSConfigLocation -StartPath $RepoRoot -Override $target2
+        $context2 = [pscustomobject]@{ Location = $location2; Config = (Get-DevWSConfig -Location $location2) }
+        $before2 = Get-DevWSFileSha256 -Path $target2
+        $payload.baseSha256 = $before2
+        $payload.newSetId = "packaged-capture-fail"
+
+        function Resolve-DevWSProcessPackageIdentity {
+            param([string]$ProcessPath, [uint32]$ProcessId)
+            return [pscustomobject]@{ Status = "ambiguous"; AppId = $null; Reason = "two matching applications share the executable" }
+        }
+
+        Assert-Throws {
+            Invoke-DevWSDesktopCaptureSave -Context $context2 -Payload $payload -PreviewOverride $preview -TopologyOverride $topology
+        } "stable launch identity" "unresolved packaged capture is refused instead of writing a stale path"
+        Assert-Equal $before2 (Get-DevWSFileSha256 -Path $target2) "refused packaged capture leaves config unchanged"
+    }
+
+    Test-Case "partial app launch failures are itemized and do not hide restored apps" {
+        $config = ConvertTo-TestConfig -Sets @(
+            (New-TestSet -Id "main" -Windows @(
+                (New-AppDefinition -Id "one"),
+                (New-AppDefinition -Id "two")
+            ))
+        )
+
+        $plan = [pscustomobject]@{
+            SetId = "main"
+            Present = @()
+            Missing = @()
+            Failures = @()
+            ProbeHwnds = @()
+        }
+        $outcome = Get-DevWSAppLaunchOutcome -SetId "main" -Apps @($config.sets[0].windows) -Failures @(
+            [pscustomobject]@{ Ref = "main/two"; Kind = "launch"; Message = "missing-app.exe not found" }
+        )
+
+        Assert-Equal 1 @($outcome.Details).Count "failure detail is preserved"
+        Assert-Equal "main/one" (@($outcome.Restored) -join ",") "unrelated app is counted as restored"
+        Assert-Equal "missing-app.exe not found" (@($outcome.Messages) -join " | ") "legacy message text preserved"
+        Assert-Equal "launch" ([string]$outcome.Details[0].Kind) "failure kind preserved"
+
+        $text = Format-DevWSLaunchPartialMessage -SetId "main" -AppSummary $outcome.Summary -TerminalRestored $true
+        Assert-Contains $text "partially restored" "partial status is explicit"
+        Assert-Contains $text "restored apps: main/one" "restored app named"
+        Assert-Contains $text "managed terminals restored" "terminal restoration named"
+        Assert-Contains $text "missing-app.exe not found" "failure message named"
+        Assert-NotContains $text "Workspace 'main' restored." "full success is not claimed"
+
+        $detailOnlyText = Format-DevWSLaunchPartialMessage -SetId "main" -TerminalRestored $true -FailureDetails @(
+            [pscustomobject]@{ Ref = "main"; Kind = "prepare"; Message = "app preparation probe failed" }
+        )
+        Assert-Contains $detailOnlyText "managed terminals restored" "planless partial outcome still names restored terminals"
+        Assert-Contains $detailOnlyText "app preparation probe failed" "planless failure detail is preserved"
+        Assert-Contains $detailOnlyText "failed apps: main" "planless failed reference is preserved"
+    }
+
+    Test-Case "launch transaction returns partial success when an unrelated item restores" {
+        $config = ConvertTo-TestConfig -Sets @(
+            (New-TestSet -Id "main" -Windows @(
+                (New-AppDefinition -Id "one"),
+                (New-AppDefinition -Id "two")
+            ))
+        )
+
+        $script:partialMoves = [System.Collections.Generic.List[string]]::new()
+        $script:partialLaunches = [System.Collections.Generic.List[string]]::new()
+
+        function Invoke-DevWSWithLifecycleLock {
+            param([Parameter(Mandatory)][scriptblock]$ScriptBlock, [int]$TimeoutSeconds = 300, [string]$MutexName = "test")
+            return (& $ScriptBlock)
+        }
+        function Get-DevWSAppWindowProbe {
+            param($Config, $Candidates, [switch]$TolerantOwnership)
+            return @()
+        }
+        function Resolve-DevWSAppLifecycleWindow {
+            param($Config, [string]$SetId, $App, [string]$Operation, $InitialProbe)
+            if ([string]$App.id -eq "one") { return [long]910001 }
+            return [long]0
+        }
+        function Move-DevWSWindowHwnd {
+            param([long]$Hwnd, $Layout, [string]$Context)
+            $script:partialMoves.Add($Context) | Out-Null
+        }
+        function Invoke-DevWSAppLaunchCommand {
+            param($App)
+            $script:partialLaunches.Add([string]$App.id) | Out-Null
+            if ([string]$App.id -eq "two") { throw "saved packaged executable no longer exists" }
+        }
+
+        $result = Invoke-DevWSLaunchTransaction -Config $config -SetId "main"
+
+        Assert-Equal "partial" ([string]$result.Status) "mixed outcome is partial"
+        Assert-Equal 1 $script:partialMoves.Count "present unrelated app still restored"
+        Assert-Contains ($script:partialMoves -join ",") "app 'main/one'" "restored app named in move context"
+        Assert-Equal "two" ($script:partialLaunches -join ",") "missing app was attempted once"
+        Assert-Equal 1 @($result.AppSummary.FailureDetails).Count "failure detail is itemized"
+        Assert-Equal "main/two" ([string]$result.AppSummary.FailureDetails[0].Ref) "failed app reference exact"
+        Assert-Contains ([string]$result.AppSummary.FailureDetails[0].Message) "saved packaged executable" "failure cause preserved"
+        Assert-Contains (@($result.AppSummary.Restored) -join ",") "main/one" "restored app reported"
+        Assert-Contains (@($result.AppSummary.Present) -join ",") "main/one" "present moved app retained"
+    }
+
+    Test-Case "CLI and coordinator report identical partial outcomes for the same transaction" {
+        $config = ConvertTo-TestConfig -Sets @(
+            (New-TestSet -Id "main" -Windows @((New-AppDefinition -Id "one"), (New-AppDefinition -Id "two")))
+        )
+        $savedConfig = $env:DEVWS_CONFIG
+
+        try {
+            $partialResult = [pscustomobject]@{
+                SetId             = "main"
+                NoEnabledItems    = $false
+                Status            = "partial"
+                TerminalRestored  = $true
+                AppFailureDetails = @([pscustomobject]@{ Ref = "main/two"; Kind = "launch"; Message = "missing packaged app" })
+                RestoredApps      = @("main/one")
+                AppSummary        = [pscustomobject]@{
+                    Present        = @("main/one")
+                    External       = @()
+                    Launched       = @()
+                    Finalized      = @()
+                    Failures       = @("missing packaged app")
+                    FailureDetails = @([pscustomobject]@{ Ref = "main/two"; Kind = "launch"; Message = "missing packaged app" })
+                    Restored       = @("main/one")
+                    Status         = "partial"
+                }
+                LayoutSource      = "set-fallback"
+                ProfileId         = $null
+                LayoutWarnings    = @()
+            }
+
+            function Invoke-DevWSLaunchTransaction {
+                param($Config, [string]$SetId, [AllowNull()]$LayoutPlan = $null)
+                return $partialResult
+            }
+            function Get-DevWSContext {
+                return [pscustomobject]@{ Config = $config; Location = [pscustomobject]@{ Path = (Join-Path $TestRoot "partial-config.json") } }
+            }
+
+            $coordinatorResponse = Invoke-DevWSCoordinatorLaunch -Config $config -SetId "main" -RequestId "partial-1"
+            Assert-Equal $false ([bool]$coordinatorResponse.ok) "partial coordinator response is not ok"
+            Assert-Equal "partial" ([string]$coordinatorResponse.status) "partial coordinator status"
+            Assert-Equal 1 @($coordinatorResponse.failures).Count "coordinator carries structured failure"
+            Assert-Contains ([string]$coordinatorResponse.message) "partially restored" "coordinator message explicit"
+            Assert-Contains ([string]$coordinatorResponse.message) "main/two" "coordinator message names failure"
+            Assert-Contains ([string]$coordinatorResponse.message) "main/one" "coordinator message names restored app"
+
+            $capture = @{ Message = $null }
+            $cliOutput = (& {
+                try {
+                    Invoke-DevWSLaunch -SetId "main"
+                }
+                catch {
+                    $capture.Message = $_.Exception.Message
+                    Write-Host $_.Exception.Message
+                }
+            } *>&1 | Out-String)
+            $cliMessage = $capture.Message
+
+            Assert-Contains $cliOutput "Workspace 'main' partially restored." "CLI prints partial heading"
+            Assert-Contains $cliOutput "main/two failed (launch): missing packaged app" "CLI prints itemized failure"
+            Assert-NotContains $cliOutput "Workspace 'main' restored." "CLI does not claim full success"
+            Assert-True (-not [string]::IsNullOrWhiteSpace($cliMessage)) "CLI fails with nonzero exit via throw"
+            Assert-Equal ([string]$coordinatorResponse.message) $cliMessage "CLI and coordinator share the exact partial diagnostic"
+        }
+        finally {
+            if ($null -ne $savedConfig) { $env:DEVWS_CONFIG = $savedConfig } else { Remove-Item Env:\DEVWS_CONFIG -ErrorAction SilentlyContinue }
+        }
+    }
+
+    Test-Case "hotkey client recognizes partial completion separately from failure" {
+        $ahk = Get-SourceOf "src\hotkeys\TerminalShortcut.ahk"
+        Assert-Contains $ahk 'if (status = "partial")' "AHK handles partial terminal frame"
+        Assert-Contains $ahk 'Outcome: "partial"' "AHK returns a distinct partial outcome"
+        Assert-Contains $ahk 'DevWS hotkey launch partially restored' "AHK notifies partial restoration accurately"
+        Assert-Contains $ahk 'if (result.Outcome != "completed" && result.Outcome != "fallback-cli-completed")' "partial outcome still notifies"
+    }
+
     Write-Host ""
     Start-TestGroup -Name 'terminal-dispatch' -Title 'Terminal dispatch'
 
@@ -17813,7 +18237,7 @@ exit 0
         Assert-Contains $hotkeyGenerated 'DevWSRequestCoordinatorLaunch' "the IPC request helper exists"
         Assert-Contains $hotkeyGenerated 'DevWSCoordinatorProtocol := 2' "protocol v2 is part of the contract"
         Assert-Contains $hotkeyGenerated 'DevWSWriteDiagnostic' "bounded failure diagnostics are part of the contract"
-        Assert-Contains $hotkeyGenerated 'DevWSCoordinatorStart()' "bounded coordinator recovery exists"
+        Assert-Contains $hotkeyGenerated 'DevWSStartCoordinatorOnce()' "bounded coordinator recovery exists"
         Assert-Contains $hotkeyGenerated 'DevWSCoordinatorProbe()' "login startup ensure exists"
         Assert-Contains $hotkeyGenerated 'DevWSAppScript' "fallback targets the installed app script"
         Assert-Contains $hotkeyGenerated ' launch' "fallback targets a bare launch"

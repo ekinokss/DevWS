@@ -1001,7 +1001,7 @@ function Test-DevWSNativeAssemblyBytes {
         return [pscustomobject]@{ Ok = $false; Message = "field DevWSPrivilegeNative.PackageFilterHead is missing" }
     }
 
-    foreach ($method in @("FindPackagesByPackageFamily", "PackageFamilyNameFromFullName", "GetPackagePathByFullName", "OpenProcessToken", "GetTokenInformation", "ConvertSidToStringSid", "SecureCreateDirectory", "TryOpenPathIdentity", "OpenAndInspectPath", "TryInspectAnchorAccess", "OpenClaimDeleteProbe")) {
+    foreach ($method in @("FindPackagesByPackageFamily", "PackageFamilyNameFromFullName", "GetPackagePathByFullName", "GetApplicationUserModelId", "TryGetApplicationUserModelId", "OpenProcessToken", "GetTokenInformation", "ConvertSidToStringSid", "SecureCreateDirectory", "TryOpenPathIdentity", "OpenAndInspectPath", "TryInspectAnchorAccess", "OpenClaimDeleteProbe")) {
         if ($null -eq $privilegeType.GetMethod($method)) {
             return [pscustomobject]@{ Ok = $false; Message = "method DevWSPrivilegeNative.$method is missing" }
         }
